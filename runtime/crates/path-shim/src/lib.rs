@@ -1838,15 +1838,21 @@ pub unsafe fn set_guest_cwd() {
 /// fchdir, or from another thread - and a per-call buffer means concurrent
 /// path resolution cannot observe a half-written one.
 unsafe fn cwd_into(out: &mut [u8; PATH_MAX]) -> usize {
-    if CWD_CACHE_LEN != 0 && CWD_CACHE_LEN < PATH_MAX && !cache_off() {
-        let l = CWD_CACHE_LEN;
-        out[..l].copy_from_slice(&CWD_CACHE[..l]);
-        return l;
+    if let Some(ap) = arena() {
+        let a = &mut *ap;
+        if a.cwd_len != 0 {
+            let l = a.cwd_len as usize;
+            out[..l].copy_from_slice(&a.cwd[..l]);
+            return l;
+        }
     }
     let n = cwd_compute(out);
-    if n != 0 && n < PATH_MAX && ROOT_REAL_LEN != 0 && !cache_off() {
-        CWD_CACHE[..n].copy_from_slice(&out[..n]);
-        CWD_CACHE_LEN = n;
+    if n != 0 && n < ACWD_MAX {
+        if let Some(ap) = arena() {
+            let a = &mut *ap;
+            a.cwd[..n].copy_from_slice(&out[..n]);
+            a.cwd_len = n as u16;
+        }
     }
     n
 }
@@ -6110,16 +6116,77 @@ unsafe fn dirfd_guest_path(dirfd: CInt, rel: &[u8], out: &mut [u8; PATH_MAX]) ->
 //     宁可多失效一次，也不让一条过期路径活过 rename；
 //   * 只在 nr_boot 之后启用（ROOT_REAL_LEN != 0）。boot 之前 shim 的写段
 //     可能还是只读的，那时写这些 static 会直接段错误。
-const FDC_MAX: usize = 8;
-const FDC_PATH_MAX: usize = 256;
-static mut FDC_FD: [CInt; FDC_MAX] = [-1; FDC_MAX];
-static mut FDC_LEN: [u16; FDC_MAX] = [0; FDC_MAX];
-static mut FDC_EPOCH: [u32; FDC_MAX] = [0; FDC_MAX];
-static mut FDC_PATH: [[u8; FDC_PATH_MAX]; FDC_MAX] = [[0; FDC_PATH_MAX]; FDC_MAX];
-static mut FDC_NEXT: usize = 0;
-static mut FDC_GEN: u32 = 1;
-static mut CWD_CACHE: [u8; PATH_MAX] = [0; PATH_MAX];
-static mut CWD_CACHE_LEN: usize = 0;
+const F_DUPFD_CLOEXEC: usize = 1030;
+
+// 每个线程的缓存容量。参数是「一次路径操作要付几条系统调用」之间的取舍：
+// 父目录命中时一次 stat 只剩一条 fstatat，命中率掉下来就白做，所以 key
+// 长度上限比旧版紧（96 B 够 /usr/share/icons/hicolor/scalable/apps 这种
+// 桌面热点目录），超出就走慢路径、不缓存。
+const ARENA_MAX: usize = 32;
+const APFD_MAX: usize = 6;
+const APFD_KEY_MAX: usize = 96;
+const AFDC_MAX: usize = 2;
+const AFDC_PATH_MAX: usize = 128;
+const ACWD_MAX: usize = 256;
+
+#[derive(Clone, Copy)]
+struct Arena {
+    pfd_fd: [CInt; APFD_MAX],
+    pfd_kl: [u8; APFD_MAX],
+    pfd_key: [[u8; APFD_KEY_MAX]; APFD_MAX],
+    pfd_next: u8,
+    fdc_fd: [CInt; AFDC_MAX],
+    fdc_gen: [u8; AFDC_MAX],
+    fdc_len: [u16; AFDC_MAX],
+    fdc_path: [[u8; AFDC_PATH_MAX]; AFDC_MAX],
+    fdc_next: u8,
+    cwd_len: u16,
+    cwd: [u8; ACWD_MAX],
+    epoch: u32,
+}
+
+impl Arena {
+    const NEW: Arena = Arena {
+        pfd_fd: [-1; APFD_MAX],
+        pfd_kl: [0; APFD_MAX],
+        pfd_key: [[0; APFD_KEY_MAX]; APFD_MAX],
+        pfd_next: 0,
+        fdc_fd: [-1; AFDC_MAX],
+        fdc_gen: [0; AFDC_MAX],
+        fdc_len: [0; AFDC_MAX],
+        fdc_path: [[0; AFDC_PATH_MAX]; AFDC_MAX],
+        fdc_next: 0,
+        cwd_len: 0,
+        cwd: [0; ACWD_MAX],
+        epoch: 0,
+    };
+}
+
+static mut ARENAS: [Arena; ARENA_MAX] = [Arena::NEW; ARENA_MAX];
+static ARENA_TAKEN: [AtomicU8; ARENA_MAX] = [const { AtomicU8::new(0) }; ARENA_MAX];
+
+/// 全局路径代数。rename/unlink/mkdir/… 之后 +1，各线程下一次进 arena 时
+/// 发现自己的 epoch 落后，就把自己那张表关掉重来 —— 跨线程的失效语义
+/// 靠这条原子计数保持，而不是靠「所有人共用一张表」。
+static PATH_EPOCH: AtomicU32 = AtomicU32::new(1);
+
+/// fd 代数。fd 号是进程级、且会被内核复用，close/dup2/dup3 之后必须让
+/// 该号的旧映射立刻作废。按号打一个字节的代数比整表失效便宜，
+/// 也不会因为「别的线程关了一个 fd」把本线程的缓存全清掉。
+const FDGEN_MAX: usize = 4096;
+static FD_GEN: [AtomicU8; FDGEN_MAX] = [const { AtomicU8::new(0) }; FDGEN_MAX];
+
+static ARENA_KEY: AtomicU32 = AtomicU32::new(0);
+/// 0 = 还没试过，1 = 可用，2 = 这个进程用不了（一直走慢路径）。
+static ARENA_KEY_STATE: AtomicU8 = AtomicU8::new(0);
+static ARENA_KEY_LOCK: AtomicU8 = AtomicU8::new(0);
+
+type ArenaKeyDtor = unsafe extern "C" fn(*mut u8);
+extern "C" {
+    fn pthread_key_create(key: *mut u32, dtor: Option<ArenaKeyDtor>) -> CInt;
+    fn pthread_getspecific(key: u32) -> *mut u8;
+    fn pthread_setspecific(key: u32, val: *const u8) -> CInt;
+}
 
 static CACHE_OFF: AtomicU8 = AtomicU8::new(0);
 
@@ -6136,57 +6203,164 @@ unsafe fn cache_off() -> bool {
     }
 }
 
+unsafe fn arena_ptr(i: usize) -> *mut Arena {
+    core::ptr::addr_of_mut!(ARENAS[i])
+}
+
+/// 关掉并清空一张 arena。里面每个 fd 都是 shim 自己 dup 出来的，别人拿不到
+/// 这几个号，所以关它们永远安全。
+unsafe fn arena_release(a: *mut Arena) {
+    let mut i = 0;
+    while i < APFD_MAX {
+        let fd = (*a).pfd_fd[i];
+        if fd >= 0 {
+            syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+        }
+        (*a).pfd_fd[i] = -1;
+        (*a).pfd_kl[i] = 0;
+        i += 1;
+    }
+    (*a).pfd_next = 0;
+    let mut j = 0;
+    while j < AFDC_MAX {
+        (*a).fdc_fd[j] = -1;
+        (*a).fdc_gen[j] = 0;
+        (*a).fdc_len[j] = 0;
+        j += 1;
+    }
+    (*a).fdc_next = 0;
+    (*a).cwd_len = 0;
+}
+
+/// 线程退出时由 pthread 调用：归还槽位、关掉该线程的目录 fd。
+/// 不这么做的话，槽位和 fd 会一直被死线程占着，后来的线程复用同一个
+/// fd 号时还会读到别人的缓存。
+unsafe extern "C" fn arena_dtor(v: *mut u8) {
+    let idx = v as usize;
+    if idx == 0 || idx > ARENA_MAX {
+        return;
+    }
+    let i = idx - 1;
+    if ARENA_TAKEN[i].swap(0, Ordering::AcqRel) == 1 {
+        arena_release(arena_ptr(i));
+    }
+}
+
+/// 延迟建 key：boot 之前（`ROOT_REAL_LEN == 0`）一行都不会走到这里，
+/// 那时 ld.so 自己的 TLS 可能还没立起来。建不出来就整体降级成不缓存。
+unsafe fn arena_key() -> Option<u32> {
+    match ARENA_KEY_STATE.load(Ordering::Acquire) {
+        1 => return Some(ARENA_KEY.load(Ordering::Relaxed)),
+        2 => return None,
+        _ => {}
+    }
+    if ARENA_KEY_LOCK
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return match ARENA_KEY_STATE.load(Ordering::Acquire) {
+            1 => Some(ARENA_KEY.load(Ordering::Relaxed)),
+            _ => None,
+        };
+    }
+    let mut k: u32 = 0;
+    let ok = pthread_key_create(&mut k, Some(arena_dtor)) == 0;
+    if ok {
+        ARENA_KEY.store(k, Ordering::Release);
+    }
+    ARENA_KEY_STATE.store(if ok { 1 } else { 2 }, Ordering::Release);
+    ARENA_KEY_LOCK.store(0, Ordering::Release);
+    if ok {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+unsafe fn arena_claim() -> Option<usize> {
+    let mut i = 0;
+    while i < ARENA_MAX {
+        if ARENA_TAKEN[i]
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let a = arena_ptr(i);
+            *a = Arena::NEW;
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 取本线程的 arena。boot 之前、`NR_NOCACHE=1`、槽位用尽时返回 None，
+/// 调用方一律退回「每次现算」的慢路径 —— 正确性不受影响，只是慢。
+unsafe fn arena() -> Option<*mut Arena> {
+    if ROOT_REAL_LEN == 0 || cache_off() {
+        return None;
+    }
+    let key = arena_key()?;
+    let cur = pthread_getspecific(key) as usize;
+    let idx = if cur != 0 {
+        cur
+    } else {
+        let i = arena_claim()?;
+        if pthread_setspecific(key, (i + 1) as *const u8) != 0 {
+            ARENA_TAKEN[i].store(0, Ordering::Release);
+            return None;
+        }
+        i + 1
+    };
+    let a = arena_ptr(idx - 1);
+    let g = PATH_EPOCH.load(Ordering::Acquire);
+    if (*a).epoch != g {
+        arena_release(a);
+        (*a).epoch = g;
+    }
+    Some(a)
+}
+
+/// close/dup2/dup3 之后调用：只让这一个 fd 号的旧映射作废。
 unsafe fn fd_cache_drop(fd: CInt) {
     if fd < 0 {
         return;
     }
-    let mut i = 0;
-    while i < FDC_MAX {
-        if FDC_FD[i] == fd {
-            FDC_FD[i] = -1;
-            FDC_LEN[i] = 0;
+    let f = fd as usize;
+    if f < FDGEN_MAX {
+        FD_GEN[f].fetch_add(1, Ordering::Release);
+    }
+    if let Some(ap) = arena() {
+        let a = &mut *ap;
+        let mut i = 0;
+        while i < AFDC_MAX {
+            if a.fdc_fd[i] == fd {
+                a.fdc_fd[i] = -1;
+                a.fdc_len[i] = 0;
+            }
+            i += 1;
         }
-        i += 1;
     }
 }
 
-/// 结构改动之后调用：所有缓存路径一律作废。
+/// 结构改动之后调用：所有线程的缓存路径一律作废。
 unsafe fn paths_invalidate() {
-    CWD_CACHE_LEN = 0;
-    FDC_GEN = FDC_GEN.wrapping_add(1);
+    PATH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    // 本线程自己的表立刻作废，别让同一个函数里后续的查询读到旧路径。
+    let _ = arena();
 }
-
-// ---------------------------------------------------------------------------
-// stat 的父目录 fd 缓存。
-//
-// 实测（RMX3357，`strace -c`，6000 次 stat）：一次 stat 要 9 条系统调用
-// ——readlinkat 9、openat 7.5、close 8.5、fstat 4、dup 3、fcntl 3，全花在
-// 「逐段打开 + 判定 symlink」上。stat 是桌面、node 模块解析、dpkg 查询里最热
-// 的调用，所以把「guest 父目录 → 宿主目录 fd」记下来：命中时退化成一条 fstatat。
-//
-// 只缓存目录 fd，不缓存 stat 结果——inode 内容始终由内核现算；任何结构改动
-// （rename/unlink/mkdir/…）会让整表失效，chdir 与挂载变化同理。
-const PFDC_MAX: usize = 16;
-const PFDC_KEY_MAX: usize = 192;
-const F_DUPFD_CLOEXEC: usize = 1030;
-static mut PFDC_FD: [CInt; PFDC_MAX] = [-1; PFDC_MAX];
-static mut PFDC_EPOCH: [u32; PFDC_MAX] = [0; PFDC_MAX];
-static mut PFDC_KEY: [[u8; PFDC_KEY_MAX]; PFDC_MAX] = [[0; PFDC_KEY_MAX]; PFDC_MAX];
-static mut PFDC_KL: [u8; PFDC_MAX] = [0; PFDC_MAX];
-static mut PFDC_NEXT: usize = 0;
 
 unsafe fn pfd_get(key: &[u8]) -> Option<CInt> {
-    if key.is_empty() || key.len() >= PFDC_KEY_MAX {
+    if key.is_empty() || key.len() >= APFD_KEY_MAX {
         return None;
     }
+    let a = &mut *arena()?;
     let mut i = 0;
-    while i < PFDC_MAX {
-        if PFDC_FD[i] >= 0
-            && PFDC_EPOCH[i] == FDC_GEN
-            && PFDC_KL[i] as usize == key.len()
-            && PFDC_KEY[i][..key.len()] == *key
+    while i < APFD_MAX {
+        if a.pfd_fd[i] >= 0
+            && a.pfd_kl[i] as usize == key.len()
+            && &a.pfd_key[i][..key.len()] == key
         {
-            return Some(PFDC_FD[i]);
+            return Some(a.pfd_fd[i]);
         }
         i += 1;
     }
@@ -6194,31 +6368,52 @@ unsafe fn pfd_get(key: &[u8]) -> Option<CInt> {
 }
 
 unsafe fn pfd_put(key: &[u8], fd: CInt) {
-    if fd < 0 || key.is_empty() || key.len() >= PFDC_KEY_MAX {
+    if fd < 0 {
         return;
     }
-    let at = PFDC_NEXT % PFDC_MAX;
-    PFDC_NEXT = PFDC_NEXT.wrapping_add(1);
-    if PFDC_FD[at] >= 0 {
-        syscall4(SYS_CLOSE, PFDC_FD[at] as usize, 0, 0, 0);
+    let a = match arena() {
+        Some(ap) => &mut *ap,
+        None => {
+            syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+            return;
+        }
+    };
+    if key.is_empty() || key.len() >= APFD_KEY_MAX {
+        // 存不进去就别把这个 fd 留在外面，否则每次都漏一个。
+        syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+        return;
     }
-    PFDC_FD[at] = fd;
-    PFDC_KL[at] = key.len() as u8;
-    PFDC_KEY[at][..key.len()].copy_from_slice(key);
-    PFDC_EPOCH[at] = FDC_GEN;
+    let at = (a.pfd_next as usize) % APFD_MAX;
+    a.pfd_next = a.pfd_next.wrapping_add(1);
+    if a.pfd_fd[at] >= 0 {
+        syscall4(SYS_CLOSE, a.pfd_fd[at] as usize, 0, 0, 0);
+    }
+    // 先写 key 再写 fd：顺序只影响本线程，但让「fd 有效」永远意味着
+    // 「key 也已经是这一条」，读起来不容易想错。
+    a.pfd_key[at][..key.len()].copy_from_slice(key);
+    a.pfd_kl[at] = key.len() as u8;
+    a.pfd_fd[at] = fd;
 }
 
 /// Read the kernel's real path for an already-open descriptor.
 unsafe fn fd_real_path(fd: CInt, out: &mut [u8; PATH_MAX]) -> Option<usize> {
-    if ROOT_REAL_LEN != 0 && fd >= 0 && !cache_off() {
-        let mut i = 0;
-        while i < FDC_MAX {
-            if FDC_FD[i] == fd && FDC_EPOCH[i] == FDC_GEN {
-                let l = FDC_LEN[i] as usize;
-                out[..l].copy_from_slice(&FDC_PATH[i][..l]);
-                return Some(l);
+    let g = if fd >= 0 && (fd as usize) < FDGEN_MAX {
+        FD_GEN[fd as usize].load(Ordering::Acquire)
+    } else {
+        0
+    };
+    if fd >= 0 {
+        if let Some(ap) = arena() {
+            let a = &mut *ap;
+            let mut i = 0;
+            while i < AFDC_MAX {
+                if a.fdc_fd[i] == fd && a.fdc_gen[i] == g && a.fdc_len[i] != 0 {
+                    let l = a.fdc_len[i] as usize;
+                    out[..l].copy_from_slice(&a.fdc_path[i][..l]);
+                    return Some(l);
+                }
+                i += 1;
             }
-            i += 1;
         }
     }
     let mut pb = [0u8; 32];
@@ -6237,13 +6432,16 @@ unsafe fn fd_real_path(fd: CInt, out: &mut [u8; PATH_MAX]) -> Option<usize> {
     while rl > 0 && out[rl - 1] == 0 {
         rl -= 1;
     }
-    if rl != 0 && rl < FDC_PATH_MAX && ROOT_REAL_LEN != 0 && fd >= 0 && !cache_off() {
-        let at = FDC_NEXT % FDC_MAX;
-        FDC_NEXT = FDC_NEXT.wrapping_add(1);
-        FDC_FD[at] = fd;
-        FDC_LEN[at] = rl as u16;
-        FDC_PATH[at][..rl].copy_from_slice(&out[..rl]);
-        FDC_EPOCH[at] = FDC_GEN;
+    if rl != 0 && rl < AFDC_PATH_MAX && fd >= 0 {
+        if let Some(ap) = arena() {
+            let a = &mut *ap;
+            let at = (a.fdc_next as usize) % AFDC_MAX;
+            a.fdc_next = a.fdc_next.wrapping_add(1);
+            a.fdc_path[at][..rl].copy_from_slice(&out[..rl]);
+            a.fdc_len[at] = rl as u16;
+            a.fdc_gen[at] = g;
+            a.fdc_fd[at] = fd;
+        }
     }
     (rl != 0).then_some(rl)
 }
