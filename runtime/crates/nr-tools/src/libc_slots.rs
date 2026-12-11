@@ -395,10 +395,10 @@ pub fn main(args: &[String]) {
     if notes.is_empty() {
         die("no PT_NOTE after the last LOAD to repurpose");
     }
-    let (note_idx, note) = notes.iter().max_by_key(|(_, p)| p.filesz).copied().unwrap();
-    if note.filesz > 0x40 {
-        die("PT_NOTE is larger than expected");
-    }
+    // The note's own bytes are discarded (the table slot is what we reuse), so
+    // there is no size assertion here: 2.39's single note is larger than 0x40,
+    // and rejecting it would break the noble libc for no reason.
+    let (note_idx, _) = notes.iter().max_by_key(|(_, p)| p.filesz).copied().unwrap();
 
     // The stub page wants to be *near* .text: a handful of glibc functions
     // begin with a ±1 MiB (`b.cond`/`cbz`) or ±32 KiB (`tbz`) branch, and a copy
