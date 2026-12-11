@@ -3849,6 +3849,43 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §89 2026-12-12 · 前台服务说明切到 Plasma 6
+
+### 做了什么
+
+`AndroidManifest.xml` 的 special-use 前台服务说明仍写着 GNOME desktop
+session，和当前固定启动的 KDE Plasma 6 / KWin Anland 会话不一致。本条目只改
+这项系统设置页可见文案，不改服务类型、进程模型或启动逻辑。对应代码提交为
+LinuxHub-2.0 `fb25b546`。
+
+### 验收真实输出
+
+提交范围只有 Manifest 一行：
+
+```text
+ app/src/main/AndroidManifest.xml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+```
+
+`git diff --check` 通过。APK 尚未重建，系统设置页实际显示仍属
+**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 必须用下一次 APK 覆盖安装后，在 Android 应用信息/前台服务说明处复查。
+2. 源码里仍有已停用的 GNOME 46 legacy 类与资产；本轮没有删除，避免在 KWin
+   首帧未验收前扩大改动面。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit fb25b546
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §88 2026-12-12 · 固定 KDE 26.04 离线包闭包
 
 ### 做了什么
