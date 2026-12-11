@@ -2840,3 +2840,43 @@ git revert --no-edit b71a887c 186748cc
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd
 git revert --no-edit c811d01
 ```
+
+## §66 2026-12-12 · KDE 会话启动脚本 + KWin 开发树包根
+
+### 做了什么
+
+1. `husk-wd 0f00fff`：新增 `producers/kde/ubuntu2604_v5/session.sh`（46 行）。
+   自带 `dbus-run-session` 引导，然后起 `kwin_wayland`（无 `--lockscreen`/`--global-shortcuts`）、
+   `plasmashell --replace`、`xdg-desktop-portal-kde`、polkit KDE agent；
+   环境契约只设 `ANLAND=1/ANLAND_SOCKET/ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1/QT_QPA_PLATFORM=wayland/XDG_*`，
+   **不设 `ANLAND_DRM_DEVICE`**。polkit agent 用 `command -v` 查找，避免写死 x86_64 路径。
+2. `LinuxHub-2.0 bc6277d3`：新增 `tools/offline/package-roots-ubuntu-26.04-kde-dev.txt`（129 个根）。
+   内容 = 运行时 28 个根 + resolute `kwin 6.6.4` 的完整 `Build-Depends`（从 Sources 索引解析）
+   + `build-essential/git/ca-certificates/curl`，用于容器内自编译 KWin，绕开 `apt-get build-dep`。
+
+### 验收真实输出
+
+```text
+$ wc -l tools/offline/package-roots-ubuntu-26.04-kde-dev.txt
+132        # 3 行注释 + 129 个包
+$ python3 (对照 resolute main+universe Packages 索引)
+roots 129 missing 0
+$ git -C husk-wd show --stat --oneline 0f00fff | tail -1
+ 1 file changed, 46 insertions(+)
+```
+
+两个产物都只是脚手架：**会话脚本未在真机跑过，开发树尚未构建 → 未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. `session.sh` 里 `plasmashell --replace` 的启动顺序与 `XDG_RUNTIME_DIR` 权限还没在真机验。
+2. 开发树 129 根里有版本敏感包（qt6-base-private-dev 等），解析结果会与运行时树不同版本，需比对。
+3. 编译 KWin 需要 `dpkg-buildpackage`，也就是要过 dpkg 1.23 在 2.43 树上的 canonicalize 缺陷——**还没解**。
+4. `session.sh` 未处理 Xwayland 是否启动；一期不接 Xwayland。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd && git revert --no-edit 0f00fff
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0 && git revert --no-edit bc6277d3
+```
