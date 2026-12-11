@@ -2547,3 +2547,104 @@ git checkout main                 # verse 工作全部留在分支上，main 不
 git branch -D verse               # 或者在 verse 上：git revert --no-edit 643e4564 90026b38
 adb uninstall com.linuxhub.verse  # 设备侧
 ```
+
+## §61 2026-12-11 · glibc 2.43 补丁链 + 26.04 底座在真机跑起来（含两个新缺陷）
+
+### 做了什么
+1. **libc-slots 认多 PT_NOTE**（`2ea08b8`）：resolute 的 libc 有 3 个 PT_NOTE
+   （build-id / ABI tag / GNU property），原代码断言"恰好一个"。改成取最后一个 LOAD 之后、
+   体积最大的那个（槽位页必须占用位于全部真实 LOAD 之后的程序头条目）。
+2. **返回值判定接受尾随 bl/blr**（`da63431`）：2.43 的 `_Fork` 里第二处 `set_robust_list`
+   后面紧跟 `bl 0x3cac0`，旧判定把它当 "RESULT USED" 整体拒绝。反汇编核对该 callee 是
+   `paciasp; stp; adrp x0,...` —— 先写后读，不消费返回值。
+3. **libc-slots 去掉 PT_NOTE 体积断言**（`3359447`）：上一版把 embed 的 `filesz > 0x40`
+   照搬过来，2.39 的 note 更大，noble 线当场被拒。node 字节内容本来就整体丢弃。
+4. **rootfs 工具支持 resolute**（`f85bfba` + `f7ecbc9`）：解析走 Pre-Depends、awk 虚包别名、
+   resolute 钉 coreutils-from-gnu / libapt-pkg7.0、内部 scan_main 从树里读 glibc 版本。
+
+### 验收真实输出
+**2.39 回归（证明没碰 noble 线，字节级）**
+```
+$ nr-tools libc-patch /tmp/lc239/.../libc.so.6 /tmp/libc-2.39-patched.so \
+    --table tools/loader/libc-interpose.txt --version 2.39 --expected tools/loader/libc-interpose.expected
+... ok - glibc 2.39, 105/110 hooks, clone3 1->0, set_robust_list 2->0, 1722920 -> 1777664 bytes,
+    sha256 49a8d4150510a263f572eb689b7e642253d9baafe38bb03b04c989e307ee8d45
+$ cmp /tmp/libc-2.39-patched.so tools/loader/libc-nop.so.6 && echo BYTE-IDENTICAL
+BYTE-IDENTICAL to tools/loader/libc-nop.so.6
+```
+**2.43 补丁（base tar 里的 2.43-2ubuntu2.3）**
+```
+  0x08bfb0  set_robust_list(99)  gap=2  result ignored
+  0x08c2cc  rseq(293)            gap=2  RESULT USED - do not nop   ← 靠 GLIBC_TUNABLES 关，不补
+  0x0c6ea4  set_robust_list(99)  gap=1  result ignored            ← 尾随 bl，本条修的就是它
+  0x0f6ab0  clone3(435)          gap=0  result used; ENOSYS fallback
+patched 3 site(s)
+ok - glibc 2.43, 105/110 hooks, clone3 1->0, set_robust_list 2->0, 1788240 -> 1843200,
+     sha256 0caf179e36a35923ce0a93beb390566ddbee755e49599f66ca27ac66b1db062c
+```
+**整树构建（宿主 x86_64，无 root/chroot，7m24s 含下载）**
+```
+81 packages, 29.0 MB
+libc: optional syscalls patched in /tmp/tree2604/usr/lib/aarch64-linux-gnu/libc.so.6
+loader: /tmp/tree2604-libld.so (built from this image's own ld.so)
+staged: 365 entries in usr/bin, usr-merge links ok
+tarball: /tmp/tree2604.tar.gz (38 MB)
+```
+**26.04 在真机上跑起来（shell 域，`/data/local/tmp/t2604`）**
+```
+HELLO-FROM-2604
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+aarch64
+ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43
+
+== fork/exec x3 ==   fork-ok-1 / fork-ok-2 / fork-ok-3
+```
+**GNU coreutils（死线）**
+```
+$ ls -la usr/bin/ln       ->  ln -> gnuln
+$ strings gnuln | grep -m1 GNU   ->  GNU coreutils
+$ ln --version | head -2  ->  ln (GNU coreutils) 9.7 / Packaged by Ubuntu (9.7-3ubuntu2.1)
+$ ls usr/lib/cargo/bin/coreutils  ->  (空，uutils 未进树)
+```
+**⚠ 硬链接在本机不可能成立（FACT，与 coreutils 实现无关）**
+```
+$ adb shell "cd /data/local/tmp && echo z > h1 && ln h1 h2"     ← 不经 Husk
+ln: cannot create hard link from 'h1' to 'h2': Permission denied
+$ 经 Husk，NR_LINK_STRICT=1
+ln: failed to create hard link 's2' => 's1': Permission denied
+$ 默认（非 strict）下 shim 用拷贝兜底 → rc=0，两个 inode、nlink=1
+```
+⇒ 简报里"`ln` 必须同 inode / nlink=2"这条**在这块 ROM 上无法满足**：`/data` 是 f2fs +
+SELinux 拒 link，Husk 的 link 实现有意降级为拷贝（`NR_LINK_STRICT=1` 才报错）。
+判别 GNU 与 uutils 只能用实现层证据（gnuln + "GNU coreutils" + 动态链接 + `ln --version`），
+不能用 inode/nlink。
+
+**⚠ 新缺陷 1：`dpkg -i` 在 2.43 树上失败（未定位）**
+```
+$ dpkg -i /tmp/coreutils_9.5-..._all.deb
+dpkg-split: error: cannot canonicalize pathname : File name too long
+dpkg: error processing archive ... (--install): subprocess dpkg-split returned error exit status 2
+
+$ dpkg-split -Qao /var/lib/dpkg/reassemble.deb <同文件>   → rc=1，stderr 为空
+$ dpkg-split --info <同文件>                              → "is not an archive part"（正常）
+$ 用假 dpkg-split 抓到的真实 argv: [-Qao] [/var/lib/dpkg/reassemble.deb] [<deb>]
+$ dpkg-query -l  ⇒ 首次失败（同一句 canonicalize），随后同参数复跑成功 ⇒ 间歇
+```
+旁证：`readlink /proc/self/fd/9` 只返回 64 字节（被 st_size 截断）。
+**未定位，不宣布原因**。影响面：初始化里那些 `dpkg -i` 小包步骤；镜像树本身不依赖它。
+
+### 剩下的坑
+1. `dpkg -i` 上条 —— 下次开工第一件事，怀疑点在 `/proc/self/fd` 的 readlink 截断与
+   `dpkg-split --auto` 的路径规范化。
+2. 硬链接：验收口径改成"实现层 + `NR_LINK_STRICT=1` 的 errno"，不要再拿 inode 判。
+3. 整树（780 包 GNOME 50）构建已开跑，产物 `/tmp/tree2604-gnome.tar.gz`，结果见 §62。
+4. 还没碰桌面：WD 后端在 mutter 50 上不存在，这是下一步主战场。
+
+### 怎么回滚
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit f7ecbc9 f85bfba 3359447 da63431 2ea08b8   # 工具链改动整组退回
+# 设备侧清掉实验树：
+adb shell "rm -rf /data/local/tmp/t2604 /data/local/tmp/tree2604.tar.gz /data/local/tmp/t2604-*.sh"
+# 宿主侧：/tmp/tree2604* /tmp/cache2604 /tmp/libc-2.43-* 全是构建产物，删掉即可
+```
