@@ -3795,3 +3795,56 @@ git revert --no-edit 9e9406d3
 ```
 
 本账本条目单独回滚即可。
+
+## §85 2026-12-12 · 26.04 离线 dpkg 自检修正 apt 库包名
+
+### 做了什么
+
+`tools/offline/verify-rootfs-dpkg.sh` 仍按 Ubuntu 24.04 的 `libapt-pkg6.0t64`
+做 apt 同源版本检查；Ubuntu 26.04 镜像实际安装的是 `libapt-pkg7.0`，导致包状态
+和 systemd/glibc 全部正常时仍在最后一组误报“缺包”。本条目只把该检查组的库包名
+改为 26.04 的名称，不修改 rootfs、dpkg 数据库或运行时。对应代码提交为
+LinuxHub-2.0 `1068dfe9`。
+
+### 验收真实输出
+
+修正前对正式资产的真实输出：
+
+```text
+OK  : 全部包 install ok installed
+OK  : systemd 全家   版本一致 (259.9-0ubuntu0.1)
+OK  : glibc            版本一致 (2.43-2ubuntu2.8)
+FAIL: apt 本体 组里缺包 libapt-pkg6.0t64
+FAIL
+```
+
+修正后：
+
+```text
+$ ./tools/offline/verify-rootfs-dpkg.sh \
+    app/src/main/assets/offline/rootfs-gnome-arm64.bin
+   status: 997004 字节, 22567 行
+OK  : 全部包 install ok installed
+OK  : systemd 全家   版本一致 (259.9-0ubuntu0.1)
+OK  : glibc            版本一致 (2.43-2ubuntu2.8)
+OK  : apt 本体       版本一致 (3.2.2ubuntu0.1)
+PASS
+```
+
+### 剩下的坑
+
+1. 该脚本只校验 dpkg 状态与三组关键包版本，不校验运行时 ELF 依赖、配置脚本
+   postinst 是否执行，也不替代真机 APT 安装测试。
+2. 正式 rootfs 尚未打入自研 KWin；资产替换后必须重新跑本检查。
+3. 本机没有原生 arm64 chroot，脚本只抽取数据；guest 运行态仍需 QEMU chroot
+   和 Android 真机分别验收。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 1068dfe9
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
