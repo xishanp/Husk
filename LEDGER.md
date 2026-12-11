@@ -2990,3 +2990,59 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <this-ledger-commit>
 # 本地重建产物可随时删除 /tmp/tree2604-kde* 与 /tmp/cache2604；不影响仓库
 ```
+
+## §69 2026-12-12 · KWin 6.6.7 Anland 后端首次真实 API 收敛
+
+### 做了什么
+
+1. 不重跑整棵 KWin，先用 ninja 提取四个 Anland 对象的真实编译命令，改成 `-fsyntax-only` 后逐个在 26.04 arm64 开发树中编译。
+2. 按编译器报错修正三处源码接口：
+   - `CompositingType::OpenGL` → KWin 6.6 的 `OpenGLCompositing`；
+   - 删除不存在的 `AnlandOutput::init()` 调用；
+   - `m_vsyncMonitor` 从抽象 `VsyncMonitor*` 改成实际创建的 `SoftwareVsyncMonitor*`，并补 `core/renderbackend.h` 以取得 `OutputFrame` 完整定义。
+3. 修改落在 husk-wd 的 `src/protocol/producers/kde/anland_backend/kwin/src/backends/anland/`，提交 `8f74781`。
+
+### 验收真实输出
+
+```text
+# 修正前，anland_backend.cpp
+error: 'OpenGL' is not a member of 'KWin::CompositingType'
+error: 'class KWin::AnlandOutput' has no member named 'init'
+
+# 修正前，anland_output.cpp
+error: 'class KWin::VsyncMonitor' has no member named 'setRefreshRate'
+error: invalid use of incomplete type 'class KWin::OutputFrame'
+
+# 修正后单文件编译
+=== anland_backend.cpp.o ===
+=== anland_output.cpp.o ===
+exit=0
+
+# 同一轮已通过
+anland_egl_backend.cpp: fsyntax-only exit=0
+anland_egl_layer.cpp: fsyntax-only exit=0
+```
+
+提交 diff 仅含 3 个 Anland 后端文件：
+
+```text
+anland_backend.cpp | 4 +---
+anland_output.cpp  | 1 +
+anland_output.h    | 4 ++--
+3 files changed, 4 insertions(+), 5 deletions(-)
+```
+
+完整 `kwin_wayland` 链接与真机 KWin 首帧：**未验证 NOT VERIFIED**，全量 Ninja 仍在运行。
+
+### 剩下的坑
+
+1. 单文件语法通过不等于静态库/共享库链接通过；仍需完整 `kwin_wayland` 目标。
+2. husk-wd 工作区还有 5 个 2026-12-05 的既有脏文件，本轮没有暂存、没有修改、没有提交。
+3. KWin 输入注入尚未实现，当前即使出首帧，键盘鼠标仍是已知缺口。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 8f74781
+```
