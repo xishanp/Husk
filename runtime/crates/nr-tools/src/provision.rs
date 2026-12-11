@@ -31,6 +31,11 @@ pub(crate) struct Pkg {
     pub(crate) filename: String,
     pub(crate) size: u64,
     pub(crate) depends: String,
+    /// `Pre-Depends` is not decoration: 26.04's `coreutils-from-gnu` pulls the
+    /// real GNU binaries through it (`Pre-Depends: gnu-coreutils`), so a resolver
+    /// that only walks `Depends` produces a tree whose /usr/bin/ln is a dangling
+    /// symlink to `gnuln`. Measured on the first resolute build (2026-12-11).
+    pub(crate) pre_depends: String,
 }
 
 fn die(msg: impl AsRef<str>) -> ! {
@@ -249,6 +254,7 @@ pub(crate) fn parse_index(text: &str, merge: &mut BTreeMap<String, Pkg>) {
         let mut filename = String::new();
         let mut size = 0u64;
         let mut depends = String::new();
+        let mut pre_depends = String::new();
         for line in block.lines() {
             if line.starts_with(' ') || line.starts_with('\t') {
                 continue;
@@ -262,6 +268,7 @@ pub(crate) fn parse_index(text: &str, merge: &mut BTreeMap<String, Pkg>) {
                 "Filename" => filename = v.trim().to_string(),
                 "Size" => size = v.trim().parse().unwrap_or(0),
                 "Depends" => depends = v.trim().to_string(),
+                "Pre-Depends" => pre_depends = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -280,9 +287,21 @@ pub(crate) fn parse_index(text: &str, merge: &mut BTreeMap<String, Pkg>) {
                     filename,
                     size,
                     depends,
+                    pre_depends,
                 },
             );
         }
+    }
+}
+
+/// Virtual package names the resolver has to map by hand: it does not read
+/// `Provides:`. 26.04's `awk` is virtual (`mawk | gawk` provide it) and several
+/// packages depend on it, so an unmapped `awk` prints MISSING and, worse, the
+/// dependent is left without its awk at all.
+fn dep_alias(name: &str) -> &str {
+    match name {
+        "awk" => "mawk",
+        _ => name,
     }
 }
 
@@ -324,12 +343,14 @@ pub(crate) fn resolve(
         };
         seen.insert(n.clone());
         out.push(pkg.clone());
-        for alts in dep_names(&pkg.depends) {
+        let mut groups = dep_names(&pkg.depends);
+        groups.extend(dep_names(&pkg.pre_depends));
+        for alts in groups {
             if alts.iter().any(|a| seen.contains(a) || skip.contains(a)) {
                 continue;
             }
             if let Some(first) = alts.first() {
-                queue.push(first.clone());
+                queue.push(dep_alias(first).to_string());
             }
         }
     }
