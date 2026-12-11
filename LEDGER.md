@@ -3529,3 +3529,53 @@ $ git diff --cached --stat
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 479bb721
 ```
+
+## §80 2026-12-12 · APT 源单测切到 resolute 基线
+
+### 做了什么
+
+全量 `:app:testDebugUnitTest` 抓到 1 个真实失败：
+
+```text
+UbuntuAptSourcesTest > pinsEveryUbuntuSourceToTheNobleBaseline FAILED
+java.lang.AssertionError at UbuntuAptSourcesTest.kt:14
+174 tests completed, 1 failed
+```
+
+产品代码 `UbuntuAptSources.kt` 已在 P2 切到 `resolute`，但测试仍要求 `noble` 且显式禁止 `resolute`。本次只改测试口径：
+
+1. 测试名改为 `pinsEveryUbuntuSourceToTheResoluteBaseline`；
+2. 四条 source 必须全部以 `.../ resolute` 开头；
+3. 反向断言改为禁止 `noble` / `plucky` / `oracular`。
+
+提交：`0c217ee2 test(verse): APT 源基线改为 resolute`。
+
+### 验收真实输出
+
+```text
+$ ./gradlew :app:testDebugUnitTest \
+    --tests 'com.doro.terminal.shell.linux.UbuntuAptSourcesTest' --no-daemon
+BUILD SUCCESSFUL in 34s
+79 actionable tasks: 2 executed, 77 up-to-date
+```
+
+```text
+$ git diff --cached --stat
+ .../UbuntuAptSourcesTest.kt | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+```
+
+全量 174 项单测的修复后最终复跑：待执行；真机 APT 访问：**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 需要再跑一次不带 `--tests` 的完整 `:app:testDebugUnitTest`，确认 174 项全绿。
+2. 清华镜像的 resolute 索引实际可达性、发布日期和包闭包尚未在真机验证。
+3. 这次只修测试漂移，不证明 26.04 包安装流程已完成。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 0c217ee2
+```
