@@ -3849,6 +3849,73 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §88 2026-12-12 · 固定 KDE 26.04 离线包闭包
+
+### 做了什么
+
+`build_offline_bootstrap.py` 新增 `kde` profile，直接复用 Ubuntu 26.04.1
+arm64 base、resolute 三套软件源与现有解析器，但输出独立的
+`offline-kde-26.04.lock.json` / `kde-packages-26.04.txt`，不再借 GNOME
+profile 生成 KDE 锁。KDE 运行时与开发包根都显式加入
+`coreutils-from-gnu`，避免 Essential 自动解析绕过 GNU coreutils 固定。
+对应代码提交为 LinuxHub-2.0 `9112bf4a`。
+
+### 验收真实输出
+
+生成命令与结果：
+
+```text
+$ python tools/offline/build_offline_bootstrap.py --profile kde
+mirror=https://ports.ubuntu.com/ubuntu-ports
+roots=28
+resolved_nodes=926
+bootstrap_packages=926
+reused_artifacts=0 downloads=926
+install_batches=26
+```
+
+锁内容与清单一致性：
+
+```text
+KDE_LOCK_OK roots=28 packages=926 manifest=926
+coreutils-from-gnu 0.0.0~ubuntu25 resolute
+kwin-wayland 4:6.6.7-0ubuntu0.1 resolute-updates
+plasma-workspace 4:6.6.7-0ubuntu0.1 resolute-updates
+xdg-desktop-portal-kde 6.6.7-0ubuntu0.1 resolute-updates
+libgl1-mesa-dri 26.2.4-1ubuntu1~26.04.1 resolute-updates
+```
+
+离线构建器与 rootfs 锁测试：
+
+```text
+Ran 9 tests in 0.012s
+OK
+```
+
+提交范围：
+
+```text
+ 5 files changed, 55744 insertions(+), 4 deletions(-)
+```
+
+### 剩下的坑
+
+1. 该命令只解析并锁定元数据，没有下载 926 个 DEB 或重建
+   `kde-26.04-arm64.tar`；离线 tar 仍属 **NOT VERIFIED**。
+2. `coreutils-from-gnu` 已显式入锁，但 `gnu-coreutils` 由固定 SHA 的 26.04.1
+   base rootfs 提供；仍需在最终镜像上复查 `usr/bin/ln -> gnuln` 与 `ln --version`。
+3. 包锁版本晚于此前 staging 快照时必须重建 staging，不能只改 lock 文案。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 9112bf4a
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §87 2026-12-12 · KDE rootfs 独立打包入口
 
 ### 做了什么
