@@ -307,6 +307,25 @@ fn writes_x0_only(insn: u32) -> bool {
     false
 }
 
+/// The syscall's result is *not* used when the next instruction still destroys
+/// x0 without reading it. `writes_x0_only` covers the mov/arith/load forms;
+/// `bl`/`blr` belong here too: the call's return value lands in x0, so any
+/// check of the syscall result would have had to happen before the call.
+///
+/// Evidence (glibc 2.43, `_Fork` at 0x0c6ea4): the `svc` is followed by
+/// `bl 0x3cac0`, and that callee starts with `paciasp; stp; adrp x0, ...` -
+/// it overwrites x0 before reading it. Treating the pair as "result ignored"
+/// is what makes the second 2.43 site patchable at all; the 2.39 shape only
+/// had one site, which ended in a mov.
+fn clobbers_x0(insn: u32) -> bool {
+    if writes_x0_only(insn) {
+        return true;
+    }
+    let is_bl = insn & 0xFC00_0000 == 0x9400_0000;
+    let is_blr = insn & 0xFFFF_FC1F == 0xD63F_0000;
+    is_bl || is_blr
+}
+
 fn is_branch(insn: u32) -> bool {
     insn & 0x7C00_0000 == 0x1400_0000
         || insn & 0xFE00_0000 == 0x5400_0000
@@ -434,7 +453,7 @@ pub(crate) fn scan_main(args: &[String]) -> ExitCode {
     );
     let sites = scan(&elf);
     for s in &sites {
-        let ignored = writes_x0_only(s.next);
+        let ignored = clobbers_x0(s.next);
         println!(
             "  {:#08x}  {}({})  gap={}  next={}  {}",
             s.vaddr,
@@ -467,7 +486,7 @@ pub(crate) fn scan_main(args: &[String]) -> ExitCode {
     }
     let bad = sites
         .iter()
-        .filter(|s| patchable(s.nr) && !writes_x0_only(s.next))
+        .filter(|s| patchable(s.nr) && !clobbers_x0(s.next))
         .count();
     if bad > 0 {
         println!("REFUSING: {bad} patchable site(s) use the syscall's return value; a nop there would change behaviour");
