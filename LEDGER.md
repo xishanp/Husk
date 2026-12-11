@@ -3283,3 +3283,51 @@ startplasma-wayland 不存在
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 6b7b6498
 ```
+
+## §75 2026-12-12 · UI 文案收敛到 Ubuntu 26.04 / KDE Plasma 6
+
+### 做了什么
+
+将 5 个用户可见文案文件从 Ubuntu 24.04 / GNOME 46 口径统一到 Ubuntu 26.04 / KDE Plasma 6：
+
+1. `app/src/main/assets/desktop/doro-fetch.sh`：终端横幅改为 `Ubuntu 26.04 | KDE Plasma 6`。
+2. `app/src/main/java/com/doro/terminal/shell/x11/LorieX11Runtime.kt`：首帧超时错误不再写死 GNOME。
+3. `app/src/main/java/com/java/myapplication/HomePage.kt`：环境标签 `GNOME` 改为 `KDE`。
+4. `app/src/main/java/com/java/myapplication/MainActivity.kt`：权限页、欢迎页、完成页改为 Plasma 6 / KWin 6.6 口径。
+5. `app/src/main/java/com/java/myapplication/X11Screens.kt`：设置页合成器信息与桌面启动等待文案改为 Plasma。
+
+提交：`50debb9f docs(verse): UI 文案切到 Ubuntu 26.04 / Plasma 6`。
+
+### 验收真实输出
+
+```text
+$ ./gradlew :app:compileDebugKotlin --no-daemon
+> Task :app:compileDebugKotlin
+BUILD SUCCESSFUL in 28s
+42 actionable tasks: 4 executed, 38 up-to-date
+```
+
+```text
+$ git diff --cached --stat
+ app/src/main/assets/desktop/doro-fetch.sh                        | 2 +-
+ app/src/main/java/com/doro/terminal/shell/x11/LorieX11Runtime.kt | 2 +-
+ app/src/main/java/com/java/myapplication/HomePage.kt             | 2 +-
+ app/src/main/java/com/java/myapplication/MainActivity.kt         | 8 ++++----
+ app/src/main/java/com/java/myapplication/X11Screens.kt           | 8 ++++----
+ 5 files changed, 11 insertions(+), 11 deletions(-)
+```
+
+仅验证 Kotlin 编译；真机界面文案与 Plasma 会话行为仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 文案已切 Plasma，但默认会话真正验收仍取决于自研 KWin Anland 后端完成全量构建、注入 rootfs 并出首帧。
+2. 仓库内仍有历史 GNOME 兼容类、测试和旧变更记录；运行链优先，不在本次文案提交中混入删除。
+3. 欢迎页“通常需要 5–10 分钟”和磁盘容量提示尚未按 26.04/KDE 实际镜像重新实测。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 50debb9f
+```
