@@ -3046,3 +3046,101 @@ anland_output.h    | 4 ++--
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd
 git revert --no-edit 8f74781
 ```
+
+## §70 2026-12-12 · Ubuntu 26.04 运行时三件套接入 LinuxHub App
+
+### 做了什么
+
+1. 把 `/tmp/tree2604-kde.tar.gz` 同路径覆盖到
+   `LinuxHub-2.0/app/src/main/assets/offline/rootfs-gnome-arm64.bin`；文件内容已是 Ubuntu 26.04 +
+   KDE Plasma 6 运行时树。该文件受 `.gitignore` 管理，不强行提交大二进制。
+2. 同一批次替换：
+   - patched glibc 2.43：`assets/husk/arm64-v8a/libc.so.6`；
+   - Husk Ubuntu 26.04 loader：`assets/husk/arm64-v8a/libld.so`。
+3. 同步修改 `LIBC_PATCHED_SHA256`、`LOADER_SHA256`、`EXPECTED_LIBC_RELEASE=2.43`、
+   `ASSET_REVISION`、`SYSTEM_IMAGE_SIZE/SHA256`、`ContainerPaths.DISTRIBUTION=ubuntu-26.04`。
+4. 初始化解包完成后写入 KDE 专用的 `.doro-plasma-6-ready` 标记，不再依赖 GNOME 46 镜像标记。
+5. 提交 `bb1ffcee`，diff 仅含 2 个二进制运行时文件和 3 个 Kotlin 源文件。
+
+### 验收真实输出
+
+```text
+rootfs bytes=840628487
+rootfs sha256=86caf4f37022b2e2b97fd1f62a437a490e94be664b196712ef5e5cfe81714aee
+
+libc bytes=1788240
+libc sha256=b786c0c6967fc7de38968660bed9316d42616f284f52e66b850a4b89cc96b0dd
+
+loader bytes=1398336
+loader sha256=dc32f5ec061b54677eef252eeebd35706126f180e4a9e9cc73ac674f3ebff5e6
+
+$ ./gradlew :app:testDebugUnitTest \
+    --tests 'com.doro.terminal.shell.linux.HuskHardwareAssetsTest' --no-daemon
+BUILD SUCCESSFUL in 55s
+
+commit bb1ffcee: 5 files changed, 27 insertions(+), 26 deletions(-)
+```
+
+真机重新初始化、26.04 解包和 KWin 首帧：**未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. rootfs 尚未注入自编译 KWin Anland 后端；当前树里的 `kwin_wayland` 仍是发行版二进制。
+2. App 的会话启动入口仍调用 GNOME 兼容层，KDE 入口尚未接上。
+3. Mesa 26.04 变体未在 Mali-G77 上跑过，`zink → PanVK → kbase` 仍待真机验证。
+4. 旧 myth 数据目录与包名未触碰；新包仍是独立 `com.linuxhub.verse` 数据目录。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit bb1ffcee
+# 被 .gitignore 的 rootfs 工作文件需从上一份构建产物重新覆盖：
+# /tmp 旧产物若已删除，则重新由 24.04 构建脚本生成；不得改用 git checkout。
+```
+
+## §71 2026-12-12 · Mesa 切换 Ubuntu 26.04 resolute 变体
+
+### 做了什么
+
+1. 下载候选
+   `mesa-for-android-container_27.0.0-devel-20261129-r1_ubuntu_resolute_arm64.tar.gz`，
+   自行解包、实算 SHA256，不采用 GitHub API 的异常 digest 字符串。
+2. 仓库内以 `.tar` 名称保存 gzip 数据（避免 AAPT 把 `.gz` 自动解开），替换旧 noble 变体：
+   - 旧：`...20261025-r2_ubuntu_noble_arm64.tar`
+   - 新：`...20261129-r1_ubuntu_resolute_arm64.tar`
+3. 同步更新 `MESA_GPU_ASSET/SHA256/SIZE`，以及 `MesaGpuRuntime.VERSION`、
+   `libdril_dri.so` 与 `libgallium-27.0.0-devel.so` 的 size/SHA 校验。
+4. 提交 `253163e4`。
+
+### 验收真实输出
+
+```text
+asset bytes=12921151
+asset sha256=e17a5e5bf49b1fc111-128d41c2e574baf95fc71c467a8d80d6b4547e06cda330d
+
+libdril_dri.so bytes=144568
+libdril_dri.so sha256=7bb95018b15a16a8c5110bf4a2004e8f3a2dd8da923bf471f1ca3bb5ba825c94
+
+libgallium-27.0.0-devel.so bytes=24123760
+sha256=e0762c47ff3978105dbf89fde59bf8ed0027a5cddc44828bd09c97d0ee89651a
+
+$ ./gradlew :app:testDebugUnitTest \
+    --tests 'com.doro.terminal.shell.linux.HuskHardwareAssetsTest' --no-daemon
+BUILD SUCCESSFUL in 39s
+
+commit 253163e4: 3 files changed, 8 insertions(+), 8 deletions(-)
+```
+
+### 剩下的坑
+
+1. 只验证了包结构与静态文件校验；Vulkan ICD、PanVK 和 Mali-G77 真机加载均 **NOT VERIFIED**。
+2. `zink_dri.so` / `virtio_gpu_dri.so` 在新包里是符号链接，App 解包器是否保留全部链接语义要在设备树中复查。
+3. 旧 shader cache 与新 Mesa 不兼容，安装逻辑会清缓存；仍需确认清缓存后首帧不黑。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 253163e4
+```
