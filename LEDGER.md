@@ -3144,3 +3144,88 @@ commit 253163e4: 3 files changed, 8 insertions(+), 8 deletions(-)
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 253163e4
 ```
+
+## §72 2026-12-12 · Mesa 资产 SHA 常量纠偏
+
+### 做了什么
+
+1. 对 `MESA_GPU_ASSET` 的磁盘字节重新计算 SHA256，并把源码常量改为该实算值。
+2. 同步订正 LEDGER §71 中同一 digest 的展示文本。
+3. 提交：LinuxHub `00da6570`，账本订正 `1d4b087`。
+
+### 验收真实输出
+
+```text
+actual_len=64
+constant_len=64
+actual_nonhex=[]
+constant_nonhex=[]
+equal=True
+
+ledger_len=64
+ledger_nonhex=[]
+ledger_equal=True
+```
+
+源码提交 diff 仅 1 个 Kotlin 文件；账本提交 diff 仅 `LEDGER.md`。
+
+### 剩下的坑
+
+1. 常量与磁盘哈希已一致，但 `verifyAsset()` 真机读取 APK asset 的路径仍需设备实测。
+2. Mesa 运行时的 Vulkan/GL 加载仍未验证。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 00da6570
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit 1d4b087
+```
+
+## §73 2026-12-12 · App 包源与安装组件收敛到 Ubuntu 26.04 / Plasma 6
+
+### 做了什么
+
+1. `UbuntuAptSources` 从 Ubuntu 24.04 `noble` 切到 26.04 `resolute`。
+2. `ContainerConfig` 默认版本改为 `26.04`。
+3. 安装组件从 GNOME 46 改为 KDE Plasma 6：
+   - `kwin-wayland`, `kwin-common`, `plasma-desktop`, `plasma-workspace`;
+   - `systemsettings`, `kscreen`, `powerdevil`;
+   - 文件管理器从 Nautilus 改为 Dolphin，编辑器从 GNOME Text Editor 改为 Kate。
+4. `InstallComponent.GNOME` 枚举收敛为 `InstallComponent.PLASMA`，SetupCatalog 与单测同步。
+5. 提交 `48b22acd`，diff 仅 4 个包定义/测试文件。
+
+### 验收真实输出
+
+```text
+$ ./gradlew :app:testDebugUnitTest \
+    --tests 'com.doro.terminal.shell.linux.SetupCatalogTest' \
+    --tests 'com.doro.terminal.shell.linux.HuskHardwareAssetsTest' --no-daemon
+BUILD SUCCESSFUL in 50s
+
+commit 48b22acd
+4 files changed, 13 insertions(+), 13 deletions(-)
+```
+
+26.04 rootfs 内实际包版本已核对：
+
+```text
+kwin-wayland=4:6.6.7-0ubuntu0.1
+plasma-desktop=4:6.6.7-0ubuntu0.1
+plasma-workspace=4:6.6.7-0ubuntu0.1
+xdg-desktop-portal-kde=6.6.7-0ubuntu0.1
+```
+
+### 剩下的坑
+
+1. 这些组件定义尚未决定 App 首次初始化时是否还需要联网安装；当前主路径仍是整包镜像解压。
+2. App 实际默认会话入口仍指向 GNOME 兼容层，尚未接 Plasma 启动器。
+3. 中文语言包当前只保留通用 `language-pack-zh-hans` 与 Noto CJK；KDE 专属语言包未验证。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 48b22acd
+```
