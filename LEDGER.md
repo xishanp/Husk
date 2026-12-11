@@ -3682,3 +3682,59 @@ stat: '/data/local/tmp/tkde/ln82/b': No such file or directory
 cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次提交>
 ```
+
+## §83 2026-12-12 · 26.04 portal 补齐 GSettings schema 并通过 D-Bus 激活
+
+### 做了什么
+
+在 26.04 KDE 运行时树里模拟无 systemd 的 session bus，直接调用 `org.freedesktop.portal.Desktop`。首次激活暴露真实崩溃：`xdg-desktop-portal` 因缺少 `gschemas.compiled` 收到 SIGABRT。确认 XML schema 和 `gsettings-desktop-schemas` 包都在，但 nr-tools 解包没有执行 `glib-compile-schemas` 的 postinst。随后用运行时树内的 `glib-compile-schemas` 对同一份 schema 目录生成 `usr/share/glib-2.0/schemas/gschemas.compiled`，复制到独立 rootfs staging，并重新做 D-Bus 激活与 introspect。本条目只记账；正式 rootfs 资产尚未重打。
+
+### 验收真实输出
+
+修复前：
+
+```text
+Activating service name='org.freedesktop.portal.Desktop'
+GLib-GIO-ERROR **: No GSettings schemas are installed on the system
+Activated service 'org.freedesktop.portal.Desktop' failed:
+Process org.freedesktop.portal.Desktop received signal 6
+call_rc=1
+```
+
+修复后：
+
+```text
+$ glib-compile-schemas /usr/share/glib-2.0/schemas
+SCHEMAS_COMPILED_OK
+$ ls -lh usr/share/glib-2.0/schemas/gschemas.compiled
+-rw-r--r-- ... 45K ... gschemas.compiled
+```
+
+```text
+Activating service name='org.freedesktop.portal.Desktop'
+Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+Successfully activated service 'org.freedesktop.portal.Documents'
+Successfully activated service 'org.freedesktop.portal.Desktop'
+```
+
+`gdbus introspect` 已返回 `/org/freedesktop/portal/desktop` 的
+`org.freedesktop.portal.Trash`、`MemoryMonitor`、`GameMode`、`ProxyResolver` 等接口。
+仍有非致命告警：无 system bus 时 RealtimeKit proxy 不可接、location/camera 缺 access impl；KDE 文件选择后端尚未在真实 Wayland 会话中触发。
+
+### 剩下的坑
+
+1. `gschemas.compiled` 目前只在 staging 和构建树里；原 `rootfs-gnome-arm64.bin` 仍缺它，必须随本轮镜像重打进入正式资产。
+2. 只证明了 portal 前端 D-Bus 激活，未证明 `xdg-desktop-portal-kde` 在 KWin Wayland socket 出现后能提供 FileChooser。
+3. 无 systemd user session 下，RealtimeKit/access impl 的告警仍在；文件选择、提权、设置各三次真机验收为 **NOT VERIFIED**。
+4. 测试是在开发 chroot 中完成，尚未覆盖 App 私有目录、Husk shim 的文件语义和真实 Android session bus。
+
+### 怎么回滚
+
+本条目只追加 `LEDGER.md`，回滚账本提交即可；staging 可整体删除后从原资产重新解包：
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次提交>
+# 仅构建 staging，不影响正式资产：
+rm -rf /Users/l/verse-kwin-rootfs-stage
+```
