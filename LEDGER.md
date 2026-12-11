@@ -2711,3 +2711,88 @@ git checkout main && git branch -D codex/verse-kde
 # 宿主临时文件（kwin 源码只作 API 参考，不入库）
 rm -rf /tmp/kwin-src /tmp/kwin_6.6.4.orig.tar.xz /tmp/resolute-universe-sources.gz
 ```
+
+## §63 2026-12-12 · KWin 6.6 Anland 后端骨架落盘（14 文件 / 870 行）
+
+### 做了什么
+
+1. `husk-wd/src/protocol/producers/kde/` 新目录（与 `producers/gnome/` 平行）：
+   - `anland_backend/kwin/src/backends/anland/`：`AnlandBackend`（`OutputBackend`）、
+     `AnlandOutput`（`BackendOutput`）、`AnlandEglBackend`（`EglBackend`）、
+     `AnlandEglLayer`（`OutputLayer`）、`CMakeLists.txt`；
+   - `libdisplay_producer/`、`common/` 是指向 husk-wd 协议层的符号链接（复制时 `cp -aL` 解引用）；
+   - `ubuntu2604_v5/`：`kwin.patch`（55 行，只加挂载点）、`build.sh`、`startup.sh`。
+2. 出帧路径：`anland_de_backend_get_writable_target()` → `anland_device_get_fb()` →
+   `EglBackend::importDmaBufAsTexture()` → `GLFramebuffer` → `RenderTarget`；
+   收帧：`glFlush()` → `anland_de_backend_commit()` → `anland_de_backend_present()`。
+3. 后端选择走环境变量 `ANLAND=1`，**不新增 `--anland` 命令行选项**；`startup.sh` 显式不设
+   `ANLAND_DRM_DEVICE`（这条链根本不打开 DRM 节点）。
+4. husk-wd 提交 `0c81269`（分支 `codex/verse-kde`）。
+
+### 验收真实输出
+
+```text
+$ git -C husk-wd show --stat --oneline 0c81269 | tail -2
+ 14 files changed, 870 insertions(+)
+$ wc -l src/protocol/producers/kde/ubuntu2604_v5/kwin.patch
+55
+$ grep -c "ANLAND_DRM_DEVICE" src/protocol/producers/kde/ubuntu2604_v5/startup.sh
+0
+```
+
+代码未经编译（宿主是 x86_64 macOS，KWin 是 Linux-only）→ **未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 编译尚未发生；首次必须在 26.04 容器里跑 `build.sh`，预计暴露 API 细节错误（`GLFramebuffer`/`FileDescriptor`/`OutputMode::Flag` 等）。
+2. 多平面缓冲只实现单平面导入；消费方若给多平面需补 `planeCount`。
+3. 首帧的 `acquire_fence_fd` 固定 -1；KWin 的渲染 fence 还没接 `set_render_fence`。
+4. 输入后端（`poll_input_event` → KWin）一行没写，键盘鼠标会没反应。
+5. `build.sh` 里 `rm -rf "$TREE/src/backends/anland"` 仅为容器内构建目录服务，不在仓库层执行。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 0c81269        # 只退骨架，保留 §62 文档
+```
+
+## §64 2026-12-12 · 26.04 KDE 包根清单（31 行）+ 整树构建开跑
+
+### 做了什么
+
+1. 新增 `LinuxHub-2.0/tools/offline/package-roots-ubuntu-26.04-kde.txt`（31 行，28 个根包）：
+   plasma-workspace / plasma-desktop / kwin-wayland / kwin-common / libkwin6 /
+   kscreen / powerdevil / plasma-pa / plasma-nm / systemsettings / breeze(-icon-theme) /
+   dolphin / konsole / kate / xdg-desktop-portal-kde / polkit-kde-agent-1 / fcitx5 等。
+2. 用 nr-tools 在宿主直接解包构建（不跑 postinst，只做树）：`--suite resolute --arch arm64 --cache /tmp/cache2604`。
+3. 首次跑出 `MISSING kf6-kio-bin`——该包在 resolute 不存在，已从清单删除后重跑。
+
+### 验收真实输出
+
+```text
+$ wc -l tools/offline/package-roots-ubuntu-26.04-kde.txt
+31
+$ tail -4 /tmp/kde-build.log
+MISSING qt6-base-private-abi
+MISSING perlapi-5.40.1
+996 packages, 660.6 MB
+MISSING kf6-kio-bin
+```
+
+`996 packages, 660.6 MB` 是解析结果；下载与解包进行中，**tar 尚未生成 → 未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 660.6 MB 的下载要跑一段时间；下完还要解包 996 个包，`/tmp/tree2604-kde.tar.gz` 才算数。
+2. `MISSING qt6-base-private-abi` / `perlapi-5.40.1` 是虚包，需确认运行时不缺对应实体。
+3. 尚未生成 `offline-gnome-26.04` 同级的 KDE lock（`build_offline_bootstrap.py --profile` 目前只有 bootstrap/gnome24/gnome 三个）。
+4. `kf6-kio-bin` 删除后清单只剩 28 个根，KIO 的运行时二进制可能由 `libkf6kio*` 自带，需在树里核。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 261783b7
+# 宿主构建产物：/tmp/tree2604-kde* /tmp/kde-build.log，删掉即可
+```
