@@ -3229,3 +3229,57 @@ xdg-desktop-portal-kde=6.6.7-0ubuntu0.1
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 48b22acd
 ```
+
+## §74 2026-12-12 · App 默认入口切换为 Plasma 6 + 自研 Anland 后端
+
+### 做了什么
+
+1. 新增 `PlasmaDesktopCompatibility`：
+   - 用环境变量 `ANLAND=1` 选择 KWin 后端，显式不传上游 `--anland`；
+   - `ANLAND_SOCKET=/run/husk/display.sock`，经 Husk 路径映射接 WdRuntime；
+   - `ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1`、`QT_QPA_PLATFORM=wayland`、`XDG_CURRENT_DESKTOP=KDE`；
+   - 等 `kwin_wayland` 发布 `wayland-0` 后才启动 `plasmashell --replace`；
+   - 同一会话内拉起 `xdg-desktop-portal`、`xdg-desktop-portal-kde`、polkit KDE agent。
+2. `LinuxContainerManager.startDesktop()` 删除 GNOME session/system-services 启动链，改走上述 Plasma 脚本。
+3. `stopDesktopSession()` 不再调用 GNOME stop script；残留进程白名单改为 KWin/Plasma/portal/polkit。
+4. `ensureGnomeSessionAssets()` 收敛为 `ensurePlasmaSessionAssets()`：只复制 PipeWire、PulseAudio、媒体与 V4L2 资源，不写 GNOME overlay/extension/theme。
+5. 新增 `PlasmaDesktopCompatibilityTest`，提交 `6b7b6498`。
+
+### 验收真实输出
+
+```text
+$ ./gradlew :app:testDebugUnitTest \
+    --tests 'com.doro.terminal.shell.linux.PlasmaDesktopCompatibilityTest' \
+    --tests 'com.doro.terminal.shell.linux.HuskHardwareAssetsTest' --no-daemon
+BUILD SUCCESSFUL in 40s
+
+commit 6b7b6498
+4 files changed, 136 insertions(+), 130 deletions(-)
+```
+
+测试明确断言：
+
+```text
+ANLAND=1 存在
+ANLAND_SOCKET=/run/husk/display.sock 存在
+XDG_CURRENT_DESKTOP=KDE 存在
+--anland 不存在
+gnome-shell 不存在
+startplasma-wayland 不存在
+```
+
+真机 Plasma 首帧、面板、动效、portal/polkit：**未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 自编译 KWin Anland 后端尚未完成全量链接并注入 rootfs；App 现在会调用树里发行版 `kwin_wayland`，预期失败。
+2. KWin 输入后端尚未实现，当前只解决“谁来启动会话”，没有解决键鼠注入。
+3. 系统 D-Bus 与 logind 的启动策略在 Plasma 路径还未独立验收；这一段要先过 KWin 首帧门再补。
+4. 旧 GNOME 兼容类与测试仍留在仓库但已不在默认启动链；后续应按独立提交删除，避免和运行修复混在一起。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 6b7b6498
+```
