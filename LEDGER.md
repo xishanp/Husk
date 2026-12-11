@@ -3849,6 +3849,53 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §87 2026-12-12 · KDE rootfs 独立打包入口
+
+### 做了什么
+
+新增 `tools/offline/capture-kde-rootfs-image.sh`，不再复用带 Chromium/Electron
+硬检查的旧 GNOME 打包脚本。脚本要求输入已初始化的 Ubuntu 26.04 / Plasma 6
+staging 树，硬检查私有 Anland `kwin_wayland`、私有与发行版 `libkwin.so.6.6.7`、
+Plasma 6 入口、GNU `gnuln` 及 `usr/bin/ln -> gnuln`，随后以单个 gzip tar 流
+生成稳定路径资产，并复查归档内必需条目。对应代码提交为 LinuxHub-2.0
+`540a3d61`。
+
+### 验收真实输出
+
+脚本语法与补丁空白检查通过：
+
+```text
+$ bash -n tools/offline/capture-kde-rootfs-image.sh
+$ git diff --check
+```
+
+提交范围只有脚本本身：
+
+```text
+ tools/offline/capture-kde-rootfs-image.sh | 94 +++++++++++++++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+```
+
+完整打包尚未执行，结果为 **NOT VERIFIED**。原因是私有
+`/opt/linuxhub/kwin-anland/bin/kwin_wayland` 尚未由交叉构建产出并注入 staging。
+
+### 剩下的坑
+
+1. 必须等 Anland KWin 构建成功、ARM64 ELF 与动态依赖检查通过后才能首次实跑。
+2. 首次实跑后还要核对归档条目数、gzip 完整性、解包大小和真机冷启动。
+3. 新镜像生成后必须同步 `SYSTEM_IMAGE_SIZE`、`SYSTEM_IMAGE_SHA256`、
+   `ASSET_REVISION` 与 `rootfs-image.lock.json`，否则旧容器不会刷新。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 540a3d61
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §86 2026-12-12 · Plasma 入口固定私有 Anland KWin
 
 ### 做了什么
