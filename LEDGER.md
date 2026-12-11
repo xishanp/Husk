@@ -3117,7 +3117,7 @@ git revert --no-edit bb1ffcee
 
 ```text
 asset bytes=12921151
-asset sha256=e17a5e5bf49b1fc111-128d41c2e574baf95fc71c467a8d80d6b4547e06cda330d
+asset sha256=e17a5e5bf49b1fc11128d41c2e574baf95fc71c467a8d80d6b4547e06cda330d
 
 libdril_dri.so bytes=144568
 libdril_dri.so sha256=7bb95018b15a16a8c5110bf4a2004e8f3a2dd8da923bf471f1ca3bb5ba825c94
