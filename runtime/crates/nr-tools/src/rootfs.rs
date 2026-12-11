@@ -45,17 +45,28 @@ ncurses-bin bash coreutils dash dpkg diffutils findutils grep sed tar gzip xz-ut
 libselinux1 libpcre2-8-0 libattr1 libacl1 libmd0 libbz2-1.0 liblzma5 libseccomp2 libcap2 \
 util-linux procps less apt libgnutls30t64 libgcrypt20 libgpg-error0 libidn2-0 libunistring5 \
 libp11-kit0 libffi8 libtasn1-6 libnettle8t64 libhogweed6t64 libgmp10 liblz4-1 libzstd1 \
-libsystemd0 libudev1 libxxhash0 libapt-pkg6.0t64 ubuntu-keyring \
+libsystemd0 libudev1 libxxhash0 APT_PKG ubuntu-keyring \
 libc-bin locales acl mawk libssl3t64";
 
 /// `--packages` is an additive package list, not a replacement for the base
 /// system.  Replacing BASE used to make a 787-package desktop tree with no
 /// `bash`, `dash`, `coreutils`, or `env`; the device-side installer then failed
 /// in pass 2 with `usr/bin/env: cannot open shared object file`.
-fn requested_packages(extra: &str) -> Vec<String> {
+/// apt's library moved packages for 26.04: noble ships `libapt-pkg6.0t64`,
+/// resolute ships `libapt-pkg7.0`. Keeping the old name in BASE makes `apt`
+/// resolve without its library, which only shows up when apt is first run.
+fn apt_pkg_for(suite: &str) -> &'static str {
+    if suite.starts_with("resolute") || suite == "26.04" {
+        "libapt-pkg7.0"
+    } else {
+        "libapt-pkg6.0t64"
+    }
+}
+
+fn requested_packages(base: &str, extra: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for name in BASE.split_whitespace().chain(extra.split_whitespace()) {
+    for name in base.split_whitespace().chain(extra.split_whitespace()) {
         if seen.insert(name) {
             out.push(name.to_string());
         }
@@ -210,8 +221,21 @@ pub fn main(argv: &[String]) {
 
     // `libc6` is unpacked like the rest, then patched: the guest loader and the
     // guest libc must agree on exactly the build this image carries.
-    let skip: HashSet<String> = HashSet::new();
-    let wanted = requested_packages(&packages);
+    let mut skip: HashSet<String> = HashSet::new();
+    let base = BASE.replace("APT_PKG", apt_pkg_for(&suite));
+    let mut wanted = requested_packages(&base, &packages);
+    // resolute (26.04) installs uutils by default: `coreutils` is a metapackage
+    // whose Pre-Depends list is `coreutils-from-uutils | coreutils-from-gnu`, and
+    // a resolver that takes the first alternative lands on the Rust rewrite. Its
+    // applets issue raw syscalls, so the path layer cannot see them - measured on
+    // the 26.04 base tarball: /usr/bin/ln -> ../lib/cargo/bin/coreutils/ln.
+    // Pin the GNU implementation and refuse the uutils one for this suite.
+    if suite.starts_with("resolute") || suite == "26.04" {
+        if !wanted.iter().any(|n| n == "coreutils-from-gnu") {
+            wanted.push("coreutils-from-gnu".to_string());
+        }
+        skip.insert("coreutils-from-uutils".to_string());
+    }
     let want = resolve(&index, &wanted, &skip);
     let total: u64 = want.iter().map(|p| p.size).sum();
     println!("{} packages, {:.1} MB", want.len(), total as f64 / 1e6);
@@ -393,10 +417,20 @@ Description: {name} (staged by nr-tools rootfs)\n\n"
         let libc = out.join("usr/lib/aarch64-linux-gnu/libc.so.6");
         if patch_libc && libc.exists() {
             let patched = out.join("usr/lib/aarch64-linux-gnu/libc.so.6.husk");
+            // The syscall sites are version-specific and the guard in `scan_main`
+            // defaults to 2.39, so every tree other than noble used to be refused
+            // with "this image says it is glibc X, this build expects 2.39". Read
+            // the version from the libc we are about to patch instead.
+            let libc_path = libc.display().to_string();
+            let libc_ver = crate::Elf::open(&libc_path)
+                .glibc_version()
+                .unwrap_or_else(|| die(format!("{libc_path}: no glibc version")));
             let rc = crate::scan_main(&[
                 "patch".to_string(),
-                libc.display().to_string(),
+                libc_path,
                 patched.display().to_string(),
+                "--version".to_string(),
+                libc_ver,
             ]);
             if rc == std::process::ExitCode::SUCCESS {
                 let _ = fs::rename(&patched, &libc);
@@ -420,10 +454,16 @@ Description: {name} (staged by nr-tools rootfs)\n\n"
                 die("no ld-linux-aarch64.so.1 in the staged tree");
             }
             let stage1 = out.join("usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1.nop");
+            let ld_path = orig.display().to_string();
+            let ld_ver = crate::Elf::open(&ld_path)
+                .glibc_version()
+                .unwrap_or_else(|| die(format!("{ld_path}: no glibc version")));
             let rc = crate::scan_main(&[
                 "patch".to_string(),
-                orig.display().to_string(),
+                ld_path,
                 stage1.display().to_string(),
+                "--version".to_string(),
+                ld_ver,
             ]);
             if rc != std::process::ExitCode::SUCCESS {
                 die("loader patch refused");
