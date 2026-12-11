@@ -2935,3 +2935,58 @@ dpkg: error processing archive /tmp/acl.deb (--install):
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd && git revert --no-edit d64bf41
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0 && git revert --no-edit 846731e4
 ```
+
+## §68 2026-12-12 · 26.04 KDE 运行时树落地 + 真机 shell 域冒烟
+
+### 做了什么
+
+1. 从官方 resolute `Packages` 索引按 `package-roots-ubuntu-26.04-kde.txt` 与 nr-tools BASE 根集解析完整闭包，
+   显式钉住 `coreutils-from-gnu`，剔除 `coreutils-from-uutils` / `rust-coreutils`；开发树把 `build-essential`
+   换成 `gcc`/`g++`/`make`，因为 26.04 的 `build-essential` 硬依赖 uutils。
+2. 全部 1000 个运行时 deb 先落 `/tmp/cache2604`，校验 sha256 后用 nr-tools `--debs` 直接解包到
+   `/tmp/tree2604-kde`，绕开慢速 index 重拉；生成 `/tmp/tree2604-kde.tar.gz`。
+3. 树内 glibc 2.43 的 3 个 syscall 站点已自动 patch；`husk-ldconfig` 生成 `/etc/ld.so.cache` 与
+   `/etc/ld.so.husk-path` 后，KWin 6.6.7 才能找到 `libpxbackend-1.0.so`。
+
+### 验收真实输出
+
+```text
+$ sha256sum /tmp/tree2604-kde.tar.gz
+86caf4f37022b2e2b97fd1f62a437a490e94be664b196712ef5e5cfe81714aee
+$ sha256sum /tmp/tree2604-kde/usr/lib/aarch64-linux-gnu/libc.so.6
+b786c0c6967fc7de38968660bed9316d42616f284f52e66b850a4b89cc96b0dd
+$ grep -c '^Package: ' /tmp/tree2604-kde/var/lib/dpkg/status
+1000
+$ readlink /tmp/tree2604-kde/usr/bin/ln
+gnuln
+$ file /tmp/tree2604-kde/usr/bin/gnuln
+ELF 64-bit LSB pie executable, ARM aarch64 ... GNU/Linux
+$ strings /tmp/tree2604-kde/usr/bin/gnuln | grep -m1 ...
+GNU coreutils
+
+真机 /data/local/tmp/tkde:
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+ldd (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43
+kwin 6.6.7
+```
+
+运行时树的 `kwin_wayland --version` 已真实执行；`kwin_wayland --virtual` 在 shell 域先被
+`bind() failed with error: Permission denied` 拦住（尚未进入 DRM/nullptr 阶段）→ **未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. shell 域不能在该路径创建 Wayland 文件 socket；需要 debuggable 测试包或 App 私有目录，不能用 shell 代替 App 域验收。
+2. `kde-bring-up` 脚本还没有把 `husk-ldconfig --library-path-file` 生成的 runpath 自动拼进 loader 搜索路径，
+   目前靠手工生成；否则 `libproxy.so.1` 的 RUNPATH 找不到 `libpxbackend`。
+3. xdg-desktop-portal-kde 和 polkit KDE agent 都在 `usr/lib/aarch64-linux-gnu/libexec/`，
+   session 脚本的 `command -v` / `/usr/libexec` 假设还没修。
+4. 运行时树尚未打进 App 资产，ASSET_REVISION / SYSTEM_IMAGE_SIZE / SYSTEM_IMAGE_SHA256 仍是旧值。
+
+### 怎么回滚
+
+```sh
+# 只回滚本条文档，不动已构建产物和源码
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <this-ledger-commit>
+# 本地重建产物可随时删除 /tmp/tree2604-kde* 与 /tmp/cache2604；不影响仓库
+```
