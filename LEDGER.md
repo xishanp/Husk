@@ -3848,3 +3848,51 @@ git revert --no-edit 1068dfe9
 cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
+
+## §86 2026-12-12 · Plasma 入口固定私有 Anland KWin
+
+### 做了什么
+
+`PlasmaDesktopCompatibility.sessionScript()` 之前从 guest `PATH` 启动发行版
+`kwin_wayland`，自研 Anland 后端即使打进 rootfs 也可能被系统原版遮蔽。现在会话
+固定使用 `/opt/linuxhub/kwin-anland/bin/kwin_wayland`，并把
+`/opt/linuxhub/kwin-anland/lib` 放在 `LD_LIBRARY_PATH` 前面，确保自研
+`libkwin.so.6.6.7` 只从私有目录解析。未使用上游 `--anland` 参数，仍由环境变量
+`ANLAND=1` 选择我方后端。对应代码提交为 LinuxHub-2.0 `24d74a1c`。
+
+### 验收真实输出
+
+定向 JVM 单测通过：
+
+```text
+$ ./gradlew :app:testDebugUnitTest \
+    --tests com.doro.terminal.shell.linux.PlasmaDesktopCompatibilityTest
+> Task :app:testDebugUnitTest
+BUILD SUCCESSFUL in 4s
+79 actionable tasks: 2 executed, 77 up-to-date
+```
+
+测试已断言脚本包含：
+
+```text
+/opt/linuxhub/kwin-anland/bin/kwin_wayland
+LD_LIBRARY_PATH=/opt/linuxhub/kwin-anland/lib:
+ANLAND=1
+ANLAND_SOCKET=/run/husk/display.sock
+```
+
+### 剩下的坑
+
+1. 私有目录尚未写进正式 rootfs，只有代码契约；KWin 二进制构建尚未完成。
+2. 需要用 `readelf -d` / `ldd` 证明私有二进制不会实际加载发行版同 soname 库。
+3. 真机首个 KWin 画面、Plasma 面板、动效均为 **NOT VERIFIED**。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 24d74a1c
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
