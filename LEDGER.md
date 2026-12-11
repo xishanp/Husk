@@ -3738,3 +3738,60 @@ git revert --no-edit <本次提交>
 # 仅构建 staging，不影响正式资产：
 rm -rf /Users/l/verse-kwin-rootfs-stage
 ```
+
+## §84 2026-12-12 · Plasma 会话接通私有 system D-Bus
+
+### 做了什么
+
+Plasma 启动链此前只创建了 session bus，没有启动容器内私有 system bus。
+`xdg-desktop-portal-kde` 与 `polkit-kde-authentication-agent-1` 因而没有可用的
+system-bus 端点，提权弹窗和依赖 system bus 的 portal 接口都会退化。
+
+在 `PlasmaDesktopCompatibility` 的会话脚本中、启动 KWin 之前调用既有的
+LinuxHub 私有 system-bus 初始化逻辑，并显式导出
+`DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket`。同时在
+`ensurePlasmaSessionAssets()` 中把 `linuxhub-system-bus.conf` 随 Plasma 资产
+落到 `/usr/local/share/linuxhub/`。对应代码提交为 LinuxHub-2.0 `9e9406d3`。
+
+### 验收真实输出
+
+定向 JVM 单测通过：
+
+```text
+$ ./gradlew :app:testDebugUnitTest \
+    --tests com.doro.terminal.shell.linux.PlasmaDesktopCompatibilityTest
+> Task :app:testDebugUnitTest
+BUILD SUCCESSFUL in 12s
+79 actionable tasks: 2 executed, 77 up-to-date
+```
+
+脚本契约已断言包含：
+
+```text
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+dbus-daemon --config-file='/usr/local/share/linuxhub/linuxhub-system-bus.conf'
+polkit-kde-authentication-agent-1
+xdg-desktop-portal-kde
+```
+
+真机会话中的 system-bus 建链、portal KDE FileChooser、polkit 提权弹窗均为
+**NOT VERIFIED**；当前 APK 也尚未包含本次提交。
+
+### 剩下的坑
+
+1. 单测只证明生成的 shell 契约，不证明 26.04 guest 内 `dbus-daemon` 能在 Husk
+   shim 下绑定 `/run/dbus/system_bus_socket`。
+2. 需要带新 APK 进真机，确认 `xdg-desktop-portal-kde` 与 polkit agent 的进程树
+   同时继承 `DBUS_SYSTEM_BUS_ADDRESS`、`WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`。
+3. 文件选择、提权、设置面板各三次不崩仍属后续验收门，尚未执行。
+
+### 怎么回滚
+
+回滚本次 LinuxHub 代码提交：
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 9e9406d3
+```
+
+本账本条目单独回滚即可。
