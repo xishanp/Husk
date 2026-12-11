@@ -373,20 +373,32 @@ pub fn main(args: &[String]) {
     // PT_NOTE is the only segment that can be repurposed without growing the
     // program header table, which is what patchelf-style tools do and what
     // `embed` already does for the loader.
+    //
+    // glibc 2.39 (noble) ships one note; 2.43 (resolute) ships three (build-id,
+    // ABI tag, GNU property), so "the" note does not exist any more. The slot
+    // page needs a table slot that sits *after* every real LOAD - the LOAD list
+    // must stay sorted by p_vaddr - so take the largest note after the last
+    // LOAD. The loader never reads its own notes at run time, so dropping the
+    // build-id here is harmless (same trade `embed` makes for 2.43 loaders).
+    let last_load_idx = e
+        .phdrs
+        .iter()
+        .rposition(|p| p.typ == PT_LOAD)
+        .unwrap_or_else(|| die("libc has no PT_LOAD"));
     let notes: Vec<(usize, crate::Phdr)> = e
         .phdrs
         .iter()
         .copied()
         .enumerate()
-        .filter(|(_, p)| p.typ == PT_NOTE)
+        .filter(|(i, p)| p.typ == PT_NOTE && *i > last_load_idx)
         .collect();
-    if notes.len() != 1 {
-        die(format!(
-            "expected exactly one PT_NOTE, found {}",
-            notes.len()
-        ));
+    if notes.is_empty() {
+        die("no PT_NOTE after the last LOAD to repurpose");
     }
-    let note_idx = notes[0].0;
+    let (note_idx, note) = notes.iter().max_by_key(|(_, p)| p.filesz).copied().unwrap();
+    if note.filesz > 0x40 {
+        die("PT_NOTE is larger than expected");
+    }
 
     // The stub page wants to be *near* .text: a handful of glibc functions
     // begin with a ±1 MiB (`b.cond`/`cbz`) or ±32 KiB (`tbz`) branch, and a copy
