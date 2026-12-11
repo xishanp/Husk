@@ -2387,3 +2387,62 @@ GPU 两条线分开配：高通 `GALLIUM_DRIVER=kgsl` / `FD_FORCE_KGSL=1`（上�
 - 运行时侧：Husk 不动（KDE 与 GNOME 对 loader 无差别）。
 
 **状态：NOT STARTED。**
+
+## §58 2026-12-06 · 换解析模型第一刀：stat 17.4 → 3 条 syscall（**已上真机，A/B 有数**）
+
+> 前置：`§56` 的四条落地方案 + `§54/§55` 的 seccomp 结论。本节是**实际改动的代码**与真机数据。
+
+### 58.1 探针结论（PLE110 / Android 16 / 6.6 内核，`.test` 包）
+
+**openat2 这条路是死的（FACT）**：`syscall(437,…)` 返回 **EPERM**，连非法 `resolve` 位也 EPERM
+（内核根本没看参数）；`syscall(999)` 同样 EPERM，而 `read(-1,…)` 正常返回 EBADF。
+⇒ 这台 ROM 的 app seccomp 是 `RET_ERRNO(EPERM)`，**不是 TRAP**。
+连带结论：`path-shim` 里那张「SIGSYS → 返 ENOSYS」应答表（`sigsys_answer`，437/291/439 全在表里）
+**在本机从来没被执行过**，`NR_SIGSYS=enosys` 是空转。`clone3(435)` 反而放行（EINVAL）。
+
+**绝对/相对比例（FACT，`git status` 1 万文件）**：相对 21,165（96.8%）、guest 绝对 341（1.6%）、
+`/proc/self/fd/*` 357（1.6%）。⇒ 收益不在「绝对路径前缀重写」，在相对路径直连。
+
+### 58.2 改了什么（`runtime/crates/path-shim`，loader `6ca596b0…`）
+
+1. `stat_via_parent_cache()`：把「父目录 fd 缓存 + 一条 `fstatat`」从**只给 lstat** 扩到 **stat** ——
+   先 `AT_SYMLINK_NOFOLLOW` 拿一次，`!S_ISLNK` 即答案，最终段真是软链才回落完整解析。
+   键仍是「文本父目录」，值是**只解析到父目录**的 fd（`rc::resolve_parent`，不跟最终段），
+   所以不会把链接目标的 fd 写成键（那是 2026-12-05 soffice 那条 bug）。
+2. `stat_single_rel()`：**单组件相对路径直连**。实测 `git status` 那 10,388 次 `fstatat` **全是单组件**
+   （`"f00.txt"`/`"repo"`，带 `/` 的 0 次）。单组件 ⇒ 没有中间组件 ⇒ `b836369` 的逃逸面不存在；
+   一律用 `NOFOLLOW` 调内核，最后一段是软链就不用它的结果。`NR_NOFAST=1` 可关（同机 A/B，不重打包）。
+3. `root_identity()`：去掉多余的 `fcntl(F_GETFD)`（`fstat` 自己就能分辨关掉/复用），每条路径调用省 1 条。
+4. `PFDC_MAX` 16 → 64（`git status` 那种 100 目录工作集才装得下）。
+
+### 58.3 真机数据（同一台机、同一会话内 A/B；跨会话绝对值不可比——机器状态差 25%）
+
+每条 `stat` 的系统调用（`strace -c`，2000 次，扣解释器基线）：**旧 17.4 → 新 ≈3**
+（`newfstatat` 1 + rootfs 存活 `fstat` 1 + `gettid` 1；旧版是 `readlinkat` 3.1 + `openat` 3.1 + `close` 4.1 + `fstat` 2 + `gettid` 2 + `dup`/`fcntl` 各 1）。
+
+| 项 | cache 全开 | cache=3（快路关） | 首轮无缓存 |
+|---|---|---|---|
+| `stat` 绝对 µs | **6.58** | 13.23 | 32.83 |
+| `lstat` 绝对 µs | **6.41** | 13.17 | 32.38 |
+| `dirfd` 单组件 `stat` µs | **4.67**（3 条 syscall） | — | 12.70（13 条） |
+| `git status` 1 万文件 | **62 ms** | 82 ms | 119 ms |
+| `/bin/true` ×200 启动 | **3.66 ms/次** | — | 7.78 ms/次 |
+| `find /usr/lib`（4101 个 .so） | 路径 syscall **48k** | — | 105k（`NR_NOFAST=1`） |
+
+⇒ 对**首轮无缓存**是 **5.0×**（stat）/ 2.1×（进程启动）；对**上一版 cache 全开**是 2.0×（同会话 cache3 对照）。
+`git status` 只涨 1.3×：它的 10,388 次 stat 走的是 `stat/lstat` 入口（吃第 1 条），**不是** dirfd 入口
+（`NR_NOFAST=1` 对它的 syscall 计数一个都没变：53,773 vs 53,762 行，铁证）。
+
+### 58.4 安全与正确性验收（全过）
+
+- `stat` 跟链 / `lstat` 不跟：`/tmp/ct/bashlink` → 1543048 字节 vs 13 字节，两个入口都对。
+- **绝对目标软链**：`→ /data/local/tmp/hostonly.txt`、`→ /system/bin/sh`，`stat`/`lstat`/dirfd 三个入口**全部 ENOENT**
+  （钳在 guest 根，`b836369` 没被破）。
+- `/sdcard` 的 `..`/`mkdir -p`/越界 `mkdir /sdcard/../../system` 行为与改前一致（后者仍拒绝）。
+- `git status --porcelain` 输出干净。
+- 冷启动：桌面正常起（无 139）。
+
+### 58.5 剩下的 3 条 syscall 还能再挖
+
+`newfstatat` 是必须的；另两条是纯记账：rootfs 存活 `fstat`（每条路径调用一次）和 `gettid`（锁/懒初始化 owner 判定）。
+两者换成线程本地/单次校验后地板是 **1–2 条**，但那要单开一轮，别和这次混。
