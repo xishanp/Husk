@@ -3434,3 +3434,41 @@ $ git diff --cached --stat
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd
 git revert --no-edit a5dfb3b
 ```
+
+## §78 2026-12-12 · 排空 KWin Anland scene 事件队列
+
+### 做了什么
+
+在 4 ms 呈现泵中加入 `anland_de_backend_dispatch()` 排空：
+
+1. 每拍最多排 4 批，每批容量为 `ANLAND_SCENE_EVENT_QUEUE`。
+2. KWin 通过 `get_writable_target()` 读 target，不需要事件对象，但 scene 仍会为每帧排队 `RENDER_TARGET_READY` / `BUFFER_RELEASED`；不排空会撞上硬队列上限。
+3. 对 `BUFFER_RELEASED.release_fence_fd >= 0` 显式 `close()`，避免每帧泄漏 release fence fd。
+
+提交：`3407d89 fix(kde): 排空 Anland scene 事件队列`。
+
+### 验收真实输出
+
+```text
+$ chroot /build/root /usr/bin/python3 /root/tmp/check-anland-input.py
+(exit 0，无编译错误)
+
+$ git diff --cached --stat
+ .../anland/anland_input_backend.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+```
+
+完整链接和真机连续帧：**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 这里丢弃 target-ready 对象是对的，但若后续 KWin 直接使用 scene 事件而不轮询 target，就要改成事件驱动。
+2. `BUFFER_RELEASED` 目前只关闭 fence，未把事件上报给 KWin；当前单全屏层路径不需要 per-window release，但多窗口/分层阶段要复核。
+3. KWin 全量构建仍使用旧的 CMake 配置，后续 3 个提交需要重新 configure + 增量构建。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 3407d89
+```
