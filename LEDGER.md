@@ -3849,6 +3849,55 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §91 2026-12-12 · KDE rootfs 归档强制 root 归属
+
+### 做了什么
+
+`capture-kde-rootfs-image.sh` 在 macOS 上读取 staging 时，归档会保留宿主
+`501/20` 归属；原命令虽有 `--numeric-owner`，但没有显式覆盖 UID/GID。现在在
+GNU tar 参数中加入 `--owner=0 --group=0`，确保镜像内所有条目都是 root 所有。
+不改变归档路径、格式、排除项或资产槽位。对应代码提交为 LinuxHub-2.0
+`9bfa696f`。
+
+### 验收真实输出
+
+`bash -n`、`git diff --check` 通过。在 Linux 容器中构造归属 `501:20` 的最小
+staging 树并实跑脚本，归档归属只有 `0/0`：
+
+```text
+d05c8e39ffc74e276a3b41e63443d7efec8b3ca169156640a3c06b2b9caa79cd  /tmp/rootfs-owner-test.tar.gz
+649 /tmp/rootfs-owner-test.tar.gz
+owners:
+0/0
+ln:
+lrwxrwxrwx 0/0               0 2026-12-11 23:05 ./usr/bin/ln -> gnuln
+```
+
+提交范围只有脚本一行：
+
+```text
+ tools/offline/capture-kde-rootfs-image.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+```
+
+真实 26.04 staging 镜像尚未重打，完整归档与真机冷启动仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 必须等私有 Anland KWin 构建成功并注入 staging 后，才能对约 2.1G 的真实树实跑。
+2. 还要检查归档内硬链接是否保留，以及 GNU `gnuln` 的版本和动态链接依赖。
+3. 新镜像生成后必须同步大小、SHA-256、`ASSET_REVISION` 与镜像锁。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 9bfa696f
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §90 2026-12-12 · 无 systemd 时显式启动基础 portal
 
 ### 做了什么
