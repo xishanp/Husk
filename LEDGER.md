@@ -3331,3 +3331,60 @@ $ git diff --cached --stat
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 50debb9f
 ```
+
+## §76 2026-12-12 · KWin Anland 输入后端接通键鼠与触摸
+
+### 做了什么
+
+1. 在 `husk-wd/src/protocol/producers/kde/anland_backend/kwin/src/backends/anland/` 新增 `AnlandInputDevice` 与 `AnlandInputBackend`：
+   - `InputBackend::createInputBackend()` 直接接管 HuskWD 的 `anland_device_poll_input()`；
+   - 4 ms 精确定时器非阻塞轮询，单次最多清 128 条，避免输入突发占死 KWin 主循环；
+   - KEY、PTR_MOTION、PTR_BUTTON、PTR_AXIS、TOUCH、TOUCH_FRAME 全部转成 KWin `InputDevice` 信号；
+   - 按键/按钮/触摸分别维护按下集合，避免重复 press/release；
+   - DISPLAY_REFRESH 事件同步 KWin RenderLoop 与 SoftwareVsyncMonitor 的刷新率。
+2. 只复用本仓 `libdisplay_producer/anland_device` 与已有 socket，不打开 DRM、不启动 libinput、不伪造 Wayland 客户端。
+3. 提交：`e38fa7a feat(kde): 接通 KWin Anland 键鼠与触摸输入`。
+
+### 验收真实输出
+
+在 KWin 6.6 的实际构建树中，用该目标已有的完整 g++ 参数执行单文件语法检查：
+
+```text
+$ chroot /build/root /usr/bin/python3 /root/tmp/check-anland-input.py
+(exit 0，无编译错误)
+```
+
+实际状态：
+
+```text
+moc 进度：219 / 409 headers
+KWin 全量目标：仍由 session 90310 构建中
+```
+
+```text
+$ git diff --cached --stat
+ .../anland/CMakeLists.txt       |   1 +
+ .../anland/anland_backend.cpp   |   6 +
+ .../anland/anland_backend.h     |   1 +
+ .../anland/anland_input_backend.cpp | 203 +++++++++++++++++++++++++++++
+ .../anland/anland_input_backend.h   |  73 ++++++++
+ .../anland/anland_output.cpp    |   9 +
+ .../anland/anland_output.h      |   1 +
+ 7 files changed, 294 insertions(+)
+```
+
+单文件语法检查通过；完整链接、moc、真机键鼠操作：**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 正在运行的 KWin 构建树是在新增输入文件之前配置的，本轮全量构建不会自动包含 `anland_input_backend.cpp`；首轮链接完成后必须重新 configure/增量构建确认 moc 与链接。
+2. 绝对坐标目前按设备缓冲区像素直接送入 KWin，尚未在真机验证缩放、旋转和刘海区域映射。
+3. TEXT_INPUT、剪贴板、相机、音频和 HDR action 仍未在此输入后端接通；它们不影响首帧门，但不能算终态完成。
+4. 输入按下集合在 consumer 掉线时尚未主动发送 release/cancel；真机拔插和重连要补。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit e38fa7a
+```
