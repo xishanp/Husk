@@ -2796,3 +2796,47 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 261783b7
 # 宿主构建产物：/tmp/tree2604-kde* /tmp/kde-build.log，删掉即可
 ```
+
+## §65 2026-12-12 · 阶段 1 两处收敛：字面量常量 + glibc 校验参数化
+
+### 做了什么
+
+1. `186748cc`（LinuxHub-2.0 / verse）：新增 `ContainerPaths.DISTRIBUTION = "ubuntu-24.04"` 与
+   `ROOTFS_REL`，把 7 个文件里的 11 处 `ubuntu-24.04` 字面量全部改为引用常量：
+   `ContainerPaths`、`HuskRuntimeStatus`、`HuskBridgeController`(2)、`LinuxContainerManager`(2)、
+   `X11Environment`(2)、`X11Screens`、`HuskRuntimeStatusTest`(2)。
+   其中 `GNOME_MARKER_PREFIX` 改为 `ContainerPaths.DISTRIBUTION + "-gnome-46-"`，
+   `rootfsReadyMarker` 写入改为 `"${ContainerPaths.DISTRIBUTION}-gnome\n"`。
+2. `b71a887c`（LinuxHub-2.0 / verse）：`HuskRuntime` 新增 `EXPECTED_LIBC_RELEASE = "2.39"`，
+   把 `check(... release == "2.39")` 与报错文案改成读该常量。**值本轮不动**，
+   等 26.04 资产（libc 补丁 sha + loader + ASSET_REVISION）一起切 2.43。
+3. `c811d01`（husk-wd / codex/verse-kde）：上一节后端骨架的两处编译卫生修正——
+   `checkGLError("Init")` 用 C 字符串、`anland_egl_layer.cpp` 补 `<unistd.h>`。
+
+### 验收真实输出
+
+```text
+$ sh gradlew :app:compileDebugKotlin --console=plain -q
+EXIT=0
+$ sh gradlew :app:testDebugUnitTest --tests "*HuskRuntimeStatusTest*" --console=plain -q
+EXIT=0
+$ grep -rn "ubuntu-24.04" --include="*.kt" app/src/main app/src/test
+app/src/main/java/com/doro/terminal/shell/linux/ContainerPaths.kt:42: const val DISTRIBUTION = "ubuntu-24.04"
+```
+
+只剩常量定义这一处；编译与单测通过只能证明"改没改坏"，**26.04 语义未验证 NOT VERIFIED**。
+
+### 剩下的坑
+
+1. `DISTRIBUTION` 的值仍是 `ubuntu-24.04`；切 26.04 时要连同 `GNOME_MARKER_PREFIX` 的 `46` 一起改（KDE 口径另起标记）。
+2. `EXPECTED_LIBC_RELEASE` 仍是 `2.39`，必须先有 2.43 的 `LIBC_PATCHED_SHA256` + resolute loader 才能翻。
+3. 这批改动没有装机复验；下一次装机要确认旧容器数据目录名变化后的行为（新包名本就不迁移）。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit b71a887c 186748cc
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit c811d01
+```
