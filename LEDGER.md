@@ -2446,3 +2446,104 @@ GPU 两条线分开配：高通 `GALLIUM_DRIVER=kgsl` / `FD_FORCE_KGSL=1`（上�
 
 `newfstatat` 是必须的；另两条是纯记账：rootfs 存活 `fstat`（每条路径调用一次）和 `gettid`（锁/懒初始化 owner 判定）。
 两者换成线程本地/单次校验后地板是 **1–2 条**，但那要单开一轮，别和这次混。
+
+## §59 2026-12-11 · LinuxHub P0：工作区两个未提交文件各自入库（myth 线，原样提交）
+
+### 做了什么
+工作区里两个未提交改动，按「一条 commit 一件事」拆成两条，落在 LinuxHub-2.0 的 `main`：
+
+1. `3628c394 fix(wd-input): 直接触摸改为忠实镜像 MotionEvent（几何锁存 + 收尾带坐标）`
+   `app/src/main/java/com/doro/terminal/shell/wd/WdTouchInput.kt`，+225/−92。
+   去掉 trace 打点；手势开始快照 desktop/view 几何并锁存；任何 TouchEnd 前补一次
+   TouchUpdate 到最终坐标（不再用 0,0）；每个 MotionEvent 一批一帧；Android 漏发 UP 的
+   指针在下次手势开始时按最后坐标关闭；单指长按到点、抬手时补一次右键。
+2. `57440df1 fix(settings): 摘掉「自动方向」与「直接触摸」两档，存量值一次性迁移`
+   `app/src/main/java/com/java/myapplication/X11Screens.kt`，+30/−4。
+   设置项只留横/竖与触摸板/模拟触摸；两道一次性迁移把老设备存的 `auto`/`3` 改成可用值并
+   落标记位；`forceOrientation` 未知值按横屏。
+
+没有改其它文件；没有格式化整文件；没有留调试代码。
+
+### 验收真实输出
+```
+$ git log --format='%h %s' -3
+643e4564 fix(selfcheck): guest 自检脚本不再写死旧包名
+90026b38 feat(verse): 换包名 com.linuxhub.verse / Verse-Sonnet，后缀全换新
+57440df1 fix(settings): 摘掉「自动方向」与「直接触摸」两档，存量值一次性迁移
+
+$ git show --stat --format='%h' 3628c394 | tail -3
+ .../com/doro/terminal/shell/wd/WdTouchInput.kt     | 317 +++++++++++++++------
+ 1 file changed, 225 insertions(+), 92 deletions(-)
+
+$ git show --stat --format='%h' 57440df1 | tail -3
+ .../main/java/com/java/myapplication/X11Screens.kt | 34 +++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+```
+compile 通过（`sh gradlew :app:compileReleaseKotlin` → BUILD SUCCESSFUL），无新增告警。
+
+### 剩下的坑
+- 直接触摸（touchMode=3）已从 UI 摘下，实现仍在；拖动窗口/图标的 guest 侧 bug 未修完。
+- 这两个修复是 **myth 线** 的改动，落在 main；verse 线（新包名）从同一 HEAD 拉分支，不回头合并。
+
+### 怎么回滚
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 57440df1   # 设置两档
+git revert --no-edit 3628c394   # 直接触摸
+```
+
+---
+
+## §60 2026-12-11 · verse 骨架：换包名与后缀，真机装包验证（不做数据迁移）
+
+### 做了什么
+新建分支 `verse`（从 main HEAD 拉出），三处改动、两条 commit：
+
+1. `90026b38 feat(verse): 换包名 com.linuxhub.verse / Verse-Sonnet，后缀全换新`
+   `app/build.gradle.kts` 5 行：`applicationId` → `com.linuxhub.verse`；`versionName` →
+   `Verse-Sonnet`；`versionCode 202` 与签名配置**未动**；debug 后缀 `.husk` → `.dbg`；
+   测试副本 `-PtestSuffix=.vtest` + `versionNameSuffix -vtest`。
+   后缀全取新值，目的：与 myth 线（`com.linuxhub.myth` / `.husk` / `Myth-Zeus`）在任何
+   设备上都不同包名、不同数据目录，互不覆盖。
+2. `643e4564 fix(selfcheck): guest 自检脚本不再写死旧包名`
+   `EnvironmentSelfCheck.kt`：guest 脚本里 `/sdcard/Android/data/com.linuxhub.myth/...` 两处
+   改成占位符 `__PKG__`，调用处用 `context.packageName` 填。不改的话换包名后自检会去测
+   上一个安装的外部目录（目录恰好存在时误报 ok，不存在时把共享存储记成坏）。
+
+### 验收真实输出
+```
+$ ~/Library/Android/sdk/build-tools/36.0.0/aapt2 dump badging app-release.apk | head -1
+package: name='com.linuxhub.verse' versionCode='202' versionName='Verse-Sonnet' ...
+
+$ ls -la app/build/outputs/apk/release/app-release.apk
+-rw-r--r--  1 l  staff  1946911112 Dec 11 23:29 app-release.apk
+
+$ adb -s UKHMMB8PYTGECMNV install -r app-release.apk
+Performing Streamed Install
+Success            （1:57.79 total）
+
+$ adb shell "pm list packages | grep -i linuxhub"
+package:com.linuxhub.verse
+
+$ adb shell "dumpsys package com.linuxhub.verse | grep -E 'versionCode|dataDir'"
+    versionCode=202 minSdk=28 targetSdk=28
+    dataDir=/data/user/0/com.linuxhub.verse
+
+$ adb shell "am start -n com.linuxhub.verse/com.java.myapplication.MainActivity"
+（截图 /tmp/verse-ui.png：停在「开始初始化」页，未点；ps | grep -c libld.so = 0）
+```
+**未验证**：与 myth 并存——用户在安装后手动卸载了 myth，设备上已无二者共存的现场。
+未做数据迁移（按设计）。
+
+### 剩下的坑
+- 界面文案仍是写死的「Ubuntu 24.04 · GNOME 46」，换底座时一起改（还没改）。
+- `.kotlin/sessions/` 是 gradle 产物，工作区会显示为 untracked；`.gitignore` 里还没有。
+- 这个包装的还是 24.04 的 1.5 GB rootfs 资产，只是骨架验证，不代表 26.04。
+
+### 怎么回滚
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git checkout main                 # verse 工作全部留在分支上，main 不受影响
+git branch -D verse               # 或者在 verse 上：git revert --no-edit 643e4564 90026b38
+adb uninstall com.linuxhub.verse  # 设备侧
+```
