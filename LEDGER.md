@@ -3388,3 +3388,49 @@ $ git diff --cached --stat
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd
 git revert --no-edit e38fa7a
 ```
+
+## §77 2026-12-12 · 驱动 KWin Anland 重连与逐帧回执
+
+### 做了什么
+
+修正 §76 输入后端只读输入、不推进呈现状态机的问题：
+
+1. 输入后端 `initialize()` 首次执行 `anland_de_backend_reconnect()` + `anland_de_backend_pump()`，让 deferred 连接在 consumer 到达后进入 live session 并发布首个 render target。
+2. 4 ms 定时器中每拍执行 `anland_de_backend_pump(present, 0)`，消费 consumer 的 buffer-ready ACK、retire in-flight commit、发布下一帧 target。
+3. consumer 掉线后每 100 ms 尝试一次 reconnect，避免 4 ms 热循环。
+
+这是首帧之后的硬门：原实现即使第一帧成功，也会因为 `inflight_commit` 永不退休而停住。
+
+提交：`a5dfb3b fix(kde): 驱动 Anland 重连与逐帧回执`。
+
+### 验收真实输出
+
+使用 KWin 6.6 实际构建参数再次执行单文件语法检查：
+
+```text
+$ chroot /build/root /usr/bin/python3 /root/tmp/check-anland-input.py
+(exit 0，无编译错误)
+```
+
+```text
+$ git diff --cached --stat
+ .../anland/anland_input_backend.cpp | 14 +++++++++++++-
+ .../anland/anland_input_backend.h   |  1 +
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+```
+
+完整 KWin 链接和连续帧真机输出：**NOT VERIFIED**。当前全量构建仍未包含这两个后续提交。
+
+### 剩下的坑
+
+1. 必须重新 configure 才把 `anland_input_backend.cpp` 纳入 KWin 目标；旧构建完成后要先跑一次增量构建。
+2. 当前 pending READY 事件由 `get_writable_target()` 轮询读取，没有消费 `anland_de_backend_dispatch()`；scene 事件队列是否会累计，需要真机长时间运行检查。
+3. 重连成功后输出尺寸/刷新率动态变化只会同步刷新率，模式尺寸仍可能停留在启动占位值。
+4. reconnect 间隔与 daemon 永久丢失时的退避策略尚未真机压测。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit a5dfb3b
+```
