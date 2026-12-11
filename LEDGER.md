@@ -3579,3 +3579,45 @@ $ git diff --cached --stat
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 0c217ee2
 ```
+
+## §81 2026-12-12 · 全量 App 单测复跑通过
+
+### 做了什么
+
+在 §80 修正 APT 测试口径后，不带过滤条件复跑全部 `app` 单元测试：
+
+```sh
+./gradlew :app:testDebugUnitTest --no-daemon
+```
+
+### 验收真实输出
+
+```text
+> Task :app:testDebugUnitTest
+BUILD SUCCESSFUL in 48s
+79 actionable tasks: 7 executed, 72 up-to-date
+```
+
+此前同一命令为：
+
+```text
+174 tests completed, 1 failed
+UbuntuAptSourcesTest > pinsEveryUbuntuSourceToTheNobleBaseline FAILED
+```
+
+本次复跑已无失败项。完整输出中的 Gradle/Java 警告是既有工具链告警；真机行为仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 单测只证明 JVM 契约，不证明 26.04 rootfs 能解包、启动、KWin 能出帧。
+2. `HuskRuntime` 仍会在 26.04 树上部署旧 mutter-14 资产；KDE 默认链不调用它，但属于需要后续独立清理的路径污染。
+3. KWin 全量构建仍在进行，当前提交尚未进入该构建目标。
+
+### 怎么回滚
+
+本条目只记录验收，无源码变更；若需回退 §80 口径：
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 0c217ee2
+```
