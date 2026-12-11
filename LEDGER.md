@@ -2648,3 +2648,66 @@ git revert --no-edit f7ecbc9 f85bfba 3359447 da63431 2ea08b8   # 工具链改动
 adb shell "rm -rf /data/local/tmp/t2604 /data/local/tmp/tree2604.tar.gz /data/local/tmp/t2604-*.sh"
 # 宿主侧：/tmp/tree2604* /tmp/cache2604 /tmp/libc-2.43-* 全是构建产物，删掉即可
 ```
+
+## §62 2026-12-12 · KDE 线重启：不采用上游 anland，自研 KWin 后端（方向定稿 + 端口清单入库）
+
+### 做了什么
+
+1. 用户拍板：verse 线只做 **KDE Plasma 6**，GNOME 50 / mutter 50 整段取消。
+   §61 里「780 包 GNOME 整树构建已开跑」的进程已终止，**无产物**；`/tmp/cache2604` 停在 81 个 deb（28 MB），未再增长。
+2. 核实「上游 KDE 后端能不能直接用」：答案是不能，且原因在源码里。
+   - resolute 的 KWin 是 `4:6.6.4-0ubuntu1`；
+   - 它自带的 `--virtual` 后端（最接近我方需求的形态）仍然硬依赖 DRM：
+     `src/backends/virtual/virtual_backend.cpp:24 findRenderDevice()` 走 `drmGetDevices2` + `DrmDevice::open`；
+     `virtual_egl_backend.cpp initializeEgl()` 用 `EGL_PLATFORM_GBM_KHR` + `drmDevice()->gbmDevice()`；
+     `doBeginFrame()` 用 `EglSwapchain::create(drmDevice()->allocator(), …)`。
+     天玑 MT6893 没有可用 DRM 节点，这条链在第一步就返回 `nullptr`。
+   - 上游 `SuperTurtleDev/anland` 的 KDE 后端正是从 DRM EGL 后端派生，所以**不搬它的实现**。
+3. 定下自研映射：`OutputBackend` → `AnlandOutputBackend`（`connect_to_deamon` + `get_screen_info`）、
+   `EglBackend` → `AnlandEglBackend`（`EGL_PLATFORM_SURFACELESS_MESA`，设备侧 `tests/hdr_native_test.c:231` 已验过）、
+   `OutputLayer` → `AnlandEglLayer`（`get_dmabuf_fd_at` 导入消费方缓冲，`set_render_fence` + `trigger_refresh` 出帧）。
+4. 端口清单落库：`husk-wd/docs/design/wd-kwin-port.md`（93 行），husk-wd 新分支 `codex/verse-kde`，提交 `154743e`。
+5. `kwin.patch` 一期范围收窄到两处挂载点（`src/CMakeLists.txt` + `src/main_wayland.cpp` 读 `ANLAND=1`），
+   **不加新的 `--anland` 命令行选项**，避免与上游入口混淆。
+
+### 验收真实输出
+
+```text
+$ gzip -dc /tmp/resolute-universe-sources.gz | awk '/^Package: kwin$/{f=1} ...'
+Package: kwin
+Version: 4:6.6.4-0ubuntu1
+ 3f9439760580a977d018daf4b35b62e5a1700def7b21c8dfbfc789d21378d7ad 8894068 kwin_6.6.4.orig.tar.xz
+
+$ shasum -a 256 /tmp/kwin_6.6.4.orig.tar.xz
+3f9439760580a977d018daf4b35b62e5a1700def7b21c8dfbfc789d21378d7ad  /tmp/kwin_6.6.4.orig.tar.xz
+
+$ git -C /Users/l/Documents/Codex/2026-08-10/husk-wd ls-tree -r --name-only HEAD | grep -ci kde
+0
+
+$ git -C /Users/l/Documents/Codex/2026-08-10/husk-wd show --stat --oneline 154743e
+154743e docs(kde): KWin 6.6 自研后端端口清单——不采用上游 DRM/GBM 实现
+ docs/design/wd-kwin-port.md | 93 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 93 insertions(+)
+```
+
+结论：**方向定稿、文档入库；后端代码 0 行，未验证 NOT VERIFIED。**
+
+### 剩下的坑
+
+1. `anland_backend/kwin/src/backends/anland/` 六个源文件只有计划，尚未落盘。
+2. 26.04 容器里还没有 kwin 源码与 build-deps；`apt-get source kwin` 需要 deb-src + 网络。
+3. surfaceless EGL 对 `EGL_EXT_image_dma_buf_import_modifiers` 的支持只在测试程序里验过一部分，KWin 侧未验。
+4. 消费方 dmabuf 的 modifier/stride 能否满足 KWin `GraphicsBuffer` 要求，未验。
+5. 26.04 镜像仍未生成，现 `rootfs-gnome-arm64.bin` 还是 24.04 + GNOME 46（1.54 GB）。
+6. dpkg 1.23 在 2.43 树上的 `cannot canonicalize pathname : File name too long` 未定位，会挡容器内装 build-deps。
+
+### 怎么回滚
+
+```sh
+# husk-wd：分支上只有这一条文档提交，整条分支丢弃即可
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git checkout main && git branch -D codex/verse-kde
+
+# 宿主临时文件（kwin 源码只作 API 参考，不入库）
+rm -rf /tmp/kwin-src /tmp/kwin_6.6.4.orig.tar.xz /tmp/resolute-universe-sources.gz
+```
