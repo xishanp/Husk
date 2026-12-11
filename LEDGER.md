@@ -2880,3 +2880,58 @@ $ git -C husk-wd show --stat --oneline 0f00fff | tail -1
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd && git revert --no-edit 0f00fff
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0 && git revert --no-edit bc6277d3
 ```
+
+## §67 2026-12-12 · dpkg-split 缺陷取证：推翻旧假设，改 CMake 直编
+
+### 做了什么
+
+1. 在真机 26.04 树（`/data/local/tmp/t2604`）上重新取证，逐条打掉 §61 的旧旁证：
+   - `exec 9</usr/bin/ln; readlink /proc/self/fd/9` → 15 字节 `/usr/bin/gnuln`，**没有 64 字节截断**；
+   - `realpath ""` / `stat ""` → `No such file or directory`（ENOENT），正常；
+   - `dpkg-split -s` 拆包成功，`-Qao`（= `--npquiet --auto -o`）直接跑 **rc=1、无报错**——
+     rc=1 的语义就是「不是分卷」，这是正常返回。
+2. 只有 `dpkg -i` 触发的那个 **fork 子进程**里，`dpkg-split` 才报
+   `cannot canonicalize pathname : File name too long`（exit 2）。同参数父进程直跑不复现。
+3. 由此确认：缺陷不在路径长度、也不在 readlink，而在**fork/exec 后 path-shim 的子进程状态**
+   （与 §61 记录的「首次失败、同参数复跑成功」的间歇性一致）。
+4. 绕开：`build.sh` 改为 `cmake -G Ninja` 直编 + `cmake --install`，不再依赖
+   `dpkg-buildpackage`；`USE_DPKG=1` 保留原打包路径。开发树补 `ninja-build`。
+
+### 验收真实输出
+
+```text
+== readlink 长度 ==
+lr-x------. 1 2000 2000 64 ... /proc/self/fd/9 -> /usr/bin/gnuln
+15
+/usr/bin/gnuln
+
+== 空串 ==
+realpath: '': No such file or directory
+stat: cannot statx '': No such file or directory
+/bin/sh: 1: cannot create : File name too long   # open("") 是 shim 自己的 errno 问题，另记
+
+== dpkg-split 直跑 ==
+$ dpkg-split -Qao /var/lib/dpkg/reassemble.deb /tmp/acl.deb
+rc=1
+
+== dpkg -i ==
+dpkg-split: error: cannot canonicalize pathname : File name too long
+dpkg: error processing archive /tmp/acl.deb (--install):
+ subprocess dpkg-split returned error exit status 2
+```
+
+`open("")` 返回 ENAMETOOLONG 也是 shim 与内核不一致处（内核给 ENOENT），但**不是**本缺陷的触发点。
+
+### 剩下的坑
+
+1. fork 子进程状态缺陷本身未修；App 初始化里的 `dpkg -i`（sudo/xz/证书等）仍会失败。
+2. `open("")` / 空路径 errno 映射待统一为 ENOENT。
+3. CMake 直编路径尚未跑过，首次编译预计有 API 编译错误要修。
+4. 未验证 KWin 是否能在无 DRM 的 surfaceless EGL 下建 context。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd && git revert --no-edit d64bf41
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0 && git revert --no-edit 846731e4
+```
