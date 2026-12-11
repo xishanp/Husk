@@ -3849,6 +3849,58 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §90 2026-12-12 · 无 systemd 时显式启动基础 portal
+
+### 做了什么
+
+Ubuntu 26.04 staging 中 `xdg-desktop-portal` 位于
+`/usr/libexec/xdg-desktop-portal`，不在 `PATH`。旧 Plasma 会话只查
+`command -v xdg-desktop-portal`，没有 systemd user session 时会漏启基础 portal，
+文件选择器请求可能无人承接。现在先查 `PATH`，再回退到 `/usr/libexec` 与
+`/usr/lib` 查找，和 KDE portal 后端、polkit agent 的启动方式一致。对应代码提交
+为 LinuxHub-2.0 `82284637`。
+
+### 验收真实输出
+
+首次测试断言因 `shellQuote()` 把单引号转成 `'\''` 而误报，产品脚本本身包含正确
+的 libexec 查找；测试改为断言未转义的路径片段后通过：
+
+```text
+$ ./gradlew :app:testDebugUnitTest \
+    --tests com.doro.terminal.shell.linux.PlasmaDesktopCompatibilityTest
+> Task :app:testDebugUnitTest
+BUILD SUCCESSFUL in 5s
+79 actionable tasks: 2 executed, 77 up-to-date
+```
+
+提交范围：
+
+```text
+PlasmaDesktopCompatibility.kt     | 6 ++++--
+PlasmaDesktopCompatibilityTest.kt | 2 ++
+2 files changed, 6 insertions(+), 2 deletions(-)
+```
+
+真机上的 portal D-Bus 激活、FileChooser 三次不崩仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 还需要在 guest 内确认 `xdg-desktop-portal`、`xdg-desktop-portal-kde`、
+   `polkit-kde-authentication-agent-1` 三个进程都继承 session/system bus 地址。
+2. 当前只是启动进程，D-Bus portal registry 是否能选中 `kde.portal` 要在真机日志
+   与 `busctl` 实查。
+3. KWin 首帧尚未验收，portal 门不能提前算通过。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 82284637
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §89 2026-12-12 · 前台服务说明切到 Plasma 6
 
 ### 做了什么
