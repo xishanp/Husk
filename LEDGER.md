@@ -3621,3 +3621,64 @@ UbuntuAptSourcesTest > pinsEveryUbuntuSourceToTheNobleBaseline FAILED
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 0c217ee2
 ```
+
+## §82 2026-12-12 · 26.04 coreutils 钉 GNU 实现并完成真机复验
+
+### 做了什么
+
+在 26.04 KDE 运行时树上复核并固定 GNU coreutils 口径：确认 `/usr/bin/ln -> gnuln`，`gnuln` 内包含 GNU coreutils 标记，dpkg 状态同时安装 `coreutils` 与 `coreutils-from-gnu`，且不存在 `/usr/lib/cargo/bin/coreutils`。随后把同一 `gnuln` 推到真机 `/data/local/tmp/tkde`，用树内 glibc 2.43 loader 实际执行版本检查与硬链接探针。本条目只记账，不改运行时代码。
+
+### 验收真实输出
+
+真机 UKHMMB8PYTGECMNV：
+
+```text
+$ ls -l /data/local/tmp/tkde/usr/bin/ln /data/local/tmp/tkde/usr/bin/gnuln
+lrwxrwxrwx ... /data/local/tmp/tkde/usr/bin/ln -> gnuln
+-rwxr-xr-x ... /data/local/tmp/tkde/usr/bin/gnuln
+
+$ LD=/data/local/tmp/tkde/usr/lib/aarch64-linux-gnu
+$ $LD/ld-linux-aarch64.so.1 --library-path $LD \
+    /data/local/tmp/tkde/usr/bin/gnuln --version
+ln (GNU coreutils) 9.7
+Packaged by Ubuntu (9.7-3ubuntu2.1)
+
+$ grep -n -A5 -E '^Package: (coreutils|coreutils-from-gnu)$' \
+    /data/local/tmp/tkde/var/lib/dpkg/status
+Package: coreutils-from-gnu
+Status: install ok installed
+Version: 0.0.0~ubuntu25
+Package: coreutils
+Status: install ok installed
+Version: 9.5-1ubuntu2+0.0.0~ubuntu25
+
+$ test -e /data/local/tmp/tkde/usr/lib/cargo/bin/coreutils && echo PRESENT || echo ABSENT
+UUTILS_ABSENT
+```
+
+硬链接探针：
+
+```text
+$ gnuln /data/local/tmp/tkde/ln82/a /data/local/tmp/tkde/ln82/b
+gnuln: failed to create hard link '/data/local/tmp/tkde/ln82/b' => '/data/local/tmp/tkde/ln82/a': Permission denied
+$ stat -c '%i %h %n' /data/local/tmp/tkde/ln82/a /data/local/tmp/tkde/ln82/b
+827245 1 /data/local/tmp/tkde/ln82/a
+stat: '/data/local/tmp/tkde/ln82/b': No such file or directory
+```
+
+实现层门禁通过：可执行文件自报 GNU coreutils 9.7，包关系钉在 `coreutils-from-gnu`，uutils 目录不存在。硬链接失败发生在 Android `/data/local/tmp` 的文件系统/SELinux 层，目标文件根本没有创建，不是 uutils 的“返回成功但静默拷贝”路径。真机最终 App 容器内的运行时硬链接行为仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. `/data/local/tmp` 本身拒绝 `link(2)`；最终必须以 App 私有目录中的 HuskRuntime 路径复验 `NR_LINK_STRICT=1` 的 errno 和默认兜底策略。
+2. 当前证据证明的是 staging 树与推到真机的同源文件；尚未证明最终压缩 rootfs 镜像会保留同样的 symlink、包状态和权限。
+3. rootfs 镜像重打后必须再次跑本条目，避免打包阶段把 `gnuln` 或 `/usr/bin/ln` 替换回 uutils 包装器。
+
+### 怎么回滚
+
+本条目只追加 `LEDGER.md`，回滚账本提交即可；不影响运行时：
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次提交>
+```
