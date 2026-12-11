@@ -3472,3 +3472,60 @@ $ git diff --cached --stat
 cd /Users/l/Documents/Codex/2026-08-10/husk-wd
 git revert --no-edit 3407d89
 ```
+
+## §79 2026-12-12 · 同步 26.04 KDE rootfs 镜像锁
+
+### 做了什么
+
+1. 发现 `tools/offline/test_rootfs_image_lock.py` 实跑失败：manager 已是 26.04 镜像 `840628487` / `86caf4f3…`，但 `rootfs-image.lock.json` 仍锁旧 24.04 镜像 `2400709559` / `0e58f83d…`。
+2. 只读核验当前 tar 后更新锁文件：
+   - size `840628487`；
+   - SHA-256 `86caf4f37022b2e2b97fd1f62a437a490e94be664b196712ef5e5cfe81714aee`；
+   - uncompressed size `2126906880`，archive entries `93089`；
+   - base tar SHA-256 `5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd`；
+   - KDE 组件版本与 KWin/Plasmashell/Dolphin/Kate/Konsole/System Settings/gnuln/glibc/loader 必需路径。
+3. 当前 slim 镜像不内置 Electron 应用与完成标记；更新测试口径为“App 解包后写 `.doro-rootfs-ready` / `.doro-plasma-6-ready`，vendor 应用独立安装”。
+4. 同步 `OFFLINE_ASSETS.md` 的当前镜像摘要。
+5. 提交：`479bb721 fix(verse): 同步 26.04 KDE rootfs 锁`。
+
+### 验收真实输出
+
+```text
+$ python3 tools/offline/test_rootfs_image_lock.py
+...
+Ran 3 tests in 0.010s
+
+OK
+```
+
+实际归档核验：
+
+```text
+sha256=86caf4f37022b2e2b97fd1f62a437a490e94be664b196712ef5e5cfe81714aee
+size=840628487
+gzip -l uncompressed=2126906880
+tar -tzf entries=93089
+```
+
+```text
+$ git diff --cached --stat
+ OFFLINE_ASSETS.md                       | 17 +++++----
+ tools/offline/rootfs-image.lock.json    | 67 +++++++++++++++++----------------
+ tools/offline/test_rootfs_image_lock.py | 25 +++++++++---
+ 3 files changed, 62 insertions(+), 47 deletions(-)
+```
+
+镜像解包到真机、初始化、KDE 会话：**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. `tools/offline/capture-rootfs-image.sh` 仍保留旧 Electron/home 基线捕获口径，和当前 slim 26.04 KDE 镜像不是同一生成路径；后续重打镜像前必须统一或替换。
+2. 当前 tar 里的 `kwin_wayland` 仍是发行版二进制；自研 Anland 构建完成后还要替换并再次更新 size/SHA/ASSET_REVISION。
+3. rootfs 内 GNU coreutils 已看到 `gnuln` 路径，但完整 GNU 判据和真机 hardlink/ln 行为仍需按门禁复验。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 479bb721
+```
