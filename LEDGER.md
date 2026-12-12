@@ -3849,6 +3849,56 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §93 2026-12-12 · 导出 Anland acquire fence
+
+### 做了什么
+
+Anland EGL 输出层此前每帧把 acquire fence 写成 `-1`，Android consumer 无法在
+Mesa 写完后才采样 dmabuf；这会给首帧和窗口内容带来撕裂/抢读窗口。现在从当前
+EGL display 创建 `EGLNativeFence`，把有效 fd 通过 HuskWD commit 交给 consumer；
+若当前 GPU/EGL 栈不支持原生 fence，则 `glFinish()` 同步兜底，再提交 `-1`。
+提交沿用既有 SCM_RIGHTS 通道，不改变上层协议。对应代码提交为 HuskWD
+`4c12e47`。
+
+### 验收真实输出
+
+包含该改动的 `anland_egl_layer.cpp.o` 已进入 KWin 构建，最终 ARM64 可执行文件
+链接成功；以构建树私有库运行 `--version` 返回：
+
+```text
+kwin 6.6.7
+```
+
+构建时间关系：
+
+```text
+anland_egl_layer.cpp.o  2026-12-12 00:03:34
+anland_backend.cpp.o    2026-12-12 00:03:26
+kwin_wayland            2026-12-12 00:19:15
+```
+
+`--version` 仍有容器内 realtime 权限和 locale 警告，退出码为 0。原生 fence 是否
+在 Mali-G77 + zink/PanVK 上真正可用、以及真机画面是否因此稳定，仍为
+**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 必须在真机确认 `EGLNativeFence::isValid()` 的分支，并抓取 KWin 日志证明没有
+   每帧落入同步兜底。
+2. 文件描述符跨进程后由 consumer/SurfaceFlinger 正确等待，需要结合 `gpu-env`
+   和实际首帧截图验证。
+3. 当前 rootfs 尚未把该私有 KWin 注入完成，不能提前算桌面通过。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 4c12e47
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §92 2026-12-12 · 导出 Anland 输出后端符号
 
 ### 做了什么
