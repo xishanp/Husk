@@ -4903,3 +4903,95 @@ adb shell "run-as com.linuxhub.verse.dbg rm -f $R/usr/share/vulkan/icd.d/husk_pa
 ```
 
 补丁草稿仍在 `/Users/l/verse-panvk-ion/{kbase_kmod.c,panvk_wsi.c}`（未入仓）。
+
+## §105 2026-12-12 · KDE 全黑的真身：客户端能渲染、交付给合成器那一步是黑的（真机读回证据）
+
+### 做了什么
+
+1. 把 §103 的 WSI 版 PanVK（`libvulkan_panfrost_test.so`，sha `363197ad…`）临时顶到
+   canonical ICD 位置（备份 `…husk.so.wsi255-bak` = `5e063247…`），并把 `usr/bin/plasmashell`
+   的 `QT_QUICK_BACKEND=software` 去掉，让会话脚本里的 `QT_QUICK_BACKEND=rhi` 生效：
+   **整块桌面全黑，只剩鼠标指针**（壁纸、面板都没有）。换成 `QT_QUICK_BACKEND=opengl`
+   （zink）同样全黑。
+2. 写最小客户端探针 `w4.c`（真 `xdg_toplevel` + `wl_egl_window`，800x500 绿底 60 帧，
+   6s 看门狗 + backtrace）。在**软件 plasmashell 的正常桌面**里跑：窗口框/位置正确出现，
+   但内容是**纯黑**——这就是"KDE 全黑"的最小复现，与 plasmashell 无关。
+3. 加读回（`w4b.c`：`glClear` 后 `glFinish` 再 `glReadPixels`）：客户端自己的后台缓冲里
+   颜色是**对的**（26,217,51,255 = 0.1/0.85/0.2/1.0），`viewport=800x500`、`glerr=0x0`。
+   即 **GPU 渲染正确，黑的是"客户端 buffer 交给合成器"这一段**。
+4. 抓 Wayland 协议轨迹（`WAYLAND_DEBUG=1`）确认交付方式：整个运行
+   `wl_shm_pool.create_buffer` = 2 次、`zwp_linux_buffer_params_v1` = **0** 次，
+   即 zink 画完后是**拷贝进 wl_shm** 上交的；合成器也正常 `wl_buffer.release()` 回收。
+5. 实验后恢复基线（canonical 驱动、`QT_QUICK_BACKEND=software` wrapper、删 `qtlogging.ini`），
+   `am force-stop` + DiagnosticsActivity 重启会话；截图确认壁纸/图标/面板/时钟/托盘回来。
+
+### 验收真实输出（原样）
+
+客户端渲染正确（zink → PanVK → Mali-G77）：
+
+```text
+GL_RENDERER=zink Vulkan 1.3(Mali-G77 MC9 (MESA_PANVK))
+[189869604.441] frame 0 readback(8,8)=26,217,51,255 viewport=800x500 glerr=0x0
+[189869615.931] frame 0 swap=1 err=0x3000
+...
+[189872430.030] DONE 60 frames
+EXIT=0
+```
+
+同一进程的交付路径（Wayland 协议）：
+
+```text
+{mesa egl swrast display queue}  -> wl_shm#11.create_pool(new id wl_shm_pool#14, fd 7, 1600000)
+{mesa egl surface queue}  -> wl_shm_pool#14.create_buffer(new id wl_buffer#10, 0, 800, 500, 3200, 1)
+{mesa egl surface queue}  -> wl_surface#3.attach(wl_buffer#10, 0, 0)
+{mesa egl surface queue} wl_buffer#10.release()
+```
+`create_pool`=2，`zwp_linux_buffer_params_v1`=0；屏幕上该窗口是**黑矩形**（几何正确、内容全黑）。
+
+合成器侧（GPU 模式）：
+
+```text
+kwin_scene_opengl: Egl Initialize succeeded
+kwin_scene_opengl: EGL version:  1 . 5
+kwin_core: Rendering a layer failed!
+kwin_core: Failed to find a working output layer configuration! Enabled layers:
+RENDER_SLOT index=0 fmt=0x34324241 mod=0x0 2400x1080 stride=9600   (×5)
+RENDER_FBO count=1 status=8cd5 fb=2400x1080 target=1 count=5 index=0
+kwin_scene_opengl: Stalling on VBO fence   （高频）
+```
+
+### 剩下的坑
+
+1. **定位结论（回答"为什么 GNOME 能做、KDE 不行"）**：不是渲染问题，是**交付**问题。
+   GNOME Shell 走 mutter 自己的 GL 画面路径，不经过 Qt Quick RHI 的 Vulkan WSI；
+   KDE 的 plasmashell 是 Qt Quick RHI 客户端，默认 Vulkan，直接建 WSI 交换链。
+   我们的 WSI 用 ION 分配 buffer，而 §104 已实测 `KBASE_IOCTL_MEM_IMPORT` 对这类
+   dma-buf 恒 `ENOMEM` → 交换链建不起来；退回 `QT_QUICK_BACKEND=software` 立刻正常，
+   正是这条链的反证。GL 客户端（w4）则退化成"渲染对了但拷进 wl_shm 是黑的"。
+2. 所以**零拷贝 GPU 的唯一正解是分配器**：buffer 必须由 Android gralloc
+   （App 侧 `AHardwareBuffer`）分配，经 socket 把 fd 交给 guest，panvk 用导入而不是自建 ION。
+   §104 的方向不变，本轮把客户端侧证据补齐到"渲染正确、交付为黑"。
+3. 未解：`KBASE_IOCTL_MEM_EXEC_INIT failed: Operation not permitted` 长期存在（本轮证明
+   它不影响渲染结果，w4 读回色值正确）；`Stalling on VBO fence` 高频，原因未查。
+4. **plasmashell 是会话锚点**：单独 `kill` 它会让 App 收掉整个会话（实测退出码 1 / 135）。
+5. ICD 的 sha 钉在 `HuskRuntime.maliVkFiles`（`5e063247…`），App 启动按 sha 还原，
+   换驱动必须走仓库改动（资产 + sha），设备上 `cp` 只够实验。
+6. 声音（PipeWire 未起）/网络（无 NetworkManager）仍未接。
+
+### 怎么回滚
+
+```sh
+R=files/linux/distributions/ubuntu-26.04/rootfs
+P=com.linuxhub.verse.dbg
+adb shell "run-as $P sh -c 'L=$R/usr/lib/aarch64-linux-gnu; \
+  cp -f \$L/libvulkan_panfrost_husk.so.wsi255-bak \$L/libvulkan_panfrost_husk.so; \
+  printf \"#!/bin/sh\\nexport QT_QUICK_BACKEND=software\\nexec /usr/bin/plasmashell.real \\\\\\\"\\\$@\\\\\\\"\\n\" > $R/usr/bin/plasmashell; \
+  chmod 755 $R/usr/bin/plasmashell; rm -f $R/home/verse/.config/QtProject/qtlogging.ini'"
+adb shell am force-stop $P
+adb shell am start -n $P/com.java.myapplication.DiagnosticsActivity --ez start_desktop true
+```
+
+会话启停入口：`DiagnosticsActivity --ez start_desktop true`；`am force-stop` 可干净收掉整棵树。
+
+探针/补丁草稿在仓外：`/Users/l/verse-panvk-ion/{w4.c,w4b.c,w5.c,kbase_kmod.c,panvk_wsi.c}`，
+设备内 `/tmp/wsi/{w4,w4b,w5}`、`/tmp/wsi/w4wl2.log`。
