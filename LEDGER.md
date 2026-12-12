@@ -4720,3 +4720,114 @@ git revert --no-edit <本次账本提交>
 ```sh
 adb shell 'run-as com.linuxhub.verse.dbg sh -c "cd files/linux/distributions/ubuntu-26.04/rootfs/opt/linuxhub && tar xf /data/data/com.linuxhub.verse.dbg/files/kwin-anland-backup-1934.tar"'
 ```
+
+## §103 2026-12-12 · PanVK 缺 Wayland WSI、kbase 缺 dma-buf 分配器（真机审计 + 补丁草稿）
+
+### 做了什么
+
+1. 证明发布快照 PanVK **完全没有 Wayland WSI**：`vendor/panvk/fristonerr-1.2.0-mali-g77`
+   解压后 `nm -u` 里 `wl_*` 未定义符号 0 个、`nm | grep wsi_wl` 0 个、`readelf -d` 的
+   NEEDED 没有 `libwayland-client`；对应构建目录 `frist-target-x11` 的 meson 记录是
+   `platforms=['x11']`。也就是说客户端再快也没有一条路把帧交给合成器。
+2. 用同一份源码（`FristOneRR-Admin/FristOneRR-Panvk-Source` @ `0c9dce35`，
+   Mesa 26.3.0-devel）新开构建目录 `frist-target-wayland`，唯一差别是
+   `-Dplatforms=wayland,x11`（其余 `vulkan-drivers=panfrost`、`panfrost-kmds=kbase`、
+   `-Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dmesa-clc=system
+   -Dprecomp-compiler=system -Dspirv-tools=disabled` 与快照一致）。
+3. 证明这台机器（kernel 4.19.191，Android 13 厂商树）**没有 dma-buf heap、只有 ION**：
+   `/dev/dma_heap` 不存在，`/dev/ion` 存在且 666。guest 里 `ION_IOC_ALLOC`
+   (heap mask 0x1) + `ION_IOC_SHARE` 直接拿到真 dma-buf fd。
+4. 因此 panvk 在本机**永远走 CPU 呈现**：`kbase_kmod_supports_dmabuf()` 只判
+   `dma_heap_fd >= 0`；为假 → `sw_device=true` → wsi 选 CPU 图 → Wayland 侧退化成
+   `wl_shm`，Qt/Plasma 每一帧 CPU 拷一遍（实测 90 个 `wl_shm_pool`、0 个
+   `zwp_linux_buffer_params_v1`）。
+5. 写了 ION 后端补丁草稿（**未入仓**，在本机 `/Users/l/verse-panvk-ion/`）：
+   `kbase_kmod.c` 新增 `ion_fd` 与 ION_IOC_ALLOC/SHARE/FREE，`bo_alloc` 的门从
+   “只有 dma_heap”改成“dma_heap 或 ion 任一可用”，`panvk_wsi.c` 让 kbase 默认申请
+   dma-buf（`PANVK_KBASE_DRI3=0` 可关）。
+
+### 验收真实输出（原样）
+
+旧快照 vs 新构建（`aarch64-linux-gnu-nm`/`readelf -d`）：
+
+```text
+== OLD canonical (5e063247)      == NEW wayland build
+undef xcb syms: 101              undef xcb syms: 101
+undef wl_ syms:  0               undef wl_ syms:  28
+wsi_wl symbols: 0                wsi_wl symbols: 34
+NEEDED: 无 libwayland-client     NEEDED: libwayland-client.so.0
+```
+
+guest 内 ION（`/tmp/wsi/iontest`，husk-exec 跑在真机 rootfs 里）：
+
+```text
+open /dev/ion ok
+mask=0x1 alloc rc=0 errno=- handle=1
+   share rc=0 errno=- fd=4
+   fd target: /dmabuf:
+```
+
+补丁驱动装到独立 ICD（`husk_panvk_test.json`）后，plasmashell 真机日志：
+
+```text
+MESA: error: kbase: using ION at /dev/ion for shareable BOs (fd 16)
+```
+→ ION 初始化成立；但 `ION alloc` 计数 0、KWin 侧 `DMABUF` 计数 0，
+说明 zink/EGL **没有走到 Vulkan swapchain**，问题从“没有分配器”推进到“客户端没请求”。
+
+基线（发布驱动）plasmashell 的 wayland 协议日志（`WAYLAND_DEBUG=1`）：
+
+```text
+{mesa egl swrast display queue} -> wl_shm#40.create_pool(new id wl_shm_pool#57, fd 34, 10368000)
+{mesa egl surface queue} -> wl_shm_pool#57.create_buffer(new id wl_buffer#58, 0, 2400, 1080, 9600, 0)
+```
+`wl_shm_pool` 90 次、`zwp_linux_buffer_params_v1` 0 次、`wl_drm` 0 次。
+
+环境侧另两条硬事实：
+
+```text
+# Vulkan loader 在 guest 里裸调用会崩，与 ICD 无关（stock / 无 ICD 都一样）
+segv|sig=11|... pcmap ... usr/lib/aarch64-linux-gnu/libvulkan.so.1.4.341   rc=139
+
+# 自定义驱动不能改 canonical 路径：App 每次启动，安装器按 sha 恢复
+host:   29403eaee67b962b  (补丁驱动)
+device: 5e06324783ec7947  (启动后被恢复成随包快照)
+```
+
+真机现状已回到可用态（截图 `/tmp/restored2.png`：壁纸、面板、桌面图标、时钟正常，
+`plasmashell` 仍是 software wrapper）。私有 KWin 报 `Rendering a layer failed!`
+在**新旧驱动上都出现**，但它不是黑屏的唯一原因，见下条。
+
+### 剩下的坑
+
+1. **zink 为什么不请求 dma-buf** 未定位。`ZINK_DEBUG=wsi` 在这版 Mesa 无输出；
+   下一步要么给 zink 加一次性日志，要么写一个 Wayland EGL 探针（wl_surface +
+   wl_egl_window + eglCreateWindowSurface + swap），把 Qt 从等式里摘掉。
+2. `KBASE_IOCTL_MEM_EXEC_INIT failed: Operation not permitted`（新旧驱动、KWin 与
+   plasmashell 都有）未定位：husk syscall 白名单挡该 ioctl，还是 kbase 权限，两者之一。
+   目前渲染仍能跑，但它是“合成层渲染失败”的头号嫌疑。
+3. KWin 只广播 `mod=0x0`（linear）；客户端一旦真出 dma-buf，要验证 linear 导入路径
+   （`AnlandEglLayer` 的 `supportedDrmFormats`）而不是 tiled。
+4. 动效、panel/任务栏/开始菜单的硬件出画、App 入口、文件选择/提权/设置三级弹窗、
+   音视频、网络托盘、冷启动 ×3 全部 **NOT VERIFIED**。
+
+### 怎么回滚
+
+仓库：本条只改 `LEDGER.md`，无源码改动。
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk && git revert --no-edit <本次账本提交>
+```
+
+设备侧（回到随包驱动 + 软件 wrapper，然后删测试 ICD）：
+
+```sh
+R=files/linux/distributions/ubuntu-26.04/rootfs
+adb shell "run-as com.linuxhub.verse.dbg cp $R/tmp/wsi/backup-canonical.so $R/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_husk.so"
+adb shell "run-as com.linuxhub.verse.dbg cp /data/local/tmp/plsw.sh $R/usr/bin/plasmashell"
+adb shell "run-as com.linuxhub.verse.dbg rm -f $R/usr/share/vulkan/icd.d/husk_panvk_test.json $R/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_test.so"
+```
+
+构建侧：容器 `husk-panvk-builder` 内 `rm -rf /build/frist-target-wayland`；
+`/build/frist-src3` 的改动只有 `kbase_kmod.c` 与 `panvk_wsi.c` 两个文件，
+用 `/Users/l/verse-panvk-ion/` 的副本比对回退。
