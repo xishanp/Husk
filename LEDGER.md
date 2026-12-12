@@ -4995,3 +4995,108 @@ adb shell am start -n $P/com.java.myapplication.DiagnosticsActivity --ez start_d
 
 探针/补丁草稿在仓外：`/Users/l/verse-panvk-ion/{w4.c,w4b.c,w5.c,kbase_kmod.c,panvk_wsi.c}`，
 设备内 `/tmp/wsi/{w4,w4b,w5}`、`/tmp/wsi/w4wl2.log`。
+
+## §106 2026-12-12 · 全黑收敛到"交付层"：gralloc 分配器通了，但 EGL 仍被钉在 swrast 拷贝呈现
+
+### 做了什么
+
+1. 给 PanVK 打 gralloc broker 补丁（`kbase_kmod.c`：`kbase_kmod_bo_alloc_dmabuf()` 里先走
+   `@linuxhub-gbm` 的 `ALLOC <w> <h> <fmt>` 协议拿 App 侧 `AHardwareBuffer`，失败再回
+   dma_heap/ION；`PANVK_KBASE_GRALLOC=0` 可关）。编译产物 sha `f64170db…`，顶到设备
+   `usr/lib/aarch64-linux-gnu/libvulkan_panfrost_test.so`，60 帧全部 `swap=1`、读回色值正确，
+   驱动日志出现 `kbase: using Husk gralloc broker for shareable BOs`。
+2. 同一驱动 + `WAYLAND_DEBUG=1` 复测客户端：交付仍是 `wl_shm`（`params=0` / `shm_pool=6`）。
+   结论：gralloc 只解决"BO 能否被 kbase 导入"，**不改变 EGL 选哪条 winsys**。
+3. 读 Mesa 源码把 winsys 选择钉死（`src/egl/`）：
+   `dri2_initialize_wayland()` → `dri2_initialize_wayland_drm()`，后者在
+   `dri2_initialize_wayland_drm_extensions()` 处要求 **dma-buf feedback 给出可打开的设备节点
+   或 wl_drm**；本平台两者皆无（kbase 不走 DRM）→ 直接 `goto cleanup`。
+   `eglapi.c:687-708` 的重试只有三档：①drm ②`Options.Zink`（**仅当 `GALLIUM_DRIVER` 未设**）
+   ③`ForceSoftware`。我们的 `gpu-env` 正好强行 `!GALLIUM_DRIVER=zink`，于是 ② 被跳过，
+   必然落到 ③ = swrast 呈现（GPU 渲染 + CPU 拷 `wl_shm`）。
+4. 验证 `ForceSoftware + driver=zink`（`platform_wayland.c:3256` 里 kopper 的唯一入口）：
+   `LIBGL_ALWAYS_SOFTWARE=1` 被 zink 解读成"只要 CPU 设备"→
+   `MESA: error: ZINK: CPU device requested but none found!` → `egl: failed to create dri2 screen`。
+   即：**kopper 在本平台被同一个环境变量双重语义卡死**。
+5. 试 Qt 的 Vulkan 直交（`QSG_RHI_BACKEND=vulkan`，绕开 EGL）：`Failed to find
+   vkCreateWaylandSurfaceKHR`。深挖：直接 dlsym ICD 枚举到 **21 项、含 VK_KHR_wayland_surface**；
+   经系统 loader 只剩 19–22 项、**唯独少它**（xcb/xlib 都在）。
+6. 自建 Vulkan-Loader 1.4.341（`BUILD_WSI_WAYLAND_SUPPORT=ON`，sha `8ed09617…`，仅 767,800B）
+   换代后仍无 wayland；`VK_LOADER_DISABLE_INST_EXT_FILTER=1` 只多 1 项、仍不含 wayland。
+7. 写 `w8.c`：最小的"wl_surface → VkSwapchain → clear → present"探针（后续验收用，sha `3e2a31b1…`）。
+8. 全部实验改动回滚到可用基线（ICD json、libvulkan、plasmashell wrapper、gpu-env 四项复原），
+   会话重启后壁纸/面板/时钟/托盘回到正常。
+
+### 验收真实输出（原样）
+
+gralloc broker 生效 + 客户端 60 帧（`/tmp/wsi/w4gr_kopper*.log` 同源）：
+
+```text
+MESA: warning: kbase: KBASE_IOCTL_MEM_EXEC_INIT failed: Operation not permitted
+[190635006.523] GL_RENDERER=zink Vulkan 1.3(Mali-G77 MC9 (MESA_PANVK))
+[190637639.699] DONE 60 frames        # 60/60 swap=1, readback=26,217,51,255
+```
+
+交付方式（同一跑次，`grep -c` 计数）：
+
+```text
+params=0        # zwp_linux_buffer_params_v1
+shm_pool=6      # wl_shm_pool.create_buffer
+swrastq=83      # {mesa egl swrast display queue} 行数
+```
+
+kopper 被拒：
+
+```text
+MESA: error: ZINK: CPU device requested but none found!
+MESA: error: ZINK: failed to choose pdev
+MESA-EGL: warning: egl: failed to create dri2 screen
+EXIT=4
+```
+
+扩展可见性（同一 ICD、两条路径）：
+
+```text
+# 直接 dlsym ICD：
+icd instance extensions=21
+  VK_KHR_wayland_surface
+  VK_KHR_xcb_surface
+# 经系统 loader：
+instance extensions=22 (或 19)   have_VK_KHR_wayland_surface=0
+vkCreateWaylandSurfaceKHR=(nil)
+```
+
+界面事实：软件 Qt 后端的桌面正常出图；同一会话里 `w4b` 窗口是**纯黑矩形**而回读为绿；
+`QSG_RHI_BACKEND=vulkan` 时整屏黑、只剩光标（截图 `shot_w4.png` / `shot_rhi.png`）。
+
+### 剩下的坑
+
+1. 两条正路都要**换一个系统库**，必须走仓库资产 + sha 还原，不能手工 cp：
+   - **A（Mesa/EGL）**：给 Wayland 平台补"无 DRM 节点时用 kopper"的分支（zink→VK WSI 零拷贝），
+     并让 zink 的 `choose_pdev` 不再被 `LIBGL_ALWAYS_SOFTWARE` 双重语义劫持。
+     障碍：guest 的 Mesa 是 **27.0.0-devel**（三仓内没有对应源码树，`/Users/l/mesa-build` 为空），
+     容器里只有 26.3 的 panvk 构建树，需要拉对应源码重建 `libEGL_mesa + libgallium + zink_dri` 整套。
+   - **B（Vulkan loader）**：让 `VK_KHR_wayland_surface` 真正对应用可见（Qt/所有 Vulkan 客户端直交零拷贝）。
+     自建 loader 也未生效，首要嫌疑是 loader 调用的 **ICD 接口函数**（`vk_icdEnumerateInstanceExtensionProperties`）
+     与 API 入口用过两套扩展表（Mesa 里存在 `vk_android_allowed_instance_extensions`），下一步据此定位。
+2. swrast 拷贝路径不仅慢，交付出来还是黑的（`w4b` 读回对、屏幕黑）——独立 bug，
+   可以单独修成"正确但非零拷贝"，但不能拿来过验收。
+3. 声音/网络仍缺：`stage=media-unavailable reason=helper_missing`（PipeWire/wireplumber 未进会话）、
+   NetworkManager 未接。
+4. KWin 侧仍报 `drmGetDeviceFromDevId() failed` 与 `Failed to find a working output layer configuration!`。
+5. 探针与 loader 草稿都在仓外：`/Users/l/verse-panvk-ion/{w4b.c,w6.c,w7.c,w8.c,kbase_kmod.c,libvulkan-wayland.so}`。
+
+### 怎么回滚
+
+```sh
+R=files/linux/distributions/ubuntu-26.04/rootfs
+P=com.linuxhub.verse.dbg
+adb shell "run-as $P sh -c 'L=$R/usr/lib/aarch64-linux-gnu; I=$R/usr/share/vulkan/icd.d; \
+  cp -f \$I/husk_panvk_guest.json.bak-105 \$I/husk_panvk_guest.json; \
+  cp -f \$L/libvulkan.so.1.4.341.ubuntu \$L/libvulkan.so.1.4.341; \
+  cp -f \$R/etc/husk/gpu-env.bak-105 \$R/etc/husk/gpu-env; \
+  printf \"#!/bin/sh\\nexport QT_QUICK_BACKEND=software\\nexec /usr/bin/plasmashell.real \\\\\\\"\\\$@\\\\\\\"\\n\" > $R/usr/bin/plasmashell; \
+  chmod 755 $R/usr/bin/plasmashell'"
+adb shell am force-stop $P
+adb shell am start -n $P/com.java.myapplication.DiagnosticsActivity --ez start_desktop true
+```
