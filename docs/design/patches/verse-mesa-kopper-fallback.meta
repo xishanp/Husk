@@ -1,0 +1,10 @@
+source_repo https://github.com/lfdevs/mesa-for-android-container
+source_commit 406c855703729224ee9eb2cbe9334f687167f99d
+source_version 27.0.0-devel
+patch_sha256 380eef965a44d944cd168101bb1f24f0c2c6246b05fb8119c2f09ea45b5e73a3
+binary_sha256 01196b39acc51605ca0dbc6d3a594bd62d0f1018da318fbe9e3eca0864cc8fa1
+binary_stripped 1
+binary_size 397424
+scope verse-kde-wayland-egl
+reason gpu-env 强制 GALLIUM_DRIVER=zink；无 DRM 节点时 Mesa 原有重试逻辑跳过 zink，直接落到 swrast 并以 wl_shm 交付黑帧。补丁保留 zink，在软件设备选择下进入 kopper fallback，仅在 kopper 也失败时才回退 swrast。
+gate KWin OpenGL renderer 必须为 zink Vulkan Mali-G77；Plasma 主表面必须是 linux-dmabuf，swrast queue 必须为 0。

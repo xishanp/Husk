@@ -1,0 +1,58 @@
+diff --git a/src/egl/main/egldisplay.h b/src/egl/main/egldisplay.h
+index 84d88d2185..79197bc399 100644
+--- a/src/egl/main/egldisplay.h
++++ b/src/egl/main/egldisplay.h
+@@ -198,6 +198,7 @@ struct _egl_display
+       EGLBoolean Kgsl;           /**< Use kgsl only */
+       EGLBoolean Zink;           /**< Use kopper only */
+       EGLBoolean ForceSoftware;  /**< Use software path only */
++      EGLBoolean KopperFallback; /**< Use kopper without a DRM device */
+       EGLBoolean GalliumHudWarn; /**< Using hud, warn when querying buffer age */
+       EGLAttrib *Attribs;        /**< Platform-specific options */
+       int fd;                    /**< Platform device specific, local fd */
+diff --git a/src/egl/main/eglapi.c b/src/egl/main/eglapi.c
+index a28ca0f7ad..a2a406e195 100644
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -711,13 +711,25 @@ eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
+       if (!Driver.Initialize(disp)) {
+          if (disp->Options.ForceSoftware)
+             RETURN_EGL_ERROR(disp, EGL_NOT_INITIALIZED, EGL_FALSE);
+          else {
+             bool success = false;
++
++            /* A Wayland compositor backed by Vulkan may not expose a DRM
++             * device even though zink can present through kopper.  Retry
++             * zink on the software path before falling back to swrast.
++             */
++            if (disp->Options.Zink) {
++               disp->Options.ForceSoftware = EGL_TRUE;
++               disp->Options.KopperFallback = EGL_TRUE;
++               success = Driver.Initialize(disp);
++            }
++
+             if (!disp->Options.Zink && !os_get_option("GALLIUM_DRIVER")) {
+                disp->Options.Zink = EGL_TRUE;
+                success = Driver.Initialize(disp);
+             }
+             if (!success) {
+                disp->Options.Zink = EGL_FALSE;
+                disp->Options.ForceSoftware = EGL_TRUE;
++               disp->Options.KopperFallback = EGL_FALSE;
+                if (!Driver.Initialize(disp))
+                   RETURN_EGL_ERROR(disp, EGL_NOT_INITIALIZED, EGL_FALSE);
+             }
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index 88b9094114..65ee604e12 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3386,7 +3386,8 @@ dri2_initialize_wayland_swrast(struct _egl_display *disp)
+    if (!dri2_create_screen(disp))
+       goto cleanup;
+
+-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware)) {
++   if (!dri2_setup_device(disp, disp->Options.ForceSoftware &&
++                              !disp->Options.KopperFallback)) {
+       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
+       goto cleanup;
+    }
