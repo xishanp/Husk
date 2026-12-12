@@ -3924,6 +3924,54 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §99 2026-12-12 · KWin 单帧在飞、帧回执与音频端点
+
+### 做了什么
+
+KWin Anland glue 对齐已验证的 Mutter 生命周期：提交后等待
+`ANLAND_SCENE_EVENT_PRESENTED` / `COMMIT_DROPPED`，未回执时不再领取下一帧；
+1500ms 停摆守卫会 drop/reconnect；target slot 数组扩到 20；只在 target generation
+变化时重新挂接音频 fd；KWin 启动时启动 `anland_audio`，CMake 链接 PipeWire。
+对应 HuskWD 提交为 `9884eef`。
+
+### 验收真实输出
+
+使用同步后的 20-slot/consumer-replacement 协议，在 `kwin-cross` 中成功构建：
+
+```text
+[299/300] Building CXX object src/CMakeFiles/kwin_wayland.dir/main_wayland.cpp.o
+[300/300] Linking CXX executable bin/kwin_wayland
+```
+
+产物与 staging 的同源性：
+
+```text
+2026-12-12 19:09:14 2509168 kwin_wayland
+2026-12-12 19:02:20 15838952 libkwin.so.6.6.7
+e5984d623ece38fc39ef3ad48f5b1bbc3b5ead4d27d9fd4429a1bfcc2f20a9ea  kwin_wayland
+e7a2bd4cfc0a1a6e17ec056373dcbd9915e3722378fd4108bc65e14da9ada82c  libkwin.so.6.6.7
+```
+
+`libkwin.so.6.6.7` 的 `SONAME=libkwin.so.6` 且 `NEEDED` 包含
+`libpipewire-0.3.so.0`；staging 已整组替换并保留旧目录备份，未混用旧二进制。
+真机首帧、残影、动效、声音仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 新 APK 和 rootfs 尚未生成；当前只是 staging 已换成同次构建。
+2. 真机必须确认每个 commit 都收到 ACK，1500ms 守卫不会误触发重连。
+3. 仍要确认真实 GPU 路径下帧节拍稳定，软件回退结果不能作为通过。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 9884eef
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §98 2026-12-12 · HuskWD 20 槽缓冲与 consumer 热替换
 
 ### 做了什么
