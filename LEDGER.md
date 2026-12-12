@@ -3924,6 +3924,51 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §95 2026-12-12 · KDE 声音栈进入 26.04 rootfs
+
+### 做了什么
+
+KDE 26.04 包根加入 `wireplumber`、`pulseaudio`、`pulseaudio-utils` 与
+`libasound2-plugins` 等依赖，重新固化 30 个 root、935 个包的离线锁；staging 删除
+互斥的 `pipewire-pulse`。`husk-media-session.sh` 改为兼容 WirePlumber 0.5 的
+`/usr/share/wireplumber/wireplumber.conf`，不再让 App 用旧 GNOME 配置覆盖系统文件；
+摄像头 V4L2 helper 缺失只降级摄像头，不再阻断声音服务。对应 LinuxHub-2.0 提交为
+`11231e2e`。
+
+### 验收真实输出
+
+定向 JVM 单测与资产锁测试通过：
+
+```text
+$ ./gradlew :app:testDebugUnitTest     --tests com.doro.terminal.shell.linux.DesktopCompatibilityTest     --tests com.doro.terminal.shell.linux.PlasmaDesktopCompatibilityTest     --tests com.doro.terminal.shell.linux.HuskMediaSessionAssetTest
+BUILD SUCCESSFUL in 19s
+
+$ python3 tools/offline/test_rootfs_image_lock.py
+Ran 3 tests in 0.012s
+OK
+```
+
+staging 中 `wireplumber`、`libwireplumber-0.5-0`、`pulseaudio` 均为
+`install ok installed`，且存在 `/usr/share/wireplumber/wireplumber.conf`。真机新包
+尚未安装，所以 Plasma 音量托盘、实际播放与麦克风仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 新 KWin 必须完成整组编译并和新 rootfs 一起打 APK，当前 staging 仍是旧 KWin。
+2. 首次真机启动要同时核对 PipeWire、WirePlumber、PulseAudio 进程、Plasma 音量托盘
+   和实际 PCM 写入 `/tmp/doro-audio-bridge.log`。
+3. `pipewire-pulse` 已移除，PulseAudio 与 PipeWire 图之间仍需真机确认音频路由无重复。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 11231e2e
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §93 2026-12-12 · 导出 Anland acquire fence
 
 ### 做了什么
