@@ -3924,6 +3924,50 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §100 2026-12-12 · rootfs 代次变化强制刷新旧容器
+
+### 做了什么
+
+`EXTRACT_SYSTEM` 不再只检查 `.doro-rootfs-ready` 是否存在；它同时读取镜像内的
+`.doro-plasma-6-ready` 代次。当前代次从 `r1` 升到 `r2`，旧容器遇到新 APK 会清掉
+发行版 rootfs 并重新解包，而不会继续跑旧 KWin/旧声音包。对应 LinuxHub-2.0 提交为
+`54bdbc53`。
+
+### 验收真实输出
+
+Kotlin 编译通过：
+
+```text
+$ ./gradlew :app:compileDebugKotlin
+BUILD SUCCESSFUL in 15s
+42 actionable tasks: 4 executed, 38 up-to-date
+```
+
+提交范围只有 `LinuxContainerManager.kt`：
+
+```text
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+```
+
+确认只刷新发行版 rootfs，不迁移旧包名数据；新包仍是 `com.linuxhub.verse.dbg` 独立
+数据目录。真机升级路径尚未执行，**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 新 rootfs 的尺寸/SHA 和 `ASSET_REVISION` 还必须同步，否则运行资产仍可能复用旧标记。
+2. 首次验证必须用全新安装走一遍，不能只删 rootfs 后复用 App 数据。
+3. 如果用户手动保留旧 App 数据，r2 会重建桌面容器，但不会迁移 myth 数据。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 54bdbc53
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §99 2026-12-12 · KWin 单帧在飞、帧回执与音频端点
 
 ### 做了什么
