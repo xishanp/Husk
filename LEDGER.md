@@ -3924,6 +3924,46 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §98 2026-12-12 · HuskWD 20 槽缓冲与 consumer 热替换
+
+### 做了什么
+
+HuskWD 协议把 `MAX_BUFS` / `ANLAND_DEVICE_MAX_BUFS` 从 8 提到 20；daemon 在
+consumer 更换时显式发送 `CTRL_MSG_CONSUMER_CHANGED`，严格等待新 `screen_info` 后
+再交付 fd；producer 用完整新 fd 集原子替换旧 dmabuf，并在 event loop 中消费替换
+通知进入 fallback。对应 HuskWD 提交为 `ef2ca66`。
+
+### 验收真实输出
+
+这组源码已同步进 `kwin-cross` 的真实交叉构建树，KWin 目标实际重编通过：
+
+```text
+[4/300] Building C object .../anland_device.c.o
+[9/300] Building C object .../display_producer.c.o
+[10/300] Building C object .../anland_de_backend.c.o
+[12/300] Linking CXX shared library bin/libkwin.so.6.6.7
+```
+
+`git diff --cached --check` 通过；提交范围只有 4 个协议文件。最终
+`kwin_wayland` 链接和真机 consumer 替换尚未完成，**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 必须等 `kwin_wayland` 最终链接完成，确认它实际链接本次 `libkwin.so.6.6.7`。
+2. 需要真机触发 Surface 尺寸/consumer 更换，验证不再使用旧尺寸和旧 fd 集。
+3. `mutter` 的预存改动已单独 stash 为
+   `隔离：预存 mutter patch 重新生成内容 2026-12-12`，未进入本提交。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit ef2ca66
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §97 2026-12-12 · KDE rootfs 打包门禁纳入声音与网络
 
 ### 做了什么
