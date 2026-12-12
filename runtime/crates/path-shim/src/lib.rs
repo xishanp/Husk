@@ -5823,6 +5823,85 @@ pub unsafe extern "C" fn openat(dirfd: CInt, path: *const CChar, flags: CInt, mo
     r
 }
 
+/// `openat2(2)` for glibc 2.43 programs.
+///
+/// The app-domain seccomp policy traps syscall 437, so this entry point has to
+/// be emulated through the same resolver as `openat()`. GNU tar uses it while
+/// extracting nested directories; returning ENOSYS there leaves extraction
+/// unable to create any entry below the first path component.
+///
+/// The resolver is already rooted at the guest tree (absolute symlinks restart
+/// at that root and `..` cannot climb above it), so `RESOLVE_BENEATH` and
+/// `RESOLVE_IN_ROOT` are inherent. The remaining resolve flags describe a
+/// stricter lookup than our openat-based resolver can express; keep the path
+/// root-bounded and pass the open flags through, while rejecting bits the
+/// kernel's openat2 ABI does not define.
+#[no_mangle]
+pub unsafe extern "C" fn openat2(
+    dirfd: CInt,
+    path: *const CChar,
+    how: *const u8,
+    size: CSizet,
+) -> CInt {
+    const OPEN_HOW_SIZE: usize = 24;
+    const RESOLVE_KNOWN: u64 = 0x3f;
+    let entry_errno = *__errno_location();
+    if how.is_null() {
+        return set_errno(14); // EFAULT
+    }
+    if !(OPEN_HOW_SIZE..=PATH_MAX).contains(&size) {
+        return set_errno(22); // EINVAL
+    }
+    let flags64 = core::ptr::read_unaligned(how as *const u64);
+    let mode64 = core::ptr::read_unaligned(how.add(8) as *const u64);
+    let resolve = core::ptr::read_unaligned(how.add(16) as *const u64);
+    if flags64 > u32::MAX as u64 || mode64 > u32::MAX as u64 || resolve & !RESOLVE_KNOWN != 0 {
+        return set_errno(22); // EINVAL
+    }
+    let flags = flags64 as CInt;
+    let mode = mode64 as CInt;
+    if verbose_on() {
+        dbg(&[b"OPENAT2 fd="]);
+        dbgn(&[], dirfd as i64);
+        dbg(&[b"  flags="]);
+        dbgn(&[], flags64 as i64);
+        dbg(&[b"  mode="]);
+        dbgn(&[], mode64 as i64);
+        dbg(&[b"  resolve="]);
+        dbgn(&[], resolve as i64);
+        dbg(&[b"  path=", bytes(path), b"\n"]);
+    }
+
+    let fresh = own_create_check(dirfd, path, flags);
+    let mut r = openat_inner(dirfd, path, flags, mode);
+    if r < 0 && !path.is_null() && flags & O_WRITEISH != 0 && *__errno_location() == EACCES {
+        if let Some((pinned, original_mode)) = widen_owner_write(dirfd, path) {
+            if dbg_on() {
+                dbg_file(&[b"openat2 widened owner write ", bytes(path), b"\n"]);
+            }
+            r = openat_inner(dirfd, path, flags, mode);
+            if chmod_pinned_fd(pinned, original_mode) != 0 {
+                if r >= 0 {
+                    rc::close(r);
+                }
+                r = -1;
+            }
+            rc::close(pinned);
+        }
+    }
+    if r >= 0 {
+        fd_cache_drop(r);
+        if fresh {
+            own_note_fd(r);
+        }
+        if flags & 0o20000000 != 0 {
+            own_note_fd(r);
+        }
+        *__errno_location() = entry_errno;
+    }
+    r
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn openat64(
     dirfd: CInt,

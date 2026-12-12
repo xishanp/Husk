@@ -4,6 +4,7 @@
 open
 open64
 openat
+openat2
 openat64
 __open_2
 __open64_2
