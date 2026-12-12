@@ -30,6 +30,11 @@ test -e "/$long"
 rc=$?
 chk long-path-rejected "$rc" 1
 
+# Empty pathnames are ENOENT, not ENAMETOOLONG. dpkg canonicalizes an empty
+# DPKG_ROOT in its dpkg-split child and aborts if errno is the wrong one.
+realpath "" >/dev/null 2>&1
+chk empty-realpath-rejected "$?" 1
+
 # Final symlinks must be followed through the guest root, not the host root.
 ln -s /etc/os-release /tmp/husk-rel/abs
 guest_os=$(head -1 /etc/os-release)

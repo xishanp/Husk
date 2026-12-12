@@ -13155,6 +13155,13 @@ unsafe fn realpath_impl(path: *const CChar, out: *mut CChar, out_size: usize) ->
     if path.is_null() {
         return set_errno_ptr(EFAULT, core::ptr::null_mut());
     }
+    // POSIX leaves an empty pathname unspecified, but glibc's realpath returns
+    // ENOENT and dpkg relies on that when it canonicalizes an empty DPKG_ROOT.
+    // abs_guest() cannot distinguish empty from overlong input, so translate
+    // this case before it reaches the ENAMETOOLONG branch below.
+    if bytes(path).is_empty() {
+        return set_errno_ptr(ENOENT, core::ptr::null_mut());
+    }
     let mut gp = [0u8; PATH_MAX];
     let mut n = match abs_guest(path, &mut gp) {
         Some(n) => n,
