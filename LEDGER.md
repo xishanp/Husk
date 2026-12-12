@@ -3924,6 +3924,52 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §97 2026-12-12 · KDE rootfs 打包门禁纳入声音与网络
+
+### 做了什么
+
+`capture-kde-rootfs-image.sh` 的必需条目增加 WirePlumber、PulseAudio、PipeWire
+Pulse 桥模块和 Verse 网络 applet；归档输出改为只先删除 `.part`，成功后再覆盖正式
+镜像，避免构建失败时提前毁掉上一版可用资产。对应 LinuxHub-2.0 提交为 `7e9f3e2b`。
+
+### 验收真实输出
+
+脚本语法和 rootfs 锁测试通过：
+
+```text
+$ bash -n tools/offline/capture-kde-rootfs-image.sh
+$ python3 tools/offline/test_rootfs_image_lock.py
+Ran 3 tests in 0.012s
+OK
+$ git diff --cached --check
+```
+
+提交范围仅脚本：
+
+```text
+ tools/offline/capture-kde-rootfs-image.sh | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+```
+
+完整归档尚未执行，**NOT VERIFIED**，等待同批 KWin 编译完成。
+
+### 剩下的坑
+
+1. 必须在新 KWin 整组注入 staging 后才执行，避免把旧私有二进制打进新镜像。
+2. 归档后要同步 `SYSTEM_IMAGE_SIZE`、`SYSTEM_IMAGE_SHA256`、
+   `rootfs-image.lock.json` 和 `ASSET_REVISION`，否则旧容器不刷新。
+3. 需要检查 gzip 完整性、归档条目和最终 APK 内的实际 SHA。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 7e9f3e2b
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §96 2026-12-12 · Plasma 网络状态入口改用 Android Wi-Fi
 
 ### 做了什么
