@@ -3849,6 +3849,81 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §94 2026-12-12 · 模拟 openat2，修复 Firefox 嵌套解包 139
+
+### 做了什么
+
+Ubuntu 26.04 的 GNU tar 会调用 `openat2(437)` 缓存目录 fd；Android app 域
+seccomp 把这个系统调用直接拦掉。旧 shim 没有 `openat2` 入口，tar 拿到
+`ENOSYS` 后继续用无效 dirfd，第二层 `mkdirat` 失败，最终在 loader 内
+SIGSEGV 139。此次在 `runtime/crates/path-shim/src/lib.rs` 新增正式
+`openat2` 入口：读取 `struct open_how`，经既有 `openat_inner()` 做 guest
+根边界解析，保留 owner-write widening、fd 缓存与 `O_TMPFILE` 记账；同时在
+`tools/loader/libc-interpose.txt` 加入 `openat2`，同步 libc 内部路径入口。
+对应代码提交为 Husk `463abe4`。
+
+### 验收真实输出
+
+新 loader 构建与产物：
+
+```text
+interposed: 220
+-rw-r--r--  1 l wheel 1398336 /tmp/verse-loader-openat2/libld.so
+5f93c1ddf87692b2ce999bbf1b4270e58502c175bd4272a9ddb5768fabd7165a
+```
+
+用新 loader 和按新 111 项表重打的 libc 在真机现有 26.04 rootfs 跑嵌套 tar：
+
+```text
++ /usr/bin/tar -xf /tmp/tp.tar -C /tmp/tp-out
++ rc=0
+TAR_RC=0
+/tmp/tp-out/dir
+/tmp/tp-out/dir/sub
+/tmp/tp-out/dir/sub/a
+HOST_RC=0
+```
+
+随后执行初始化实际用的 `tmp/doro-firefox/install.sh`：
+
+```text
+INSTALL_RC=0
+-rwxr-xr-x 5872    opt/firefox/firefox
+-rwxr-xr-x 805952  opt/firefox/firefox-bin
+```
+
+重打 libc 的断言：
+
+```text
+interpose: 106/111 hooks, 5 declared refusals
+glibc 2.43, clone3 0->0, 1788240 -> 1843200 bytes
+sha256 de08e5ebaae1e293875b0135e214719d0c2ee4bd49c25f0daabafec799b9f159
+page-congruent 4K/16K/64K
+```
+
+### 剩下的坑
+
+1. `RESOLVE_NO_XDEV`、`RESOLVE_NO_MAGICLINKS`、`RESOLVE_NO_SYMLINKS` 等
+   `openat2` 严格语义尚未逐位实现；当前保证 guest 根边界并把 open flags
+   透传，先覆盖 tar 的保守调用。后续遇到依赖严格 resolve 语义的程序再补齐。
+2. 新 loader 与 libc 仍只在临时目录和设备现有容器中验证，尚未写进
+   LinuxHub-2.0 APK 资产；必须同步 `LOADER_SHA256`、`LIBC_PATCHED_SHA256`
+   和 `ASSET_REVISION` 后打新包。
+3. 用户已删除旧 package，完整“解包 → 初始化 → 桌面”尚未从零复测。
+4. 这次修复只解释 `install-firefox` 的 139；KDE 首帧、plasmashell、portal、
+   polkit、动效和 GPU 全局继承仍是 **NOT VERIFIED**。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit 463abe4
+
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+# 新 APK 资产提交完成后，同时回滚对应的 runtime 资产提交
+git revert --no-edit <LinuxHub runtime 资产提交>
+```
+
 ## §93 2026-12-12 · 导出 Anland acquire fence
 
 ### 做了什么
