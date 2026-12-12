@@ -4831,3 +4831,75 @@ adb shell "run-as com.linuxhub.verse.dbg rm -f $R/usr/share/vulkan/icd.d/husk_pa
 构建侧：容器 `husk-panvk-builder` 内 `rm -rf /build/frist-target-wayland`；
 `/build/frist-src3` 的改动只有 `kbase_kmod.c` 与 `panvk_wsi.c` 两个文件，
 用 `/Users/l/verse-panvk-ion/` 的副本比对回退。
+
+## §104 2026-12-12 · Qt 的 Vulkan swapchain 走到 kbase 导入，卡在 ION dma-buf 无法导入（ENOMEM）
+
+### 做了什么
+
+1. 用 §103 的补丁驱动 + 独立 ICD（`husk_panvk_test.json`）+ `QSG_RHI_BACKEND=vulkan`
+   在真机跑 plasmashell，拿到 Qt RHI 的完整实例/设备/交换链路径日志：Wayland 表面扩展
+   **确实广播**（`VK_KHR_wayland_surface` 出现在 Enabled instance extensions），
+   物理设备是 `Mali-G77 MC9`、`api 1.3.354`、171 个设备扩展、交换链 3 缓冲 2400x1080。
+2. 也就是说 §103 里"zink/EGL 没请求 dmabuf"的猜测被推翻：请求是发出来了，
+   而且真的走到我们自己加的 ION 分配器（`ION alloc ... -> dma-buf fd`）。
+3. 真正的失败点定位到 kbase 的 UMM 导入：`KBASE_IOCTL_MEM_IMPORT` 对本机 ION
+   system heap 的 dma-buf 恒返回 `ENOMEM`。为此在驱动里加了一个 flag 阶梯
+   （全量 → 去 SYSTEM_COHERENT → 去 IMPORT_SHARED → 去 CPU_WR → 仅 GPU rw），
+   并在 ION 分配上加 `PANVK_KBASE_ION_FLAGS`，把 cached/非 cached 都比过。
+4. 排除"掩码选错"这一层：标准 `ION_IOC_HEAP_QUERY` 在本机 ION 上返回的 `name` 全空、
+   `heap_id` 全 0（厂商 ION 未按上游 ABI 填）；单 bit 掩码实测只有 `0x1` 能分配
+   （`0x2` → `No such device`，`0x4` → `Cannot allocate memory`）。
+
+### 验收真实输出（原样）
+
+Qt RHI（plasmashell，独立 ICD）：
+
+```text
+qt.rhi.general:   VK_KHR_wayland_surface
+qt.rhi.general: Physical device 0: 'Mali-G77 MC9' 26.2.99 (api 1.3.354 vendor 0x13B5 device 0x90800011 type 1)
+qt.rhi.general: 171 device extensions available
+qt.rhi.general: Creating new swapchain of 3 buffers, size 2400x1080, presentation mode 2
+MESA: error: kbase: ION alloc 4096 -> dma-buf fd 46
+MESA: error: kbase: MEM_IMPORT step 0 flags 0x4040f failed: Cannot allocate memory
+MESA: error: kbase: MEM_IMPORT step 1 flags 0x4000f failed: Cannot allocate memory
+MESA: error: kbase: MEM_IMPORT step 2 flags 0xf failed: Cannot allocate memory
+MESA: error: kbase: MEM_IMPORT step 3 flags 0xd failed: Cannot allocate memory
+MESA: error: kbase: MEM_IMPORT step 4 flags 0xc failed: Cannot allocate memory
+MESA: error: kbase: KBASE_IOCTL_MEM_IMPORT failed: Cannot allocate memory
+Failed to create swapchain: -2
+Failed to create new swapchain
+```
+
+`PANVK_KBASE_ION_FLAGS=1`（ION_FLAG_CACHED）同上，五个梯度依旧全 ENOMEM。
+
+### 剩下的坑
+
+1. **结论性判断**：guest 侧裸 ION 分配出来的 dma-buf 不是这台 kbase 能导入的缓冲区。
+   Android 自己的做法是 gralloc（App 侧 `AHardwareBuffer`）分配、再由 kbase 导入。
+   所以正确路线不是"panvk 自己拿 ION 分配"，而是**新增一个 husk buffer 服务**：
+   HuskWD 侧用 AHardwareBuffer 分配 GPU 可用的 dmabuf，经 socket 把 fd 交给 guest，
+   panvk 的分配器改成"向该服务要 fd"，KWin 侧同样导入。§103/本条里的 ION 后端
+   可留作无 gralloc 设备的回退，但在这台机器上不是通路。
+2. 内核侧无 dmesg 权限（`klogctl: Permission denied`），无法直接看 kbase 拒绝原因；
+   若要在驱动内进一步确认，需要 kbase 的 UAPI 版本与 `kbase_mem_umm_map` 返回码。
+3. zink/EGL 路径（`QT_QUICK_BACKEND=rhi` 默认 OpenGL）仍会退化成 `wl_shm`；等 buffer
+   服务通了要重测 zink 也是同一通路。
+4. 动效、面板硬件出画、App 入口、三级弹窗、音视频、网络、冷启动 ×3 全部 NOT VERIFIED。
+
+### 怎么回滚
+
+仓库：本条只改 `LEDGER.md`。
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk && git revert --no-edit <本次账本提交>
+```
+
+设备（已执行，回到可用态：壁纸/面板/桌面图标正常，`/tmp/restored3.png`）：
+
+```sh
+R=files/linux/distributions/ubuntu-26.04/rootfs
+adb shell "run-as com.linuxhub.verse.dbg cp /data/local/tmp/plsw.sh $R/usr/bin/plasmashell"
+adb shell "run-as com.linuxhub.verse.dbg rm -f $R/usr/share/vulkan/icd.d/husk_panvk_test.json $R/usr/lib/aarch64-linux-gnu/libvulkan_panfrost_test.so"
+```
+
+补丁草稿仍在 `/Users/l/verse-panvk-ion/{kbase_kmod.c,panvk_wsi.c}`（未入仓）。
