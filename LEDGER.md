@@ -3849,6 +3849,50 @@ cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
 
+## §92 2026-12-12 · 导出 Anland 输出后端符号
+
+### 做了什么
+
+KWin 把 `AnlandBackend` 编进私有 `libkwin.so.6.6.7` 后，`kwin_wayland` 链接器
+报 `undefined reference to KWin::AnlandBackend::AnlandBackend(QObject*)`。原因是
+KWin 默认隐藏符号，Anland 类没有像 DRM/Wayland/Virtual 后端一样标
+`KWIN_EXPORT`。现在只给 `AnlandBackend` 类加导出宏，使可执行文件能解析私有库
+中的构造函数；不改后端逻辑。对应代码提交为 HuskWD `3d66b8e`。
+
+### 验收真实输出
+
+同一份源码重新编译后，私有库符号成为全局导出，最终可执行文件成功链接：
+
+```text
+$ file libkwin.so.6.6.7
+ELF 64-bit LSB shared object, ARM aarch64, version 1 (SYSV)
+$ nm -D libkwin.so.6.6.7 | c++filt | grep AnlandBackend::AnlandBackend
+000000000077bfc0 T KWin::AnlandBackend::AnlandBackend(QObject*)
+$ qemu-aarch64-static -L /build/root kwin_wayland --version
+kwin 6.6.7
+```
+
+`kwin_wayland` 为 ARM64，大小 `2509168` 字节；私有库为 ARM64，大小
+`15770416` 字节。`--version` 另有容器内 realtime 权限与 locale 警告，但退出码为
+0。真机首帧仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 必须把可执行文件与私有库放进 `/opt/linuxhub/kwin-anland`，并用
+   `LD_LIBRARY_PATH` 首位证明运行时解析到私有 `libkwin.so.6.6.7`，不能落到发行版库。
+2. 还要在完整 rootfs 中检查所有 NEEDED 依赖，并在真机启动 KWin。
+3. Anland acquire fence 的导出逻辑尚未单独提交和真机验证。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 3d66b8e
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §91 2026-12-12 · KDE rootfs 归档强制 root 归属
 
 ### 做了什么
