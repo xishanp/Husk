@@ -3924,6 +3924,59 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §101 2026-12-12 · r6 rootfs 接入新 KWin、声音与网络
+
+### 做了什么
+
+重打 KDE 26.04 rootfs，整组放入本次 `kwin_wayland` / `libkwin.so.6.6.7`，并包含
+WirePlumber、PulseAudio、PipeWire 工具、Pulse 桥模块和
+`org.linuxhub.networkstatus`。同步更新 `SYSTEM_IMAGE_SIZE`、
+`SYSTEM_IMAGE_SHA256`、`rootfs-image.lock.json`，`ASSET_REVISION` 从 r5 升到 r6。
+对应 LinuxHub-2.0 提交为 `4d583fa4`；大体积 rootfs 资产仍按仓库既有规则被
+`.gitignore` 排除，锁文件记录其 SHA 和尺寸。
+
+### 验收真实输出
+
+```text
+$ sha256sum app/src/main/assets/offline/rootfs-gnome-arm64.bin
+feb2091fbf078bc5cffe7588f6e1a709aab6cc701f4548ce508fad50d07d37ce
+
+compressed   847588351
+uncompressed 2167879680
+archive entries 93864
+```
+
+归档内已确认存在：
+
+```text
+./opt/linuxhub/kwin-anland/bin/kwin_wayland
+./opt/linuxhub/kwin-anland/lib/libkwin.so.6.6.7
+./usr/bin/wireplumber
+./usr/bin/pulseaudio
+./usr/lib/aarch64-linux-gnu/libwireplumber-0.5.so.0
+./usr/lib/pulse-17.0+dfsg1/modules/module-pipe-sink.so
+./usr/share/plasma/plasmoids/org.linuxhub.networkstatus/contents/ui/main.qml
+```
+
+`test_rootfs_image_lock.py` 3 项通过；定向 JVM 单测 `BUILD SUCCESSFUL in 10s`。
+新 APK 尚未生成，真机解包和桌面验收仍为 **NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 必须确认 APK 内打包的 rootfs SHA 与锁文件完全一致。
+2. 真机要检查 PipeWire、WirePlumber、PulseAudio 进程和网络 applet，不接受只有文件存在。
+3. rootfs 资产被 gitignore，换机器构建前必须另外同步这个 808 MB 的本地资产。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 4d583fa4
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §100 2026-12-12 · rootfs 代次变化强制刷新旧容器
 
 ### 做了什么
