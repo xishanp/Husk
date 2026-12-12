@@ -3924,6 +3924,50 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit <LinuxHub runtime 资产提交>
 ```
 
+## §96 2026-12-12 · Plasma 网络状态入口改用 Android Wi-Fi
+
+### 做了什么
+
+新增 `org.linuxhub.networkstatus` Plasma applet，把默认面板里的
+`org.kde.plasma.networkmanagement` 替换为 Verse 自己的状态入口；初始化与启动时会
+同步 `etc/skel` 和实际用户配置，并执行到 `ports.ubuntu.com:443` 的真实 TCP 检查，
+把 `network-ready` / `network-degraded` 写入 `/tmp/doro-startup-stage.log`。不运行
+与 Android generic-netlink ABI 冲突的 NetworkManager。对应 LinuxHub-2.0 提交为
+`e417e4b5`。
+
+### 验收真实输出
+
+定向单测通过，且 staging 中已存在 applet 与改写后的默认配置：
+
+```text
+$ ./gradlew :app:testDebugUnitTest     --tests com.doro.terminal.shell.linux.DesktopCompatibilityTest     --tests com.doro.terminal.shell.linux.PlasmaDesktopCompatibilityTest
+BUILD SUCCESSFUL in 19s
+
+$ rg org.linuxhub.networkstatus <staging>/etc/skel/.config/plasma-org.kde.plasma.desktop-appletsrc
+107:plugin=org.linuxhub.networkstatus
+133:extraItems=...,org.linuxhub.networkstatus,...
+```
+
+真机新包尚未安装，因此托盘最终图标与 `stage=network-ready` 日志仍为
+**NOT VERIFIED**。
+
+### 剩下的坑
+
+1. 需要确认 Plasma 6 实际加载自定义 applet，而不是因包格式或 QML import 报错回退成空白。
+2. TCP 检查只证明当前 guest 网络可用，不等于具备 Wi-Fi 切换/密码管理 UI；本阶段目标是
+   Android 宿主的已连接网络直通状态。
+3. 网络检查在 Plasma 启动前执行，离线时会等待最多 5 秒，不能把它移到首帧路径。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit e417e4b5
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
 ## §95 2026-12-12 · KDE 声音栈进入 26.04 rootfs
 
 ### 做了什么
