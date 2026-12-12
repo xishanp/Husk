@@ -4637,3 +4637,86 @@ git revert --no-edit 24d74a1c
 cd /Users/l/Documents/Codex/2026-08-10/husk
 git revert --no-edit <本次账本提交>
 ```
+
+## §102 2026-12-12 · Anland 输出按真实几何与真实 DRM 节点初始化
+
+### 做了什么
+
+husk-wd `394d37f`，KDE/KWin 私有后端三处实质改动：
+
+1. `anland_backend.cpp`：删掉 `1080x2400` 占位输出，改为轮询
+   `anland_de_backend_get_output()`（100ms/次，最多 10s）等 consumer 上报真实
+   几何再创建 `AnlandOutput`。KWin 的 `Workspace::m_geometry` 只在输出增删/布局
+   变更时由 `desktopResized()` 重算，运行中改分辨率不会触发，因此占位方案会让
+   工作区永久卡在占位尺寸。
+2. 同文件新增 `DrmDevice::open("/dev/dri/renderD128")`（回退 `card0`），并提供
+   `AnlandBackend::drmDevice()`；`anland_egl_backend` 覆写 `drmDevice()`，
+   `AnlandEglLayer::scanoutDevice()` 不再返回 `nullptr`、
+   `supportedDrmFormats()` 改为上报 `EglDisplay::nonExternalOnlySupportedDrmFormats()`。
+3. `ubuntu2604_v5/kwin.patch`：`EglBackend::initWayland()` 在
+   `m_display->renderNode()` 为空时回退到 `scanoutDevice->path()`，使 wl_drm 能带
+   真实节点名广播，而不是打印 `No render node have been found` 后跳过。
+
+临时诊断（`RENDER_DIAG/RENDER_PIXEL/WORKAREA/SCENE_STACK/DMABUF_*`）全部删除，
+出厂二进制里字符串计数为 0。
+
+### 验收真实输出
+
+问题现象（窗口推到右侧某处停住、指针却能到边）：
+
+```text
+WORKAREA count=900 full=0,0 1080x2400 output=0,0 2400x1080
+```
+
+修复后同一探针：
+
+```text
+WORKAREA count=1 full=0,0 2400x1080 output=0,0 2400x1080
+WORKAREA count=2 full=0,0 2400x1080 output=0,0 2400x1080
+```
+
+DRM 节点接入后：
+
+```text
+ANLAND_DRM opened=1 path=/dev/dri/renderD128 id=2593
+DMABUF_FEEDBACK tranches=3 formats=67
+```
+
+干净构建产物校验（无诊断代码）：
+
+```text
+$ strings build-anland-cross/bin/libkwin.so.6.6.7 \
+    | grep -cE "RENDER_PIXEL|RENDER_DIAG|WORKAREA|SCENE_STACK|DMABUF_CREATE|ANLAND_DEV"
+0
+```
+
+真机（`UKHMMB8PYTGECMNV`）装回该二进制后冷启会话：桌面、壁纸、底部面板、
+中文界面、窗口装饰与拖拽边界均正常，截图 `/tmp/verse-clean.png`。
+
+### 剩下的坑
+
+1. 客户端 GPU 呈现仍未打通：`plasmashell` 用 Qt Quick + zink(GL) 时整屏黑，
+   Vulkan RHI 报 `Failed to find vkGetPhysicalDeviceWaylandPresentationSupportKHR`；
+   软件后端（`QT_QUICK_BACKEND=software`）正常。当前设备靠软件 Qt Quick 可用。
+2. KWin 侧已具备能力（`EGL_EXT_platform_wayland`、`VK_KHR_wayland_surface`、
+   `VK_EXT_external_memory_dma_buf` 均在产物里），但客户端从不提交 wl_buffer，
+   疑为本套 Mesa 27 的 Vulkan Wayland WSI 未作为 instance 扩展广播。
+3. 上面两条的最终验证与 Mesa 重建均 **NOT VERIFIED**。
+4. 音频（PipeWire/WirePlumber）、Plasma 网络托盘、默认应用、动效、弹窗三级验收、
+   冷启动 ×3 均未做。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd
+git revert --no-edit 394d37f
+
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <本次账本提交>
+```
+
+设备侧回滚（私有两文件在 rootfs 内）：
+
+```sh
+adb shell 'run-as com.linuxhub.verse.dbg sh -c "cd files/linux/distributions/ubuntu-26.04/rootfs/opt/linuxhub && tar xf /data/data/com.linuxhub.verse.dbg/files/kwin-anland-backup-1934.tar"'
+```
