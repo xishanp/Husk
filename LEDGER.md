@@ -5100,3 +5100,52 @@ adb shell "run-as $P sh -c 'L=$R/usr/lib/aarch64-linux-gnu; I=$R/usr/share/vulka
 adb shell am force-stop $P
 adb shell am start -n $P/com.java.myapplication.DiagnosticsActivity --ez start_desktop true
 ```
+
+## §107 2026-12-13 · PanVK gralloc broker 进入 verse 正式资产
+
+### 做了什么
+
+1. LinuxHub `verse` 提交 `c1d521c3 fix(gpu): update PanVK gralloc driver for KDE`：替换
+   `app/src/main/assets/husk/mali-vk/libvulkan_panfrost_husk.so`，把已验证的 kbase → Husk
+   gralloc broker 分配路径纳入正式资产；`HuskRuntime` 的 PanVK 校验值同步为
+   `c78495860e3cc82d9ef153332b27cd2f30961faa57ee877e0bb9214b3ebc7b7f`，资产版本推进到 r9。
+2. 该驱动保留 `PANVK_KBASE_GRALLOC=0` 关闭开关；默认从 `@linuxhub-gbm` 获取 Android
+   `AHardwareBuffer`，失败才回退 dma_heap/ION。
+3. 本次只固化资产和校验，不新增 App 侧手工替换或调试分支。
+
+### 验收真实输出
+
+仓库资产与 Kotlin 校验同源：
+
+```text
+$ shasum -a 256 app/src/main/assets/husk/mali-vk/libvulkan_panfrost_husk.so
+c78495860e3cc82d9ef153332b27cd2f30961faa57ee877e0bb9214b3ebc7b7f  app/src/main/assets/husk/mali-vk/libvulkan_panfrost_husk.so
+
+$ stat -f '%z' app/src/main/assets/husk/mali-vk/libvulkan_panfrost_husk.so
+16126984
+```
+
+既有 60 帧 PanVK 探针证据仍为：
+
+```text
+kbase: using Husk gralloc broker for shareable BOs
+GL_RENDERER=zink Vulkan 1.3(Mali-G77 MC9 (MESA_PANVK))
+DONE 60 frames
+```
+
+端到端 KWin/Plasma 验收放在 §108 的 Mesa 修复落地后执行；本提交本身仅确认资产同源。
+
+### 剩下的坑
+
+1. 当前设备原安装包早于本提交，不能把手工推送探针的结果冒充正式 APK 验收。
+2. kbase 仍可能报 `CreateSwapchainKHR VK_ERROR_OUT_OF_DEVICE_MEMORY`，需在最终稳定性和
+   缓存暖机后继续观测，不能因单次成功忽略。
+3. 最终必须确认 APK 内同一 PanVK SHA，并通过全新容器首启。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit c1d521c3
+./gradlew assembleDebug
+```
