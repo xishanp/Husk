@@ -530,7 +530,8 @@ mod tests {
     /// MISSING" on every minimal tree while the links were in place.
     #[test]
     fn custom_packages_keep_the_base_system() {
-        let wanted = requested_packages("gnome-shell gnome-terminal bash bash");
+        let base = BASE.replace("APT_PKG", apt_pkg_for("24.04"));
+        let wanted = requested_packages(&base, "gnome-shell gnome-terminal bash bash");
         for required in ["bash", "dash", "coreutils", "dpkg", "apt"] {
             assert!(
                 wanted.iter().any(|name| name == required),

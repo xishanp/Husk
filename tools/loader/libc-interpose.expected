@@ -19,3 +19,9 @@ __mq_open_2            # tbnz to +0x8; tail-calls patched mq_open
 # slot page cannot even locate it. Its callers are libc-internal and their outer
 # entries are patched, but that is an argument, not a measurement (evidence 175).
 __openat64_nocancel    # not exported by this libc (stripped .symtab)
+# `openat2` 是 0.0.41 加进表里的，但**这一版 glibc 2.39 不导出它**，所以 slot 页
+# 定位不到这个符号。它不是给 glibc 2.39 的程序用的：2.39 的调用方要么直接发
+# syscall(437)（shim 的 syscall 分发里补了 437），要么链接更新的 libc 才拿到这个
+# 符号。加载器侧的 GOT 改写对它是有效的（interposed 计数把这行算进表），
+# libc 侧这一条只能声明拒绝。
+openat2                # not exported by glibc 2.39; loader-GOT path only

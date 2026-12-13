@@ -272,7 +272,11 @@ jobs:
           # 2026-12-03 (evidence 393): the interpose table gained `syscall` (291/79/56/48/439
           # route through the shim, so libuv's raw SYS_statx no longer lands on the host
           # tree). Same stock input, same transform, one more hook -> new output pin.
-          WANT_OUT=49a8d4150510a263f572eb689b7e642253d9baafe38bb03b04c989e307ee8d45
+          # 2026-12-13 (0.0.41): the table gained `openat2` (the loader simulates it because
+          # the app-domain seccomp blocks 437). glibc 2.39 does not export the symbol, so it
+          # is declared refused in libc-interpose.expected and the slot page grows by that
+          # one entry. Same stock input, same transform, one more table row -> new pin.
+          WANT_OUT=a09bae8aee81834d74c229ce8419b3ebac0b62094661730179cc13ea6c2fbf00
           # Launchpad keeps the exact input bytes; both the deb and transformed
           # output are pinned so a mirror or URL change fails closed.
           curl -fsSL --retry 3 -o "$DEB" \
