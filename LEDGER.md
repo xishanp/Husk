@@ -5225,3 +5225,38 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 0497e9f6
 ./gradlew assembleDebug
 ```
+
+## §110 2026-12-13 · Plasma 启动完成后重设壁纸
+
+### 做了什么
+
+LinuxHub `verse` 提交 `82f79933 fix(kde): apply wallpaper after Plasma shell ready`：
+在 `org.kde.plasmashell` 已注册后，通过 `org.kde.PlasmaShell.evaluateScript`
+对每个 `desktops()` 重设 `org.kde.image` 壁纸与 `FillMode=2`，并新增
+`stage=plasma-wallpaper-ready` 验收标记。该修复绕开 KConfig 把壁纸键写进嵌套组后导致的空背景。
+
+### 验收真实输出（原样）
+
+```text
+stage=plasma-shell-ready pid=1681
+stage=plasma-wallpaper-ready
+
+# 修后再次冷启动
+stage=plasma-shell-ready pid=7057
+stage=plasma-wallpaper-ready
+```
+
+真机桌面截图：`/tmp/verse-after-layout-restart.png`，壁纸正常出图。
+
+### 剩下的坑
+
+1. 当前脚本每次会话都会写默认壁纸，用户以后自定义壁纸可能被覆盖，需改成仅在壁纸组损坏时修复。
+2. 该阶段只证明壁纸组件正常，不代表声音、网络托盘和完整稳定性已通过。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 82f79933
+./gradlew assembleDebug
+```
