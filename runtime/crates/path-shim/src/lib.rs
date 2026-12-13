@@ -16,7 +16,7 @@ mod rootcache;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use runtime_core as rc;
 
@@ -2667,8 +2667,15 @@ unsafe fn mnt_pad(out: &mut [u8], at: &mut usize, s: &[u8]) -> bool {
 /// 掉到 21.59 µs/op（2.4 倍），因为每次路径解析都要 open+read+close 一次。栈
 /// 缓冲只多一个 4 KiB 帧（这个函数本来就在 8–20 KiB 的帧里），并发行为不变。
 unsafe fn mnt_read_file() {
+    // 先取戳、后读文件：两次之间若真有人改了表，下一次解析比戳就会发现。
+    // 顺序反过来（先读后取戳）会把「读的旧内容 + 新戳」钉死在内存里。
+    let mut stamp = [0i64; 3];
+    let have_stamp = mnt_stamp_stat(&mut stamp);
     let fd = mnt_open_table(0, 0);
     if fd < 0 {
+        if have_stamp {
+            MNT_STAMP_OK.store(0, Ordering::Release);
+        }
         return;
     }
     // MaybeUninit：`[0u8; 4096]` 每次路径解析都要 memset 4 KiB，实测单线程
@@ -2688,6 +2695,9 @@ unsafe fn mnt_read_file() {
         mnt_lock();
         mnt_parse(buf);
         mnt_unlock();
+        if have_stamp {
+            mnt_stamp_store(&stamp);
+        }
         return;
     }
     // 表 ≥ 4 KiB（多于 15 条）：重新从 0 读，边读边落到 static 缓冲，并在
@@ -2719,6 +2729,9 @@ unsafe fn mnt_read_file() {
     let buf = core::slice::from_raw_parts(dst as *const u8, total);
     mnt_parse(buf);
     mnt_unlock();
+    if have_stamp {
+        mnt_stamp_store(&stamp);
+    }
 }
 
 unsafe fn mnt_parse(buf: &[u8]) {
@@ -2783,19 +2796,81 @@ static MNT_REFRESH: AtomicU8 = AtomicU8::new(2);
 // 一条 openat(run/husk/mounts) 和一条 readlinkat 在给它定位，纯记账，跟这次
 // stat 的路径毫无关系。
 //
-// 挂载只会由我们自己的 mount()/umount() 或外部会话进程改动，用户能感知的
-// 延迟以百毫秒计。性能缓存默认关闭时这里也必须每次刷新；只有显式打开
-// NR_PERF_CACHE=1 后，才用 NR_MNT_EVERY 做每 N 次重读的性能实验。
+// 现在的正常路径是「比 /run/husk/mounts 的 mtime+size 戳」（见 MNT_STAMP_*），
+// 次数节流只剩两种用途：`NR_MNT_REFRESH=1` 且 statx 拿不到戳时的兜底，
+// 以及 `NR_MNT_EVERY=N` 的手工对照实验。
 static MNT_EVERY: AtomicU32 = AtomicU32::new(0);
 static MNT_LOOKUPS: AtomicU32 = AtomicU32::new(0);
+
+// 表文件的「版本戳」：mtime(sec, nsec) + size。热路径只对它做一次 statx，
+// 戳没变就直接用内存里的表。
+//
+// 为什么不再按次数重读：`NR_PERF_CACHE=7` 时按「每 32 次路径解析」重读整份
+// `/run/husk/mounts`（openat + read + 解析）。合成器每帧几百次解析，于是每帧
+// 都要撞上一次同步重读：真机实测开缓存 p50 20.8 µs / max 1.47 ms（>1 ms 出现
+// 2 次），关缓存 p50 28.0 µs / max 0.85 ms——开缓存反而出现周期性尖峰。
+// 改成比戳之后，只有别的进程真的动过表才重读，热路径上不再有那次 1.5 ms。
+static MNT_STAMP_OK: AtomicU8 = AtomicU8::new(0);
+static MNT_STAMP_SEC: AtomicI64 = AtomicI64::new(0);
+static MNT_STAMP_NSEC: AtomicI64 = AtomicI64::new(0);
+static MNT_STAMP_SIZE: AtomicI64 = AtomicI64::new(0);
+
+// `struct statx` 是内核稳定 ABI（不是 libc 的 `struct stat`）：
+// size 在 0x28，mtime.tv_sec 在 0x70，mtime.tv_nsec 在 0x78。
+unsafe fn mnt_stamp_stat(out: &mut [i64; 3]) -> bool {
+    let mut real = [0u8; PATH_MAX];
+    if mnt_table_real(MNT_FILE, &mut real).is_none() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    // STATX_MTIME(0x40) | STATX_SIZE(0x200)。裸系统调用：不经过任何钩子，
+    // 也不写 errno（这里成功失败都不能污染调用者的 errno）。
+    let r = syscall5(
+        SYS_STATX,
+        AT_FDCWD as usize,
+        real.as_ptr() as usize,
+        0,
+        (0x40 | 0x200) as usize,
+        buf.as_mut_ptr() as usize,
+    );
+    if r != 0 {
+        return false;
+    }
+    let b = buf.as_ptr();
+    out[0] = core::ptr::read_unaligned(b.add(0x70) as *const i64);
+    out[1] = core::ptr::read_unaligned(b.add(0x78) as *const u32) as i64;
+    out[2] = core::ptr::read_unaligned(b.add(0x28) as *const u64) as i64;
+    true
+}
+
+unsafe fn mnt_stamp_store(st: &[i64; 3]) {
+    MNT_STAMP_SEC.store(st[0], Ordering::Relaxed);
+    MNT_STAMP_NSEC.store(st[1], Ordering::Relaxed);
+    MNT_STAMP_SIZE.store(st[2], Ordering::Relaxed);
+    MNT_STAMP_OK.store(1, Ordering::Release);
+}
+
+/// 表文件自上次读取以来被改过吗？statx 失败时返回 `true`，让调用方退回
+/// 按次数节流的旧路径，而不是把一张可能过期的表永远钉在内存里。
+unsafe fn mnt_stamp_changed() -> bool {
+    if MNT_STAMP_OK.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let mut st = [0i64; 3];
+    if !mnt_stamp_stat(&mut st) {
+        return true;
+    }
+    st[0] != MNT_STAMP_SEC.load(Ordering::Relaxed)
+        || st[1] != MNT_STAMP_NSEC.load(Ordering::Relaxed)
+        || st[2] != MNT_STAMP_SIZE.load(Ordering::Relaxed)
+}
 
 unsafe fn mnt_every() -> u32 {
     match MNT_EVERY.load(Ordering::Relaxed) {
         0 => {
-            // 128 -> 32：这条节流是「5×」的主要来源（实测 every=1 只有 1.49×，
-            // every>=32 就是 4.2~4.4×），所以不能关；但别的进程做的 mount
-            // 本进程只能在「第 N 次路径解析」时看见，窗口越小越安全。
-            // 32 次在现代进程里是亚毫秒级，代价约 6%。
+            // 兜底节流：128 -> 32。只有在拿不到表文件戳的时候才走这里
+            // （见 mnt_ensure 的注释）；按次数重读是「每帧一次 1.5 ms」的
+            // 来源，所以正常路径已经改比戳，这里是最后一道保险。
             let mut v = if cache_off() { 1u32 } else { 32u32 };
             if let Some(b) = env_lookup(b"NR_MNT_EVERY") {
                 let mut acc = 0u32;
@@ -2954,7 +3029,21 @@ unsafe fn mnt_dbg(
 }
 
 unsafe fn mnt_ensure() {
-    if mnt_refresh_on() && mnt_due() {
+    // 快路径：表已经在内存里，只比一次戳（一次 statx），戳没变就直接返回。
+    // 不再「每 N 次解析重读整份表」——那是在合成器热路径上每帧一次的 1.5 ms。
+    if MNT_STATE.load(Ordering::Acquire) == 2 {
+        if !mnt_refresh_on() {
+            return;
+        }
+        if MNT_STAMP_OK.load(Ordering::Acquire) == 1 {
+            if !mnt_stamp_changed() {
+                return;
+            }
+        } else if !mnt_due() {
+            // 拿不到戳（表文件还不存在 / statx 不可用）：退回按次数节流，
+            // 不能每帧都去读一次文件。
+            return;
+        }
         mnt_read_file();
         return;
     }
