@@ -5456,3 +5456,113 @@ git revert --no-edit 931d845b
 # 设备回到已知旧包
 adb -s UKHMMB8PYTGECMNV install -r -g /path/to/previous/app-debug.apk
 ```
+
+## §114 2026-12-13 · Husk access 误报修复，媒体栈进入正式 APK
+
+### 做了什么
+
+LinuxHub `verse` 提交 `f390917e fix(kde): start media helpers without access probes`：
+真机上 `/etc/pipewire/pipewire.conf` 和 `/usr/local/bin/husk-media-session` 均存在、
+可 `cat`/直接执行，但 Husk 兼容层下 shell `test -r/-x` 返回假，导致会话错误打印
+`stage=media-unavailable reason=helper_missing`。会话脚本改为 `test -f` 后直接启动 helper；
+helper 内部对 PipeWire/WirePlumber 配置的 `-r` 探测同样改为 `-f`，并补回归测试。
+
+重打 APK、覆盖安装后连续冷启动 ×3，确认 `media-ready`、PipeWire、WirePlumber、
+PulseAudio、默认 sink 和桌面结构同时成立。
+
+### 验收真实输出（原样）
+
+修复前：
+
+```text
+-rw-r--r--. 1 verse verse 12037 /etc/pipewire/pipewire.conf
+readable=no
+cat_rc=0
+stage=media-unavailable reason=helper_missing
+```
+
+手工启动 helper：
+
+```text
+rc=0
+husk-media-session: started pipewire pid=15798
+husk-media-session: started wireplumber pid=15809
+husk-media-session: pipewire=ready pid=15798
+husk-media-session: wireplumber=ready pid=15809
+```
+
+正式 APK 冷启动 ×3：
+
+```text
+--- media_cycle=1 ok=True ---
+stage=media-ready pipewire=19062, wireplumber=19072,
+stage=network-ready backend=android-wifi tcp=ports.ubuntu.com:443
+stage=plasma-shell-ready pid=19632
+stage=plasma-wallpaper-ready
+panels=1 desktops=1
+sink=doro_android
+lang=zh_CN.UTF-8 folders=1 containment22=0
+
+--- media_cycle=2 ok=True ---
+stage=media-ready pipewire=20272, wireplumber=20282,
+stage=network-ready backend=android-wifi tcp=ports.ubuntu.com:443
+stage=plasma-shell-ready pid=20864
+stage=plasma-wallpaper-ready
+panels=1 desktops=1
+sink=doro_android
+lang=zh_CN.UTF-8 folders=1 containment22=0
+
+--- media_cycle=3 ok=True ---
+stage=media-ready pipewire=21552, wireplumber=21563,
+stage=network-ready backend=android-wifi tcp=ports.ubuntu.com:443
+stage=plasma-shell-ready pid=22137
+stage=plasma-wallpaper-ready
+panels=1 desktops=1
+sink=doro_android
+lang=zh_CN.UTF-8 folders=1 containment22=0
+```
+
+PulseAudio 播放验证：
+
+```text
+Default Sink: doro_android
+0  doro_android  module-pipe-sink.c  s16le 2ch 44100Hz  IDLE
+paplay /tmp/verse-audio-test.wav
+paplay_rc=0
+```
+
+最终 APK：
+
+```text
+package=com.linuxhub.verse.dbg versionCode=202 versionName=Verse-Sonnet
+size=2106651944 bytes
+sha256=5e56d219c7ce0a79ef57f56c42c53c71fa932b7db475e4c7293b9f62a7f633d3
+lastUpdateTime=2026-12-13 10:32:32
+```
+
+硬件合成仍为：
+
+```text
+Compositing Type: OpenGL
+OpenGL renderer string: zink Vulkan 1.3(Mali-G77 MC9 (MESA_PANVK))
+Anland (HuskWD dmabuf, no DRM)
+Name: Anland-1
+```
+
+### 剩下的坑
+
+1. `paplay` 成功只证明 PulseAudio 接受并写入了 `doro_android` pipe sink；还需用手机扬声器
+   实际听音或抓 Android AudioFlinger 侧字节数，才能把“真的听到声音”标成 PASS。
+2. WirePlumber 日志仍可能有无 systemd/logind、BlueZ 插件缺失等可选组件警告；不影响当前
+   基础音频，但蓝牙音频未验证。
+3. Kicker/Dolphin/系统设置/文件选择/提权弹窗/窗口动效和残影长稳仍需逐项验收。
+4. 当前仍没有复现第二条可见 Plasma 面板；API、配置和三轮截图均为单面板。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit f390917e
+./gradlew assembleDebug
+adb -s UKHMMB8PYTGECMNV install -r -g app/build/outputs/apk/debug/app-debug.apk
+```
