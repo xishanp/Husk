@@ -5184,3 +5184,44 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 6f2e26cf
 ./gradlew assembleDebug
 ```
+
+## §109 2026-12-13 · 默认 XDG 用户目录切到中文实体路径
+
+### 做了什么
+
+LinuxHub `verse` 提交 `0497e9f6 fix(kde): localize default XDG user directories`：
+把 `LinuxHubUserDirectories` 的默认实体目录从 `Desktop/Documents/...` 改为
+`桌面/文档/下载/音乐/图片/公共/模板/视频`，同步更新测试，并清理旧
+`~/桌面/google-chrome.desktop` 残留。这样 Dolphin 不会出现“中文界面 + 英文目录”的混合状态。
+
+### 验收真实输出（原样）
+
+```text
+$ find /home/verse -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort
+.cache
+.config
+.local
+下载
+公共
+图片
+文档
+桌面
+模板
+视频
+音乐
+```
+
+真机 Dolphin 截图：`/tmp/verse-dolphin-live3.png`，窗口标题和侧栏均显示中文目录。
+
+### 剩下的坑
+
+1. 旧容器里用户手动创建的同名英文目录不会被自动删除，避免误删数据。
+2. 第三方应用若无视 XDG 配置硬编码 `Desktop`，仍需按应用单独核对。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 0497e9f6
+./gradlew assembleDebug
+```
