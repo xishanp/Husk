@@ -5389,3 +5389,70 @@ git revert --no-edit 931d845b
 ./gradlew assembleDebug
 # 再覆盖安装旧 APK；本次没有修改 container.properties 或用户家目录中的数据格式
 ```
+
+## §113 2026-12-13 · 新 APK 冷启动 ×3 与桌面结构回归
+
+### 做了什么
+
+对覆盖安装后的 `com.linuxhub.verse.dbg` 连续执行三次 `am force-stop` + MainActivity
+`--ez start_desktop true`，每轮等待 `plasma-shell-ready` 与 `plasma-wallpaper-ready`，
+再通过 Plasma scripting API 读取 `panels().length / desktops().length`，同时检查用户配置、
+中文环境和截图。
+
+### 验收真实输出（原样）
+
+```text
+--- cycle=1 ok=True ---
+stage=plasma-kwin-ready pid=11270
+stage=plasma-activity-ready pid=11727
+stage=plasma-kded-ready pid=11805
+stage=plasma-shell-ready pid=11857
+stage=plasma-wallpaper-ready
+panels=1 desktops=1
+lang=zh_CN.UTF-8 folders=1 containment22=0
+
+--- cycle=2 ok=True ---
+stage=plasma-kwin-ready pid=12662
+stage=plasma-activity-ready pid=13057
+stage=plasma-kded-ready pid=13127
+stage=plasma-shell-ready pid=13212
+stage=plasma-wallpaper-ready
+panels=1 desktops=1
+lang=zh_CN.UTF-8 folders=1 containment22=0
+
+--- cycle=3 ok=True ---
+stage=plasma-kwin-ready pid=13892
+stage=plasma-activity-ready pid=14263
+stage=plasma-kded-ready pid=14355
+stage=plasma-shell-ready pid=14401
+stage=plasma-wallpaper-ready
+panels=1 desktops=1
+lang=zh_CN.UTF-8 folders=1 containment22=0
+```
+
+截图：
+
+```text
+/tmp/verse-cold-1.png 1819840 bytes
+/tmp/verse-cold-2.png 1819833 bytes
+/tmp/verse-cold-3.png 1819816 bytes
+```
+
+### 剩下的坑
+
+1. 三轮都仍打印 `stage=media-unavailable reason=helper_missing`，声音必须另行接通。
+2. 本轮只验证启动结构与壁纸；Kicker 多次开关、Dolphin、系统设置模块、文件选择框、
+   提权弹窗、窗口动效和残影长稳仍未完成。
+3. 需要在实际交互时继续观察是否仍出现用户所说的第二条栏；当前三轮 API 和截图均为单面板。
+
+### 怎么回滚
+
+```sh
+# 代码回滚
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 931d845b
+./gradlew assembleDebug
+
+# 设备回到已知旧包
+adb -s UKHMMB8PYTGECMNV install -r -g /path/to/previous/app-debug.apk
+```
