@@ -5566,3 +5566,165 @@ git revert --no-edit f390917e
 ./gradlew assembleDebug
 adb -s UKHMMB8PYTGECMNV install -r -g app/build/outputs/apk/debug/app-debug.apk
 ```
+
+## §115 2026-12-13 · verse 26.04 收尾四条：kinfocenter、rootfs r11、WD 诊断清理、缓存默认关
+
+### 做了什么
+
+LinuxHub `verse` 四个提交，逐文件 add，每个提交只含本次文件：
+
+- `6d1351b8 feat(kde): ship kinfocenter so About This System exists on 26.04`：
+  `kde-packages-26.04.txt` / `package-roots-ubuntu-26.04-kde.txt` /
+  `capture-kde-rootfs-image.sh` / `offline-kde-26.04.lock.json`。
+- `1a13ad42 build(kde): repack 26.04 rootfs with kinfocenter and bump asset revision`：
+  `rootfs-image.lock.json`、`LinuxContainerManager.SYSTEM_IMAGE_SIZE/SHA256`、
+  `HuskRuntime.ASSET_REVISION=…r11-20261213`。
+- `cade026c refactor(wd): drop per-frame diagnostic logging from the WD bridge`：
+  `wd_bridge.c` 删每秒 `present hb`、逐帧 `DIAG frame ready/selected/refresh wait`、
+  误用的 `hb_stall` 心跳计数改成独立 `diag_transport_lost`；`WdRuntime.kt` 删 `HuskWDPtr` 诊断。
+- `ce031da1 perf(runtime): default the path cache off until the shim throttles refreshes`：
+  `cacheFlags()` 无 `cacheFlagsFile` 时恒返回 `"0"`。
+
+### 验收真实输出（原样）
+
+```text
+$ git -C LinuxHub-2.0 log --oneline -4
+6d1351b8 feat(kde): ship kinfocenter so About This System exists on 26.04
+1a13ad42 build(kde): repack 26.04 rootfs with kinfocenter and bump asset revision
+ce031da1 perf(runtime): default the path cache off until the shim throttles refreshes
+cade026c refactor(wd): drop per-frame diagnostic logging from the WD bridge
+
+$ tools/offline/rootfs-image.lock.json
+"sha256": "32d154711e984cd1226bedb77d6e94ab48ff4019cbb0795f3701ee9dac9b0023",
+"size": 852899155,
+"uncompressed_size": 2348093440,
+"archive_entries": 94321,
+"kinfocenter": "4:6.6.7-0ubuntu0.1"
+```
+
+### 剩下的坑
+
+1. kinfocenter 进包只证明「设置里不再缺分区」，还没逐项点开 KCM 验证。
+2. `offline-kde-26.04.lock.json` 新增 331 行是整包 pin 更新，尚未做 `verify-package-pins.sh` 全量回归。
+3. WD 诊断删掉后，present 线程只剩失败路径日志：再看"出帧但不上屏"要临时加回 DIAG，
+   或者用 `dumpsys SurfaceFlinger --latency`。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit ce031da1 cade026c 1a13ad42 6d1351b8
+```
+
+## §116 2026-12-13 · verse 壳复刻 203（全局玻璃背景 + FailurePanel + 外观壁纸），versionCode 203
+
+### 做了什么
+
+- `4f8ca113 chore(release): versionCode 203`：只改 `versionCode`，`versionName` 仍 `Verse-Sonnet`，签名不动。
+- `fa9add7f feat(ui): port the 203 app shell onto verse`：
+  - `AppleLiquidGlassScene` 加 `backgroundArt = { HuskWatermark() }`，主页/设置/关于/文件传输共用；
+  - 三处失败态（部署页、诊断页、桌面启动失败）改 `FailurePanel` + `failureReportFrom`；
+  - 设置页新增「外观 → 背景壁纸 / 恢复默认背景」，新增 `AppWallpaper.kt`；
+  - `HomePage` / `AppleLiquidGlassDock` / `FileTransferPage` / `DesktopConnectionsPage` 按 203 重排；
+  - 新增 `ic_msg_*` 图标、`ic_ubuntu_mark`、`ic_ubuntu_official`、`husk_mark.png`；
+  - 版本常量 `HuskCoreVersion 0.0.41` / `HuskWdVersion 0.1.9`；`versionName` 回落值改回
+    `Verse-Sonnet`（不搬 myth 的 `Myth-Hades`）；主页标签 `Plasma`、默认发行版 `26.04`；
+  - 顺手删掉 `X11Screens` 里 203 壳不再使用的 `errorBackShape` / `errorBackPress` / 未用 import。
+
+不搬：GNOME / 24.04 字样、`HomeTag("GNOME")`、桌面报错文案（verse 仍是 Plasma）。
+
+### 验收真实输出（原样）
+
+```text
+$ ./gradlew compileDebugKotlin
+BUILD SUCCESSFUL
+
+$ ./gradlew assembleDebug
+BUILD SUCCESSFUL in 14s
+
+$ adb install -r -d app-debug.apk
+Performing Streamed Install
+Success
+```
+
+真机截图（12:48 / 12:49，`com.linuxhub.verse.dbg`）：
+主页显示 `Ubuntu 26.04 LTS`、标签 `Husk` `Plasma`、玻璃卡片后面可见 Husk 水印；
+设置页首组是「外观 → 背景壁纸 默认渐变」，图形路线 `Mali · PanVK` /
+`Zink → PanVK → kbase`，合成器 `KWin 6.6 · Plasma 6.6 · Wayland`。
+
+### 剩下的坑
+
+1. 桌面报错态走 FailurePanel 这条链**没有真机触发过**（要人为制造失败才会出现），只过了编译。
+2. 「背景壁纸」只验证了入口存在，选图、导入、清除三步没有真机点过。
+3. 203 壳的玻璃强度/圆角是照抄 myth 的常量，verse 的壁纸与 myth 不同，观感差异还没逐屏比。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit fa9add7f 4f8ca113
+```
+
+## §117 2026-12-13 · 挂载表按「表文件戳」刷新：消掉每帧一次的 1.5ms；缓存仍默认关
+
+### 做了什么
+
+根因：`NR_PERF_CACHE=7` 时 shim 按「每 32 次路径解析」重读整份 `/run/husk/mounts`
+（openat + read + parse）。合成器每帧几百次解析，等于每帧撞一次同步重读。
+
+- husk `d2f5f8f perf(shim): refresh the mount table by file stamp, not every 32 lookups`：
+  - 新增 `MNT_STAMP_{OK,SEC,NSEC,SIZE}`，热路径只对表文件做一次裸 `statx`
+    （`STATX_MTIME|STATX_SIZE`，`struct statx` 是内核稳定 ABI，不经过任何钩子、不写 errno）；
+  - 戳没变直接用内存里的表，变了才重读；**先取戳后读文件**，避免「旧内容 + 新戳」；
+  - statx 拿不到戳时退回按次数节流，不会退化成每次解析都读文件；
+  - 自己的 `mount()/umount()` 仍走 `mnt_invalidate()` 强制重读。
+- husk `25d9494 chore(release): 0.0.41`；husk-wd `a2ae786 chore(release): 0.1.9`。
+- LinuxHub `ee4e9a0c build(loader): ship the stamp-based mount refresh`：重编 `libld.so`
+  （sha `758f14db…`），`LOADER_SHA256` 同步；加载器换代由哈希校验触发，不需要动 `ASSET_REVISION`。
+- LinuxHub `83a0d79c perf(runtime): keep the path cache off until the second stall source is found`：
+  默认仍返回 `"0"`。
+
+### 验收真实输出（原样）
+
+真机（`UKHMMB8PYTGECMNV`，同一个容器、同一个 loader，`os.stat × 20000`）：
+
+```text
+=== cache off (NR_PERF_CACHE=0) ===
+samples=20000 p50=35.7us p99=79.3us max=1555.8us over1ms=2
+  over1ms_us=1039 1556
+=== cache on (NR_PERF_CACHE=7) ===
+samples=20000 p50=6.8us p99=46.2us max=597.2us over1ms=0
+```
+
+设备上实际加载的 loader：
+
+```text
+$ adb shell run-as com.linuxhub.verse.dbg sha256sum /data/user/0/com.linuxhub.verse.dbg/files/linux/husk/libld.so
+758f14db4153aca5fe468e55ba48a884e384781d3027d5bc5b17830951fa522c
+```
+
+改之前同一台机的数字是「开缓存 p50 20.8us / max 1.47ms，关缓存 p50 28.0us / max 0.85ms」，
+即开缓存反而更容易卡；现在开缓存 p50 快 5.2×、>1ms 尖峰归零。
+
+**但**：真机桌面开着缓存仍然周期性卡一下 ⇒ 那处尖峰不是唯一来源，缓存层还有别的停顿没定位。
+用户拍板：定位清楚之前默认关（`cacheFlags()` 恒 `"0"`，`cacheFlagsFile` 仍可热调做分层对比）。
+
+### 剩下的坑
+
+1. 卡顿第二来源未定位。下一步应该是同一容器里 `cacheFlagsFile=1/2/4` 逐层对照
+   （cwd / fd→路径 / 父目录 fd），而不是继续猜。
+2. 冷启动 ×3 这轮的 logcat 里 `SELFCHECK` 报 `linuxhub-selfcheck-worker.sh: No such file`：
+   worker 脚本是我这套执行通道要的文件，没推上去只影响自检，不影响桌面；
+   但这条错误会被误读成会话问题，下次跑自检前先推 worker。
+3. `statx` 戳在「表文件被重写成同样大小、同一纳秒 mtime」时会漏一次刷新（实际不可能，
+   但 mtime 粒度是文件系统决定的，理论上是已知边界）。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit d2f5f8f 25d9494
+cd /Users/l/Documents/Codex/2026-08-10/husk-wd && git revert --no-edit a2ae786
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 83a0d79c ee4e9a0c
+```
