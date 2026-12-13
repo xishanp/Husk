@@ -7,6 +7,38 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.41] - 2026-12-13
+
+这一版把 26.04 / KDE Plasma 6 这条路推到可用：Anland 输出后端在真机上出画，中文
+locale 与 XDG 目录落到实体中文路径，Plasma 的壁纸与 Containment 能自愈，媒体栈进入
+正式资产。加载器本身没有换实现，改的是它与 KDE 会话之间的契约。
+
+### 变更
+
+- **KDE 会话走 HuskWD 的 Anland producer。** KWin 只用最小集成点（输出呈现 + 输入注入），
+  呈现经 `libdisplay_producer` 导出 dma-buf 交给 Android Surface，不碰 `/dev/dri`、
+  不用 kgsl 路线；`ANLAND_SOCKET` / `ANLAND=1` / `QT_QPA_PLATFORM=wayland` /
+  `XDG_CURRENT_DESKTOP=KDE` 由运行时统一注入。台账 §102–§107。
+- **Ubuntu 26.04 的 zh_CN locale 与 XDG 目录。** 26.04 基础树里只有 locale 源，
+  没有编译好的 `zh_CN.UTF-8`；初始化里补了幂等的 `localedef` 动作，并把默认下载目录
+  切到中文实体路径。台账 §108、§109。
+- **Plasma 壁纸与 Containment 自愈。** 等 `plasmashell` 真正的 shell-ready 信号之后再写
+  壁纸；桌面 Containment 出现重复时去重，坏配置在下次启动自动修回。台账 §110–§112。
+- **媒体栈进入正式资产。** access 误报修掉后，PipeWire / WirePlumber 随会话一起起，
+  不再接受探针式启动。台账 §114。
+
+### 修复
+
+- **首帧全黑的两层原因**：客户端渲染正确但交付给合成器的那一步是黑的（§105），
+  随后定位到 gralloc 分配器通了、EGL 仍被钉在 swrast 拷贝呈现（§106），
+  PanVK gralloc broker 进正式资产后收敛（§107）。
+
+### 已知问题
+
+- 路径缓存默认关闭。`NR_PERF_CACHE=7` 会让挂载表每 32 次路径解析同步重读一次，
+  在合成器这种每帧几百次解析的进程里是周期性 ~1.5ms 停顿；改成按时间节流之前
+  不作为默认值。
+
 ## [0.0.40] - 2026-12-06
 
 这一版把进程间的约定从壳脚本搬进加载器：沙箱参数与 Firefox 参数统一在 `execve` 注入，路径缓存三层启用并做了失效收口，Chromium 系（Chromium / Electron / VSCode / Claude Desktop）第一次能在本运行时下启动并出窗口。性能数字按机型分别给，不外推。
