@@ -5149,3 +5149,38 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit c1d521c3
 ./gradlew assembleDebug
 ```
+
+## §108 2026-12-13 · Ubuntu 26.04 中文 locale 生成与验证
+
+### 做了什么
+
+LinuxHub `verse` 提交 `6f2e26cf fix(kde): accept complete zh_CN locale on 26.04`：
+`ensureChineseLocale()` 不再依赖 `localedef` 的整体退出码，而是用
+`localedef --no-archive -i zh_CN -f UTF-8 /usr/lib/locale/zh_CN.utf8` 显式生成目录，
+再以 `LC_CTYPE` 存在且 `LC_ALL=zh_CN.UTF-8 locale charmap` 输出 UTF-8 作为验收条件。
+这兼容 26.04 的 `LC_ADDRESS` 警告导致的假失败。
+
+### 验收真实输出（原样）
+
+```text
+$ locale -a | grep -i '^zh_CN'
+zh_CN.utf8
+
+plasmashell /proc environment:
+LANGUAGE=zh_CN:zh
+LANG=zh_CN.UTF-8
+LC_ALL=zh_CN.UTF-8
+```
+
+### 剩下的坑
+
+1. locale 成功不等于所有应用翻译都完整；仍需逐应用截图验收。
+2. 当时会话仍记录 `stage=media-unavailable reason=helper_missing`，与 locale 无关，声音未完成。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 6f2e26cf
+./gradlew assembleDebug
+```
