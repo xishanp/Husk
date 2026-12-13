@@ -5326,3 +5326,66 @@ git revert --no-edit 931d845b
 ```
 
 设备配置可用重启前的备份恢复；本次未保留调试代码。
+
+## §112 2026-12-13 · 新 APK 对坏配置自愈的真机验收
+
+### 做了什么
+
+重新执行 `:app:testDebugUnitTest :app:assembleDebug`，产出新 APK 并用
+`adb install -r -g` 覆盖安装到 `com.linuxhub.verse.dbg`。安装前故意把真机用户配置恢复成
+旧的坏结构（1 个 panel、2 个 folder、Containment 22 存在），再直接启动新包，验证
+`repairPlasmaDesktopLayout()` 确实随 APK 生效，而不是只靠手工改设备文件。
+
+### 验收真实输出（原样）
+
+```text
+BUILD SUCCESSFUL in 30s
+Success
+
+before_install panels=1
+before_install folders=2
+before_install containment22=2
+
+after_start panels=1
+after_start folders=1
+after_start containment22=0
+```
+
+APK 与签名：
+
+```text
+package: name='com.linuxhub.verse.dbg' versionCode='202' versionName='Verse-Sonnet'
+Signer #1 certificate SHA-256 digest: c3e84fdc41925dfedaeea114bb9e3acea7205dae45b02428d06696d1fa90fbe4
+size=2106651944 bytes
+sha256=c4e9cbb71c9ae77259df8f9e59f2e4b40cde0992b2f4829180349837d973aa1f
+```
+
+会话与语言：
+
+```text
+stage=plasma-shell-ready pid=10283
+stage=plasma-wallpaper-ready
+LANGUAGE=zh_CN:zh
+LANG=zh_CN.UTF-8
+LC_ALL=zh_CN.UTF-8
+MESA_LOADER_DRIVER_OVERRIDE=zink
+GALLIUM_DRIVER=zink
+```
+
+真机截图：`/tmp/verse-package-selfheal.png`，只有一条 Plasma 面板，壁纸正常。
+
+### 剩下的坑
+
+1. `stage=media-unavailable reason=helper_missing` 仍存在，声音未接入。
+2. 冷启动 ×3、动效、文件选择、提权弹窗、设置面板和长稳残影尚未完成。
+3. 当前没有复现第二条可见 Plasma 面板；若现场仍看到第二条栏，需要下一张现场截图区分
+   Android 导航条、旧窗口残留或另一个 Surface，不能只凭配置计数下结论。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 931d845b
+./gradlew assembleDebug
+# 再覆盖安装旧 APK；本次没有修改 container.properties 或用户家目录中的数据格式
+```
