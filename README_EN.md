@@ -7,10 +7,12 @@
 
 <p align="center">
   <strong>Near-native speed without root — runs a real glibc Linux userland as an ordinary Android app, directly on the kernel.</strong><br>
-  Not an emulator, not a VM, not PRoot — no <code>ptrace</code> syscall tracing. Path handling is taken over entirely in-process (libc symbol layer + 20 raw syscall numbers + load-time GOT rewriting), with a path-layer cache that keeps syscall-heavy workloads close to native.
+  Not an emulator, not a VM, not PRoot — no <code>ptrace</code> syscall tracing. Path handling is taken over entirely in-process (libc symbol layer + 20 raw syscall numbers + load-time GOT rewriting), with a path-layer cache that keeps syscall-heavy workloads close to native.<br>
+  The shipping line is <strong>GNOME 46 / Ubuntu 24.04</strong>; <strong>KDE Plasma 6 / Ubuntu 26.04</strong> already brings up a full desktop on real hardware and stays in <strong>canary (grayscale) testing</strong>, not the default desktop.
 </p>
 
 <p align="center">
+  <img alt="Version: 0.0.41" src="https://img.shields.io/badge/version-0.0.41-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">

@@ -7,10 +7,12 @@
 
 <p align="center">
   <strong>无 root，也能接近原生效率 —— 让真实的 glibc Linux 用户态，作为普通 Android 应用直接跑在内核上。</strong><br>
-  不是模拟器、不是虚拟机，也不是 PRoot —— 不做 <code>ptrace</code> 系统调用跟踪。路径接管全部在进程内完成（libc 符号层 + 20 个裸 syscall 号 + 装载期 GOT 改写），路径层缓存让密集 syscall 负载贴着原生走。
+  不是模拟器、不是虚拟机，也不是 PRoot —— 不做 <code>ptrace</code> 系统调用跟踪。路径接管全部在进程内完成（libc 符号层 + 20 个裸 syscall 号 + 装载期 GOT 改写），路径层缓存让密集 syscall 负载贴着原生走。<br>
+  现役线是 <strong>GNOME 46 / Ubuntu 24.04</strong>；<strong>KDE Plasma 6 / Ubuntu 26.04</strong> 已在真机出完整桌面，目前是<strong>灰度测试</strong>，不作为默认桌面。
 </p>
 
 <p align="center">
+  <img alt="Version: 0.0.41" src="https://img.shields.io/badge/version-0.0.41-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -335,6 +337,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 |---|---|---|
 | LinuxHub `Myth-Hades` 203（GNOME 现役） | `5818d8c1…`，1,398,272 B | **不带**（比 §94 那次构建小 64 B，`openat2` 字符串只出现 1 次 vs 3 次 —— 推断，未做反汇编逐字节比对） |
 | LinuxHub 2.0 `verse` 203（KDE 灰度） | `f029a47b…`，1,398,336 B | 带 `openat2`（大小与 §94 记录的 1,398,336 B 一致） |
+| Husk 0.0.41 发行包（`husk-arm64.tar.gz` / loader 包） | `7e4763fb…`，1,398,272 B | **带** `openat2` + 挂载表按戳刷新；与 `v0.0.41` 树可复现一致（同机连编两次同哈希） |
 
 所以「运行时标号 0.0.41」描述的是**源码版本**；现役 GNOME 壳里跑的仍是 `openat2` 之前的
 loader。要么下一版把 loader 重编换上，要么把应用关于页的口径改成「源码 0.0.41 / loader 12-08」。
