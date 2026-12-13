@@ -5260,3 +5260,69 @@ cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 82f79933
 ./gradlew assembleDebug
 ```
+
+## §111 2026-12-13 · Plasma 桌面 Containment 去重与旧容器自愈
+
+### 做了什么
+
+LinuxHub `verse` 提交 `931d845b fix(kde): normalize duplicate Plasma desktop containments`：
+新增 `DesktopCompatibility.repairPlasmaDesktopLayout()`。它识别被错误写进
+`[Containments][N][Wallpaper]` 的 `activityId/plugin/location` 等桌面元数据，移回父
+Containment；删除额外 `org.kde.plasma.folder` Containment，只保留第一个桌面，
+同时完整保留唯一的 `org.kde.panel`、面板 Applets 和桌面 icon 配置。初始化在
+`etc/skel` 与用户配置两处幂等执行该修复，并新增两条 Kotlin 回归测试。
+
+### 验收真实输出（原样）
+
+```text
+BUILD SUCCESSFUL in 6s
+DesktopCompatibilityTest PASS
+PlasmaDesktopCompatibilityTest PASS
+```
+
+修前配置：
+
+```text
+[root@device]$ grep -c '^plugin=org.kde.panel$' plasma-...appletsrc
+1
+[root@device]$ grep -c '^plugin=org.kde.plasma.folder$' plasma-...appletsrc
+2
+[root@device]$ grep -c '\[Containments\]\[22\]' plasma-...appletsrc
+1
+```
+
+真机重启并让 Plasma 保存配置后的原始计数：
+
+```text
+panels=1
+folders=1
+parents=2
+containment22=
+
+Plasma scripting API:
+panels=1
+desktops=1
+```
+
+重启截图：`/tmp/verse-after-layout-restart.png`，可见仅一条 Plasma 面板；
+`/tmp/verse-after-layout-menu.png` 为同一会话截图。Kicker、Dolphin、系统设置均使用
+`LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_ALL=zh_CN.UTF-8`。
+
+### 剩下的坑
+
+1. 上述代码提交尚未进入新的 APK；真机现容器是先用同一归一化结果修复配置后验证的，
+   正式包仍需 `assembleDebug` 并复核包内类与运行时自愈。
+2. 当前截图没有复现第二条可见 Plasma 面板；`panels()=1`。若用户仍看到第二条栏，
+   下一步需区分 Android 导航手势条与 Plasma 面板，不能改 Plasma 配置冒充修复。
+3. `stage=media-unavailable reason=helper_missing` 仍存在，声音未完成。
+4. 冷启动 ×3、窗口动效、文件选择、提权弹窗和长稳残影尚未完成最终验收。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
+git revert --no-edit 931d845b
+./gradlew assembleDebug
+```
+
+设备配置可用重启前的备份恢复；本次未保留调试代码。
