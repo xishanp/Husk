@@ -9504,6 +9504,16 @@ pub unsafe extern "C" fn syscall(
         ) as CLong,
         79 => fstatat(a1 as CInt, a2 as *const CChar, a3 as *mut u8, a4 as CInt) as CLong,
         56 => openat(a1 as CInt, a2 as *const CChar, a3 as CInt, a4 as CInt) as CLong,
+        // openat2 的裸号分发。glibc 2.39 不导出这个符号，于是想用它的程序
+        // （GNU tar 一类的目录 fd 缓存、较新的 systemd）只能自己发 437；
+        // 少了这一支它们会直接落到下面发往内核，在 app 域里被 seccomp 判 EPERM，
+        // 表现就是「源码里有 openat2、真机上等于没有」。
+        437 => openat2(
+            a1 as CInt,
+            a2 as *const CChar,
+            a3 as *const u8,
+            a4 as CSizet,
+        ) as CLong,
         48 => faccessat(a1 as CInt, a2 as *const CChar, a3 as CInt, 0) as CLong,
         439 => faccessat(a1 as CInt, a2 as *const CChar, a3 as CInt, a4 as CInt) as CLong,
         // fd 号记账：直接发号的调用方（Go runtime、Rust nix、静态链接库）

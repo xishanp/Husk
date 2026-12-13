@@ -170,7 +170,7 @@ Android Linux 内核
 - `execve` 由 loader 自己解析，嵌套执行仍回到同一套装载流程。
 - libc 只补 Android/glibc 边界必需的两类改动；发行版二进制不为 Husk 重写。
 - 运行时不做 syscall 代理，不启动常驻翻译进程。
-- 静态 ELF、直接 raw syscall、以及没有经过 loader 的进程不受路径改写控制。
+- 静态 ELF、直接 raw syscall、以及没有经过 loader 的进程拿不到 path-shim 的路径接管。静态 ELF 只在 `execve` 那一步得到有限的环境路径转换（`HOME` / `XDG_*` / `TMPDIR` / `PWD` 换成 rootfs 真实路径），文件路径本身不改写。
 
 更完整的装载、GOT、路径解析与已知缺口见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
 
@@ -398,8 +398,8 @@ loader。要么下一版把 loader 重编换上，要么把应用关于页的口
 
 ## 已知限制
 
-- **不是安全沙箱。** 静态 ELF、raw syscall 和不经过 loader 的进程不受路径替换控制；不要把
-  Husk 用来隔离恶意代码。
+- **不是安全沙箱。** 静态 ELF、raw syscall 和不经过 loader 的进程不受路径替换控制（静态 ELF 只有
+  上面那条有限的环境路径转换）；不要把 Husk 用来隔离恶意代码。
 - **Chromium 系跑在 `--no-sandbox` + `--disable-gpu` 下。** 本机内核没有 userns，`--no-sandbox`
   是硬性要求（由 `execpolicy` 在 `execve` 注入）；GPU 走软件光栅保底，网页视频 / WebGL / DRM
   仍不正常。

@@ -25,7 +25,7 @@
 | 3 | exec 统一接口 | 开 | `execpolicy.rs` `ensure_args()` | 沙箱/Firefox/Electron 参数只在 `execve` 补一处，壳脚本时代结束 |
 | 4 | 加载器参数跨 `env -i` 传播 | 开 | `lib.rs` 10931+ | 子进程被清空环境也不会掉 `NR_LD`/`NR_LIBRARY_PATH`，不再 SIGSYS(159) |
 | 5 | `/sdcard` 词法折叠 | 开 | `lib.rs` `2087` | 树内 `..` 就地回退放行、折出界仍拒；`mkdir -p`/`cd ..`/`realpath` 恢复正常 |
-| 6 | 路径缓存三层 + 挂载表节流 | 分阶段 | `lib.rs` 6565+、`mnt_every()` | 位掩码 `NR_PERF_CACHE`：1=cwd、2=fd→路径、4=父目录；挂载表每 32 次重读 |
+| 6 | 路径缓存三层 + 挂载表按戳刷新 | 分阶段 | `lib.rs` 6565+、`mnt_stamp_stat()` | 位掩码 `NR_PERF_CACHE`：1=cwd、2=fd→路径、4=父目录；挂载表看 `statx` 的 mtime+size 戳，戳变才重读（次数节流只剩兜底与对照实验） |
 | 7 | `stat` 父目录快路 | **仅 `lstat`** | `lib.rs` 5890 | 命中即一条 `fstatat`；2026-12-05 起只对 `AT_SYMLINK_NOFOLLOW` 开（`os.stat()` 走不到） |
 | 8 | GPU 环境注入 | 开 | `gpuenv.rs`、`plan.rs` | 按**节点**判 GPU 家族（Mali/Adreno/DRM/软件），注入 ICD/Zink/GLES；不按机型名硬编码 |
 | 9 | `/proc` 与合成文件 | 开 | `lib.rs` `virt_open()` 等 | `/proc/version`、`/proc/net/*`（`NR_NETIF`）、netlink（`NR_NL_OFF`）按需合成或拒绝 |
@@ -101,8 +101,11 @@
 - 分阶段启用：全新容器第一轮宿主发 `NR_PERF_CACHE=0`，预热标记落地后每轮发 `7`。
 - 失效纪律：结构改动（rename/unlink/mkdir/mount）与 `chdir` → 整表失效；fd 号复用 → 清对应项；
   `rootfd()` 存活校验**不能**节流（节流过，`/usr/bin/bash` 直接 ENOENT）。
-- 挂载表：`/run/husk/mounts` + 进程内缓存，`NR_MNT_EVERY` 默认 32（无缓存时 1，即每次重读）。
-  节流是"能看见别的进程 mount"与"每条 stat 多两次 syscall"之间的取舍。
+- 挂载表：`/run/husk/mounts` + 进程内缓存。**正常路径是比戳**：对表文件做一次
+  `statx(STATX_MTIME|STATX_SIZE)`，戳没变就直接用内存里的表；先取戳后读文件（取戳失败才退回
+  次数节流，`NR_MNT_EVERY` 默认 **0**）。为什么不再按次数：`NR_PERF_CACHE=7` 时「每 32 次解析
+  重读一次整份表」在合成器里每帧都撞上，真机实测开缓存 p50 20.8 µs / max 1.47 ms、关缓存
+  p50 28.0 µs / max 0.85 ms——开缓存反而出现周期性尖峰（总账 §117）。
 - **当前缺口（UNKNOWN，LEDGER §50）**：`stat` 的父目录快路要求 `AT_SYMLINK_NOFOLLOW`，
   所以 `os.stat()`（follow）永远逐段走 `readlinkat + openat`；实测 cache=7 时 `stat` 17.58 µs
   对 `lstat` 8.37 µs。2026-12-03 记的 3.77 µs（5.1×）在出厂 loader 上**未复现**，同机实测 1.76×。
@@ -159,7 +162,7 @@ mkdirat(AT_FDCWD, "/home",             0777) = -1 EROFS      ← Android 的 / �
 | `NR_ROOTFS` / `NR_LD` / `NR_LIBRARY_PATH` | 必填 | 根、加载器、库路径 | 跨 `env -i` 传播 |
 | `NR_PERF_CACHE` | 分阶段 `0`→`7` | 缓存位掩码 | 1=cwd 2=fd→路径 4=父目录 |
 | `NR_NOCACHE` | — | 强制全关 | 优先级最高 |
-| `NR_MNT_EVERY` / `NR_MNT_REFRESH` / `NR_MNT_DEBUG` | 32 / 开 / — | 挂载表重读节流与调试 | `=0` 关掉重读 |
+| `NR_MNT_EVERY` / `NR_MNT_REFRESH` / `NR_MNT_DEBUG` | 0 / 开 / — | 挂载表按戳刷新；`NR_MNT_EVERY=N` 只用于手工对照实验 | `NR_MNT_REFRESH=0` 关掉重读 |
 | `NR_OWNERS` | 开 | P0 默认归属 | `=0` 回退 |
 | `NR_SHARED_STORAGE` | 开 | `/sdcard` 折叠 | `=0` 回退 |
 | `NR_EXEC_POLICY_OFF` / `NR_EXEC_POLICY_LOG` | 关 / — | exec 策略整层开关与日志 | bisect 用 |

@@ -78,7 +78,7 @@ open("/etc/os-release")
 | `4` 父目录 fd | 最近命中的父目录（单槽快路） | 任何 rename / unlink / mkdir / mount；且快路不能吃掉 `AT_SYMLINK_NOFOLLOW` |
 
 开关是位掩码 `NR_PERF_CACHE`（`1|2|4`，`7` 全开，`0` 全关，`NR_NOCACHE=1` 优先级最高）；
-挂载表按 `NR_MNT_EVERY` 节流重读。**默认值仍是 0**，由宿主 App 分阶段打开：全新容器第一次桌面
+挂载表不按次数重读，而是比 `/run/husk/mounts` 的 `statx` 戳（mtime + size），戳没变就用内存表。**默认值仍是 0**，由宿主 App 分阶段打开：全新容器第一次桌面
 用 `0`（三缓存全关先起桌面），`cache-warm.marker` 落地后每次 `7`。为什么还要留这个保守兜底：
 这批缓存早期与全新容器首帧 SIGSEGV(139) 是同一件事的两面，2026-12-06 才确认解除
 （连续 3 次冷启动无 139），数字见 [BENCHMARKS](BENCHMARKS.md)。

@@ -9,11 +9,26 @@
 
 ## [0.0.41] - 2026-12-13
 
-这一版把 26.04 / KDE Plasma 6 这条路推到可用：Anland 输出后端在真机上出画，中文
-locale 与 XDG 目录落到实体中文路径，Plasma 的壁纸与 Containment 能自愈，媒体栈进入
-正式资产。加载器本身没有换实现，改的是它与 KDE 会话之间的契约。
+这一版有两条线：**GNOME 主线**修的是加载器与 syscall 之间的一批契约问题（`openat2`
+模拟、空路径 `realpath`、根内软链、挂载表按戳刷新）；**KDE 线**把 26.04 / KDE Plasma 6
+推到可用：Anland 输出后端在真机上出画，中文 locale 与 XDG 目录落到实体中文路径，
+Plasma 的壁纸与 Containment 能自愈，媒体栈进入正式资产。加载器没有换实现。
 
-### 变更
+### 变更（主线 · 加载器）
+
+- **`openat2` 由加载器模拟，并补上裸号分发。** Android app 域的 seccomp 直接拦
+  `openat2(437)`，GNU tar 的目录 fd 缓存拿不到，嵌套解包必 139；加载器补 `openat2`
+  入口，读 `struct open_how` 后走既有 `openat_inner()`，符号进 `libc-interpose.txt`。
+  同时 `syscall()` 分发补了 `437` 这一支——glibc 2.39 不导出该符号，想用它的程序只能
+  自己发裸号，少了这一支就等于「源码里有、真机上没有」。`resolve` 位尚未逐位实现（总账 §94）。
+- **空路径 `realpath` 返回 `ENOENT`**，不再悄悄落到 cwd（`6bf6f4a`）。
+- **根内真实路径 + 软链在根内重新解析**：`..` 与相对软链不再越出容器根（`a11c9dd`）。
+- **挂载表按「表文件戳」刷新。** `NR_PERF_CACHE=7` 时不再每 32 次路径解析重读整份
+  `/run/husk/mounts`；热路径只做一次 `statx(STATX_MTIME|STATX_SIZE)`，戳没变直接用内存表，
+  先取戳后读文件，取不到戳才退回按次数节流（`d2f5f8f`，总账 §117）。真机 `os.stat × 20000`：
+  缓存开 `p50=6.8 µs / over1ms=0`，缓存关 `p50=35.7 µs / over1ms=2`。
+
+### 变更（KDE 线）
 
 - **KDE 会话走 HuskWD 的 Anland producer。** KWin 只用最小集成点（输出呈现 + 输入注入），
   呈现经 `libdisplay_producer` 导出 dma-buf 交给 Android Surface，不碰 `/dev/dri`、
@@ -35,9 +50,12 @@ locale 与 XDG 目录落到实体中文路径，Plasma 的壁纸与 Containment 
 
 ### 已知问题
 
-- 路径缓存默认关闭。`NR_PERF_CACHE=7` 会让挂载表每 32 次路径解析同步重读一次，
-  在合成器这种每帧几百次解析的进程里是周期性 ~1.5ms 停顿；改成按时间节流之前
-  不作为默认值。
+- `openat2` 的 `resolve` 位只做「未知位报 EINVAL」，已定义位（`BENEATH` / `IN_ROOT` /
+  `NO_SYMLINKS` / `NO_MAGICLINKS` / `NO_XDEV` / `CACHED`）尚未逐位执行。调用方要求某种
+  解析限制时，本版可能照常返回成功。执行不了就明确拒绝是下一步，但要先在真机上确认
+  GNU tar 遇到 `EOPNOTSUPP` 会不会回落到 `openat` 而不退回 139（总账 §94）。
+- 路径缓存默认关闭仍是产品侧决定：`NR_PERF_CACHE=7` 由宿主预热后下发，全新容器第一次
+  桌面仍发 `0`。
 
 ## [0.0.40] - 2026-12-06
 

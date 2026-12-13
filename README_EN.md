@@ -36,7 +36,7 @@
 
 ## Overview
 
-Husk runs an unmodified glibc Linux ARM64 userland as ordinary Android application processes.
+Husk runs a real glibc Linux ARM64 userland as ordinary Android application processes. The guest libc is the distro's own build with an interposition table patched in at install time (105 of 111 entries on 2.39; the refusals are pinned in `tools/loader/libc-interpose.expected`).
 Programs issue syscalls directly to the Android kernel. There is no root requirement, namespace,
 virtual machine, or per-syscall `ptrace` interception.
 
