@@ -1,9 +1,10 @@
 # 当前状态
 
-最后核验：2026-12-13（CST）· 对应 `0.0.41`
+最后核验：2026-12-14（CST）· 对应 `0.0.41` + 天玑 universal 适配入库
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
+- MediaTek 用户实机：天玑 8200 / Mali-G610 / arch v10、天玑 9500S / Mali-G925 / arch v13
 - Qualcomm：OPPO PLE110 / SM8735 / Adreno 825 / Android 16（SDK 36）/ kernel 6.6.118 / arm64 / 4 KiB 页
 运行域：`untrusted_app`，无 Root、无 Shizuku、未解锁 Bootloader、无硬件虚拟化
 宿主 App：LinuxHub 2.0 的 Husk 运行时 `com.linuxhub.myth.husk`
@@ -69,7 +70,7 @@ socket”两件事上，不是硬件坏了：
 | apt / dpkg | 已验证 | dpkg 记录完整；离线树没有 apt index，在线安装需先 `apt-get update` |
 | 用户与组管理 | 已验证 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
 | 中文默认值 | 已验证 | 未显式设置 locale 时默认 `zh_CN.UTF-8`；显式英文值保留 |
-| GPU 默认值 | 已验证 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 设置；按芯片补丁走 `CHIP_PATCHES` |
+| GPU 默认值 | 已验证 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 设置；天玑 universal 新驱动默认，只有权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES` |
 | 桌面会话（WD） | 两芯片已验证 | GNOME 46 + mutter 以 WD 后端在两条参考机上跑桌面：Adreno 825 2362×1080、动效在 GPU 上；Mali-G77 2400×1080、60.69 fps、连续 30 分钟、Xwayland 与输入/剪贴板正常（HuskWD evidence 378–380）。见 §5.2b |
 | 路径层缓存 | 已验证（0.0.40） | 三层（cwd / fd→路径 / 父目录 fd）+ 挂载表节流，位掩码 `NR_PERF_CACHE`；`stat` × 20,000 本机复测 23.63 → 13.39 µs（1.76×，RMX3357 出厂 loader）、22.73 → 15.67 µs（PLE110）；12-03 记的 5.1× 同机未复现。默认 0，宿主预热后发 7 |
 | exec 策略注入 | 已验证（0.0.40） | `execpolicy.rs` 在 `execve` 注入沙箱 / Firefox 参数，按 `--type=` 判幂等；`env -i` 清空环境后子进程不再被 seccomp 打死 |
@@ -119,6 +120,16 @@ kbase「2 秒热身」补丁：上游快照每建一次 context 就 `nanosleep(2
 |---|---:|---:|---|
 | 2400×1080，每像素 48 次 `sin`，2 遍 | 23.8 ms/帧（41.9 fps） | 266.7 ms/帧（3.7 fps） | GPU 快 11.2× |
 | 1280×720，同一负载 | 14.9 ms/帧（67.1 fps） | 101.9 ms/帧（9.8 fps） | GPU 快 6.8× |
+
+新一代 Mali 的资产与实机口径：
+
+- `vendor/panvk/zenithblue-26.3.1-universal/`：Mesa 26.3.1 universal，覆盖 arch v6–v14，
+  含 `G925-Immortalis`、SPIRV-Tools、Wayland 1.24、libxcb DRI3/Present 依赖闭包。
+- `tools/husk-gpu-probe/`：通过 kbase `RAW_GPU_ID` 得到权威 arch；Vulkan `deviceName` 只作诊断。
+- 天玑 8200（G610 / v10）与天玑 9500S（G925 / v13）已由用户实机确认“完美运行”；
+  9500S PanProbe 为 `41 pass / 0 fail`。
+- 逐档矩阵见 [`gpu-compat-matrix.md`](gpu-compat-matrix.md)，证据见
+  [`design/evidence/398`](design/evidence/398-dimensity-universal-panvk-20261214.md)。
 
 ### 5.2 Adreno / KGSL（Qualcomm，Turnip 源码构建）
 
@@ -214,6 +225,8 @@ ls: files/rootfs-full/usr/lib/xorg/Xorg: No such file or directory
 ## 8. UNKNOWN / UNVERIFIED
 
 - 16 KiB / 64 KiB 页真机；当前只有 QEMU 证据。
+- G710（天玑 9000S）仍报进不去桌面；v11 / v14 没有完整桌面验收；9400E 白横线与小窗 139 根因未证实。
+- 8200 / 9500S 用户已确认端到端运行，但硬件 Zink/EGL、帧率与 30 分钟负载长跑原始日志仍待补。
 - Adreno 经 **X11** 上屏（宿主 DRI3 不可用；WD 路径已绕过，不再是终态问题）、Adreno 长稳 soak、
   其他 Android 版本、其他厂商 seccomp/SELinux 策略。
 - 持续定位、后台定位、GNSS 原始测量；USB、蓝牙的完整链路。

@@ -82,9 +82,7 @@ guest 绝对路径转换成应用私有目录里的真实路径，然后调用�
 PRoot 每次经过路径相关的 syscall 都要停下来改写；Husk 只在装载时改写一次 GOT。路径和 syscall
 越密集，这个差别越明显；大块顺序 I/O 主要由存储和内核决定，差距会消失。
 
-参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。具体机型、内核、页大小
-与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md) 和 [`docs/RESULTS.md`](docs/RESULTS.md)；
-这些是实测条件，不是产品绑定。
+参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑另按 GPU arch 分档：Mali-G610（天玑 8200 / v10）与 Mali-G925（天玑 9500S / v13）已由用户实机确认“完美运行”。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
 
 ## 安装与启动
 
@@ -210,10 +208,10 @@ evidence 为准。
 | apt / dpkg | 可用 | 安装、配置、包记录和 libc 升级后的恢复链已实测 |
 | 用户与组管理 | 可用 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
 | 中文 locale | 可用 | 默认 `zh_CN.UTF-8`，显式英文设置不会被覆盖 |
-| GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`） |
+| GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；天玑 universal 新驱动默认，只有 kbase 权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`） |
 | 桌面会话 | 两芯片可用 | GNOME 46 + mutter 以 WD 后端跑在两条参考机上，合成器在 guest、输出直送 Surface 的 dmabuf。高通 Adreno 825（2362×1080）：动效在 GPU 上、应用秒开；天玑 Mali-G77（2400×1080）：首帧上屏、Xwayland 与鼠标点击、剪贴板、连续 30 分钟 60.69 fps（HuskWD evidence 378–380） |
 | 桌面呈现上屏 | 两芯片可用 | WD 链路零回读；X11 过渡路径仍受宿主 DRI3 限制（可查看[已知限制](#已知限制)） |
-| GPU 直连 | 可用 | 两条独立链，互不覆盖：高通 Adreno（KGSL）经 `/dev/kgsl-3d0` 走源码构建 Turnip + Zink；天玑 Mali（kbase）经 `/dev/mali0` 走 PanVK + Zink |
+| GPU 直连 | 可用 | 两条独立链，互不覆盖：高通 Adreno（KGSL）经 `/dev/kgsl-3d0` 走源码构建 Turnip + Zink；天玑 Mali（kbase）经 `/dev/mali0` 走 PanVK + Zink，universal 驱动覆盖 v6–v14，按权威 arch 分流 |
 
 ## 硬件接口
 
@@ -240,19 +238,18 @@ GPU 内部是**两条互不覆盖的驱动链**，不是「一份驱动适配两
 | | Mali（MediaTek，kbase） | Adreno（Qualcomm，KGSL） |
 |---|---|---|
 | 设备节点 | `/dev/mali0` | `/dev/kgsl-3d0` |
-| Vulkan 驱动 | PanVK，`vendor/panvk/`，源码构建 | Turnip，`vendor/turnip/`，Mesa `d211037c` 源码构建 |
+| Vulkan 驱动 | PanVK：`fristonerr-1.2.0-mali-g77/`（v9 后备）+ `zenithblue-26.3.1-universal/`（v6–v14） | Turnip，`vendor/turnip/`，Mesa `d211037c` 源码构建 |
 | canonical ICD | `husk_panvk_guest.json` | `husk_turnip_guest.json` |
 | `gpu-env` 家族标记 | `@GPU_FAMILY=mali-kbase` | `@GPU_FAMILY=adreno-kgsl` |
 | GL 前端 | Zink | Zink（原生 freedreno 实测壁纸成块状错色，只作回退） |
 | 桌面/上屏 | **已跑通**：WD 桌面 2400×1080 完整上屏，60.69 fps，Xwayland、输入与剪贴板正常 | **已跑通**：WD 桌面 2362×1080 完整上屏，动效在 GPU 上 |
 
-安装器按宿主实际存在的节点判家族，只解压对应那一份驱动、只落那一份 ICD，另一条链不落地。
-两条链共用同一份 `vk_meta` 源码补丁（H57：blit 单三角形 + 精确 scissor），但驱动二进制各自独立。
+安装器按宿主实际存在的节点判家族。天玑侧两代 PanVK 都归档在 `vendor/panvk/`：FristOneRR 只保留给权威 `arch <= 9`，universal 覆盖 v10+ 且是默认选择；实际安装与 arch 选路由 LinuxHub App 执行。两条链共用同一份 `vk_meta` 源码补丁（H57：blit 单三角形 + 精确 scissor），但驱动二进制各自独立。
 
 ## 交付内容
 
 唯一运行时资产是 `dist/husk-arm64.tar.gz`。包内包含 loader、path-shim、glibc 补丁、安装器、
-guest 工具、GPU 默认值和随包驱动（Mali→PanVK，Adreno→Turnip，按宿主节点二选一）；不包含 X server、
+guest 工具、GPU 默认值和随包驱动（Mali→PanVK v9 后备 + universal v6–v14，Adreno→Turnip）；不包含 X server、
 桌面合成器或整棵发行版 rootfs——合成器在 HuskWD 仓库，桌面 rootfs 主体作为单独资产发布。
 
 ```text

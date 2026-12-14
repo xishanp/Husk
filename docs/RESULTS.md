@@ -112,6 +112,19 @@ Android 13）上，高通侧另标。
 3. 之前记的「壳里是 `5818d8c1…`、不算交付」已作废。仍然 UNVERIFIED 的是这两条修复的
    **功能复测**（tar 嵌套解包 139）与真机页大小（16K/64K）。
 
+## 0.5. 天玑 universal PanVK 与用户实机（2026-12-14）
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| universal 驱动归档 | Mesa 26.3.1，覆盖 arch v6–v14；解压后 SHA-256 `063bcf0c…d0db6` | 398 |
+| kbase 权威探针 | `RAW_GPU_ID → pan_arch()`；预编译 ELF SHA-256 `09582125…4086c9` | 398 |
+| RMX3357 / Mali-G77 / v9 | `source=kbase authority=authoritative_arch`，旧驱动分支，GNOME 上屏 | 原有真机 + 397 |
+| 天玑 9500S / Mali-G925 / v13 | USER_STATED：用户实机确认“完美运行”；PanProbe `41 pass / 0 fail` | 398 |
+| 天玑 8200 / Mali-G610 / v10 | USER_STATED：用户实机确认“完美运行” | 398 |
+| 9400E 白横线 / 小窗 139 | UNKNOWN：AFBC/WSI pitch 仅为候选，无决定性日志 | 398 |
+
+用户侧“完美运行”是端到端反馈，不能替代本仓库的硬件 Zink/EGL、帧率和 30 分钟长跑原始输出。
+
 ## 1. 最终发行树
 
 | 项目 | 结果 | 证据 |
@@ -172,6 +185,7 @@ Gate A 的 SKIP 是离线树没有 apt package index。没有把它算成 PASS�
 | Adreno 客户窗口内容上屏（**X11 过渡路径**） | FAIL（保留作历史结论，不再是终态）：窗口 `Viewable` 但 X 根图无其像素；`DRI3 error: Could not get DRI3 device`；宿主无 DRM 渲染节点 | 371 §4 |
 | Adreno 825 GMEM 路径 | 横屏最左 ~65px 脏柱挡住 dock；`TU_DEBUG=sysmem` 后完全消失，撤掉即复现 → 已进 `CHIP_PATCHES`，仅 825 生效 | 376 |
 | Adreno 长稳 soak | **NOT VERIFIED**：用户中止设备测试，无 ≥300 s 样本 | 371 §5 |
+| 天玑 8200 / 9500S | USER_STATED 完美运行；逐阶段日志和长跑仍 UNVERIFIED | 398 |
 
 ## 5. 硬件
 
@@ -210,4 +224,5 @@ GNOME/**X11** 桌面为 **UNVERIFIED**，且受宿主 DRI3 限制。
 - 相机 DMABUF、通用 V4L2 controls、非整帧裁剪、真实 Camera2 的 GStreamer PTS、跨进程假 fd；
 - 持续定位、后台定位、GNSS 原始测量；USB、蓝牙完整链路；
 - 窗口内容到 X server 的零拷贝（WD 链路已绕过这一跳）；
-- 超过 300 秒的负载型稳定性和更多 GUI 应用。
+- 超过 300 秒的负载型稳定性和更多 GUI 应用；
+- G710（天玑 9000S）、v11 / v14 桌面链；9400E 白横线与小窗 139 根因。

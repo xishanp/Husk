@@ -7,6 +7,32 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [Unreleased]
+
+### 天玑 Mali / PanVK
+
+- 归档新一代 universal PanVK `zenithblue-oss/panvk-kbase-android` `panvk-kbase-v26.3.1`
+  到 `vendor/panvk/zenithblue-26.3.1-universal/`。驱动覆盖 Mesa `pan_arch()` v6–v14，
+  含 `G925-Immortalis`，并同时钉死 SPIRV-Tools、Wayland 1.24、libxcb DRI3/Present 依赖闭包。
+- 新增 `tools/husk-gpu-probe/`：通过 kbase `KBASE_IOCTL_GET_GPUPROPS → RAW_GPU_ID`
+  计算权威 arch；Vulkan `deviceName` 只作为 `authority=fallback_name` 诊断，不参与选路。
+- 新增 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)，把 Probe / Vulkan / EGL-Zink /
+  Mutter / 上屏 / 稳定性分列，不拿“进程活着”冒充桌面可用。
+- 新增 CI 资产门禁 `tools/ci/audit-panvk-newgen-bundle.sh`，核对压缩包、解压后驱动、
+  依赖库、ICD 与探针 SHA-256；`make dist` 把 universal 驱动和探针一起打进 vendor 目录。
+
+### 验证状态
+
+- RMX3357 / Mali-G77 / arch v9：权威探针 `source=kbase authority=authoritative_arch`，
+  最终走旧驱动，GNOME 成功上屏。
+- 天玑 9500S / Mali-G925 / arch v13：用户实机确认“完美运行”；PanProbe `41 pass / 0 fail`。
+- 天玑 8200 / Mali-G610 / arch v10：用户实机确认“完美运行”。
+- 上述新代设备是用户侧端到端反馈；硬件 Zink/EGL、帧率与 30 分钟长跑原始日志仍待补。
+- G710（天玑 9000S）、v11 / v14 仍未完成桌面验收；9400E 白横线与小窗 139 根因未证实。
+
+> 资产已进 Husk 仓库，宿主的 arch 选路与安装接线在 LinuxHub App `Myth-Hades 203`。
+> 本 `Unreleased` 不改变 `VERSION=0.0.41` 或既有 `v0.0.41` 标签。
+
 ## [0.0.41] - 2026-12-13
 
 这一版有两条线：**GNOME 主线**修的是加载器与 syscall 之间的一批契约问题（`openat2`

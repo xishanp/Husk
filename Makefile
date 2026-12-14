@@ -65,6 +65,7 @@ check:
 	sh tools/ci/test-session-gpu-escape.sh
 	sh tools/ci/test-session-rootfs-bundle.sh
 	sh tools/ci/audit-panvk-bundle.sh
+	sh tools/ci/audit-panvk-newgen-bundle.sh
 	sh tools/ci/audit-turnip-bundle.sh
 	sh tools/ci/test-runtime-boundary.sh
 	sh tools/ci/test-runtime-private-paths.sh
@@ -419,6 +420,9 @@ dist: preloads
 	   tools/guest-config/mksys-net.sh dist/guest-config/
 	@mkdir -p dist/vendor/panvk dist/vendor/pipewire/src/gst dist/vendor/turnip
 	cp -R vendor/panvk/fristonerr-1.2.0-mali-g77 dist/vendor/panvk/
+	cp -R vendor/panvk/zenithblue-26.3.1-universal dist/vendor/panvk/
+	cp tools/husk-gpu-probe/husk-gpu-probe dist/vendor/panvk/zenithblue-26.3.1-universal/
+	@chmod 755 dist/vendor/panvk/zenithblue-26.3.1-universal/husk-gpu-probe
 # 高通（Adreno/KGSL）与 Mali 是两条独立驱动链；发布包必须同时携带，安装器按设备节点二选一。
 	cp -R vendor/turnip/d211037c-adreno-825 dist/vendor/turnip/
 	cp vendor/pipewire/1.0.5-gst-caps-subset.patch vendor/pipewire/COPYING \

@@ -49,7 +49,10 @@ for required in \
     install-husk.sh \
     husk-session.sh \
     guest-config/husk-gpu-defaults.sh \
-    guest-config/mksys-net.sh; do
+    guest-config/mksys-net.sh \
+    vendor/panvk/zenithblue-26.3.1-universal/PROVENANCE.md \
+    vendor/panvk/zenithblue-26.3.1-universal/libvulkan_panfrost_newgen.so.gz \
+    vendor/panvk/zenithblue-26.3.1-universal/husk-gpu-probe; do
     if ! grep -Fqx "$required" "$tmp"; then
         echo "runtime boundary: required runtime asset missing: $required" >&2
         exit 1

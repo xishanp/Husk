@@ -10,6 +10,7 @@
 | [device-interface-choices.md](device-interface-choices.md) | 每类硬件的 guest 接口形态与当前状态 |
 | [husk-backend-interface.md](husk-backend-interface.md) | 统一 GPU / 显示 / 视频 / 音频 / 相机 / 输入后端接口 |
 | [gpu-drm-shim.md](gpu-drm-shim.md) | GPU：DRM 语义层（后备方案）与当前 PanVK 路线 |
+| [../gpu-compat-matrix.md](../gpu-compat-matrix.md) | GPU 家族兼容矩阵：Probe / Vulkan / EGL / Mutter / 上屏 / 稳定性 |
 | [acquire-fence.md](acquire-fence.md) | 显示：producer / acquire fence 链路与 fallback |
 | [video-bridge.md](video-bridge.md) | 视频：MediaCodec ↔ guest 的 AHB 交接协议 |
 | [audio-bridge.md](audio-bridge.md) | 音频：guest ↔ app AAudio 的桥 |

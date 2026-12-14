@@ -5728,3 +5728,39 @@ cd /Users/l/Documents/Codex/2026-08-10/husk-wd && git revert --no-edit a2ae786
 cd /Users/l/Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0
 git revert --no-edit 83a0d79c ee4e9a0c
 ```
+
+## §118 2026-12-14 · 天玑 universal PanVK 与权威 arch 探针入库，两仓口径统一
+
+### 做了什么
+
+- 新增 `vendor/panvk/zenithblue-26.3.1-universal/`：
+  - `panvk-kbase-v26.3.1`（Mesa 26.3.0-devel，覆盖 arch v6–v14，含 `G925-Immortalis`）；
+  - 驱动解压后 SHA-256 `063bcf0c…d0db6`；
+  - 同时钉死 `libSPIRV-Tools.so`、Wayland 1.24、libxcb DRI3/Present 依赖闭包、ICD 与许可证。
+- 新增 `tools/husk-gpu-probe/`：从 kbase `KBASE_IOCTL_GET_GPUPROPS → RAW_GPU_ID`
+  计算 Mesa `pan_arch()`；Vulkan `deviceName` 只作 `fallback_name` 诊断，不参与选路。
+- 新增 `docs/gpu-compat-matrix.md`，与 LinuxHub 使用同一套 Probe / Vulkan / EGL-Zink /
+  Mutter / 上屏 / 稳定性六台阶，不按 SoC 白名单。
+- 新增证据 [`398`](docs/design/evidence/398-dimensity-universal-panvk-20261214.md)。
+- `make dist` 把 universal 驱动、依赖和探针打进 vendor 目录；新增
+  `tools/ci/audit-panvk-newgen-bundle.sh`，逐项核对 SHA-256 与 gzip 内容。
+
+边界：Husk 仓负责驱动、依赖、探针和证据；LinuxHub App 负责安装、运行探针和按 arch 选 ICD。
+不把 App 的 Kotlin 选路代码复制进 Husk。
+
+### 当前验证
+
+- RMX3357 / Mali-G77 / v9：权威 arch 选旧驱动，GNOME 上屏。
+- 天玑 9500S / Mali-G925 / v13：USER_STATED 完美运行；PanProbe `41 pass / 0 fail`。
+- 天玑 8200 / Mali-G610 / v10：USER_STATED 完美运行。
+- 9500S / 8200 的硬件 Zink/EGL、帧率、30 分钟长跑仍 UNVERIFIED。
+- G710、v11 / v14 仍待桌面验收；9400E 白横线与小窗 139 根因未证实。
+
+### 怎么回滚
+
+```sh
+cd /Users/l/Documents/Codex/2026-08-10/husk
+git revert --no-edit <this-commit>
+```
+
+不要删除两仓共用的 `docs/gpu-compat-matrix.md` 记录来“回滚症状”；驱动版本问题按上述提交整体撤回。

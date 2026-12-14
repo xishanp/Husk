@@ -48,9 +48,7 @@ kernel.
 PRoot rewrites every path-related syscall through a tracer. Husk rewrites the GOT once at load
 time. The difference grows with path and syscall density and disappears for large sequential I/O.
 
-The reference environment is Ubuntu 24.04, glibc 2.39, arm64 Android 13, and Mali-G77. Exact device
-conditions and evidence are recorded in [`docs/STATUS.md`](docs/STATUS.md) and
-[`docs/RESULTS.md`](docs/RESULTS.md).
+The reference environment is Ubuntu 24.04, glibc 2.39, arm64 Android 13, and Mali-G77. Mali is routed by GPU architecture: Mali-G610 (Dimensity 8200 / arch v10) and Mali-G925 (Dimensity 9500S / arch v13) have both been confirmed running normally on user devices. Exact device conditions, per-family status and evidence are recorded in [`docs/STATUS.md`](docs/STATUS.md), [`docs/RESULTS.md`](docs/RESULTS.md) and [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md).
 
 ## Requirements
 
@@ -101,7 +99,9 @@ NDK=<ndk>/bin make dist
 - A working aarch64 glibc userland: bash, coreutils, Python, GCC, make, apt and dpkg.
 - Nested exec, PTYs, signals and process views are covered by the device gates.
 - GPU direct access on two separate driver chains: Mali (kbase) through `/dev/mali0` with PanVK + Zink,
-  and Adreno (KGSL) through `/dev/kgsl-3d0` with a source-built Turnip + Zink.
+  and Adreno (KGSL) through `/dev/kgsl-3d0` with a source-built Turnip + Zink. The Mali vendor
+  directory carries the verified FristOneRR v9 fallback and the universal v6–v14 driver; the App
+  chooses the latter by default and falls back only on an authoritative `arch <= 9` result.
   Desktop composition is done in the guest: GNOME 46 + mutter with the WD backend renders straight
   into an Android `Surface` dmabuf (zero readback). Both reference devices run it end to end —
   Adreno 825 at 2362×1080 and Mali-G77 at 2400×1080 (60.69 fps, 30 min). The old X11 window path
