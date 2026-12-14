@@ -27,7 +27,9 @@
   最终走旧驱动，GNOME 成功上屏。
 - 天玑 9500S / Mali-G925 / arch v13：用户实机确认“完美运行”；PanProbe `41 pass / 0 fail`。
 - 天玑 8200 / Mali-G610 / arch v10：用户实机确认“完美运行”。
-- 上述新代设备是用户侧端到端反馈；硬件 Zink/EGL、帧率与 30 分钟长跑原始日志仍待补。
+- 天玑 9400E / Immortalis-G720 / arch v12：确认型号校正；早期换新驱动后可进桌面，切换页面白横线进入宿主 AHB 呈现路径最终包复测。
+- 上述新代设备是用户侧端到端反馈；硬件 Zink/EGL、帧率、白线与 30 分钟长跑原始日志仍待补。
+- LinuxHub App 的 WD 本地呈现已在权威 `arch >= 10` 时复用远程呈现的宿主线性 AHB 环：`AHardwareBuffer_lock` 同步 cache，GLES3 直接按 stride 上传，`eglSwapBuffers` 产生显示 fence；GLES2 保留逐行打包兜底。桌面尺寸与 `desktopFps` 继续取设置页，高通/旧 v9/远程编码器不变。
 - G710（天玑 9000S）、v11 / v14 仍未完成桌面验收；9400E 白横线与小窗 139 根因未证实。
 
 > 资产已进 Husk 仓库，宿主的 arch 选路与安装接线在 LinuxHub App `Myth-Hades 203`。

@@ -82,7 +82,7 @@ guest 绝对路径转换成应用私有目录里的真实路径，然后调用�
 PRoot 每次经过路径相关的 syscall 都要停下来改写；Husk 只在装载时改写一次 GOT。路径和 syscall
 越密集，这个差别越明显；大块顺序 I/O 主要由存储和内核决定，差距会消失。
 
-参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑另按 GPU arch 分档：Mali-G610（天玑 8200 / v10）与 Mali-G925（天玑 9500S / v13）已由用户实机确认“完美运行”。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
+参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑另按 GPU arch 分档：Mali-G610（天玑 8200 / v10）与 Mali-G925（天玑 9500S / v13）已由用户实机确认“完美运行”；天玑 9400E 是 Immortalis-G720 MC12 / v12，不是 G925。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
 
 ## 安装与启动
 
@@ -210,7 +210,7 @@ evidence 为准。
 | 中文 locale | 可用 | 默认 `zh_CN.UTF-8`，显式英文设置不会被覆盖 |
 | GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；天玑 universal 新驱动默认，只有 kbase 权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`） |
 | 桌面会话 | 两芯片可用 | GNOME 46 + mutter 以 WD 后端跑在两条参考机上，合成器在 guest、输出直送 Surface 的 dmabuf。高通 Adreno 825（2362×1080）：动效在 GPU 上、应用秒开；天玑 Mali-G77（2400×1080）：首帧上屏、Xwayland 与鼠标点击、剪贴板、连续 30 分钟 60.69 fps（HuskWD evidence 378–380） |
-| 桌面呈现上屏 | 两芯片可用 | WD 链路零回读；X11 过渡路径仍受宿主 DRI3 限制（可查看[已知限制](#已知限制)） |
+| 桌面呈现上屏 | 两芯片可用 | WD 链路零回读；权威 `arch >= 10` 的 Mali 使用宿主线性 AHB 环并保留设置页分辨率/帧率；旧 v9、高通与远程编码器保持原路径；X11 过渡路径仍受宿主 DRI3 限制（可查看[已知限制](#已知限制)） |
 | GPU 直连 | 可用 | 两条独立链，互不覆盖：高通 Adreno（KGSL）经 `/dev/kgsl-3d0` 走源码构建 Turnip + Zink；天玑 Mali（kbase）经 `/dev/mali0` 走 PanVK + Zink，universal 驱动覆盖 v6–v14，按权威 arch 分流 |
 
 ## 硬件接口
@@ -317,6 +317,13 @@ docs/design/evidence/    每个结论对应的设备原始输出
   `/run/husk/mounts`；热路径只做一次 `statx(STATX_MTIME|STATX_SIZE)`，戳没变直接用内存表，
   先取戳后读文件，取不到戳退回按次数节流。真机（`UKHMMB8PYTGECMNV`，`os.stat × 20000`）：
   缓存开 `p50=6.8µs / over1ms=0`，缓存关 `p50=35.7µs / over1ms=2`（总账 §117）。
+
+**天玑 GPU 状态（2026-12-14）**
+
+- 天玑 9500S / Mali-G925 / arch v13：用户实机确认“完美运行”；PanProbe `41 pass / 0 fail`。
+- 天玑 8200 / Mali-G610 / arch v10：用户实机确认“完美运行”。
+- 天玑 9400E / Immortalis-G720 / arch v12：早期换新驱动后可进桌面，但切换页面有白横线；最终宿主 AHB 呈现包待该用户复测。
+- LinuxHub App 的本地 WD 呈现只在权威 `arch >= 10` 时复用远程呈现的宿主线性 AHB 环：`AHardwareBuffer_lock` 同步 cache，GLES3 直接按 stride 上传并由 `eglSwapBuffers` 产生显示 fence；GLES2 保留逐行打包兜底。桌面尺寸与 `desktopFps` 继续取设置页。
 
 **KDE 线（灰度测试）—— 26.04 + Plasma 6 推到「能出完整桌面」**
 
