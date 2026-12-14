@@ -119,11 +119,11 @@ Android 13）上，高通侧另标。
 | universal 驱动归档 | Mesa 26.3.1，覆盖 arch v6–v14；解压后 SHA-256 `063bcf0c…d0db6` | 398 |
 | kbase 权威探针 | `RAW_GPU_ID → pan_arch()`；预编译 ELF SHA-256 `09582125…4086c9` | 398 |
 | RMX3357 / Mali-G77 / v9 | `source=kbase authority=authoritative_arch`，旧驱动分支，GNOME 上屏 | 原有真机 + 397 |
-| 天玑 9500S / Mali-G925 / v13 | USER_STATED：用户实机确认“完美运行”；PanProbe `41 pass / 0 fail` | 398 |
 | 天玑 8200 / Mali-G610 / v10 | USER_STATED：用户实机确认“完美运行” | 398 |
-| 9400E 白横线 / 小窗 139 | UNKNOWN：AFBC/WSI pitch 仅为候选，无决定性日志 | 398 |
+| V12 整档 / Mali-G720 MC12 | USER_STATED：用户确认天玑 9300 / 9300+ / 9400E 整档可用；早期 139 / 白横线不再阻塞 | 398 + 2026-12-14 用户反馈 |
+| V13 整档 / Mali-G925 MC12 | USER_STATED：用户确认天玑 9400 / 9500S 整档可用；9500S PanProbe `41 pass / 0 fail` | 398 + 2026-12-14 用户反馈 |
 
-用户侧“完美运行”是端到端反馈，不能替代本仓库的硬件 Zink/EGL、帧率和 30 分钟长跑原始输出。
+用户侧“整档可用”是端到端反馈，可以用于支持结论，但不能替代本仓库的硬件 Zink/EGL、帧率和 30 分钟长跑原始输出。
 
 ## 1. 最终发行树
 
@@ -225,4 +225,4 @@ GNOME/**X11** 桌面为 **UNVERIFIED**，且受宿主 DRI3 限制。
 - 持续定位、后台定位、GNSS 原始测量；USB、蓝牙完整链路；
 - 窗口内容到 X server 的零拷贝（WD 链路已绕过这一跳）；
 - 超过 300 秒的负载型稳定性和更多 GUI 应用；
-- G710（天玑 9000S）、v11 / v14 桌面链；9400E 白横线与小窗 139 根因。
+- G710（天玑 9000S）、v11 / v14 桌面链。这是当前剩余的三处支持空白。

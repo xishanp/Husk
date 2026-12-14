@@ -126,8 +126,8 @@ kbase「2 秒热身」补丁：上游快照每建一次 context 就 `nanosleep(2
 - `vendor/panvk/zenithblue-26.3.1-universal/`：Mesa 26.3.1 universal，覆盖 arch v6–v14，
   含 `G925-Immortalis`、SPIRV-Tools、Wayland 1.24、libxcb DRI3/Present 依赖闭包。
 - `tools/husk-gpu-probe/`：通过 kbase `RAW_GPU_ID` 得到权威 arch；Vulkan `deviceName` 只作诊断。
-- 天玑 8200（G610 / v10）与天玑 9500S（G925 / v13）已由用户实机确认“完美运行”；
-  9500S PanProbe 为 `41 pass / 0 fail`。
+- 天玑 8200（G610 / v10）、V12 整档（G720 MC12，含天玑 9300 / 9300+ / 9400E）
+  与 V13 整档（G925 MC12，含天玑 9400 / 9500S）已由用户侧确认可用；9500S PanProbe 为 `41 pass / 0 fail`。
 - 逐档矩阵见 [`gpu-compat-matrix.md`](gpu-compat-matrix.md)，证据见
   [`design/evidence/398`](design/evidence/398-dimensity-universal-panvk-20261214.md)。
 
@@ -225,8 +225,8 @@ ls: files/rootfs-full/usr/lib/xorg/Xorg: No such file or directory
 ## 8. UNKNOWN / UNVERIFIED
 
 - 16 KiB / 64 KiB 页真机；当前只有 QEMU 证据。
-- G710（天玑 9000S）仍报进不去桌面；v11 / v14 没有完整桌面验收；9400E 白横线与小窗 139 根因未证实。
-- 8200 / 9500S 用户已确认端到端运行，但硬件 Zink/EGL、帧率与 30 分钟负载长跑原始日志仍待补。
+- G710（天玑 9000S）仍报进不去桌面；v11 / v14 没有完整桌面验收。当前剩余支持空白就是这三处。
+- 8200、V12 整档与 V13 整档已由用户确认端到端运行，但硬件 Zink/EGL、帧率与 30 分钟负载长跑原始日志仍待补。
 - Adreno 经 **X11** 上屏（宿主 DRI3 不可用；WD 路径已绕过，不再是终态问题）、Adreno 长稳 soak、
   其他 Android 版本、其他厂商 seccomp/SELinux 策略。
 - 持续定位、后台定位、GNSS 原始测量；USB、蓝牙的完整链路。
