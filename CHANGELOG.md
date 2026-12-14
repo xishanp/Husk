@@ -26,11 +26,12 @@
 - RMX3357 / Mali-G77 / arch v9：权威探针 `source=kbase authority=authoritative_arch`，
   最终走旧驱动，GNOME 成功上屏。
 - 天玑 8200 / Mali-G610 / arch v10：用户实机确认“完美运行”。
+- 天玑 8300 系 / Mali-G615 / arch v11：已实机跑通。
 - V12 整档 / Mali-G720 MC12（天玑 9300 / 9300+ / 9400E）：用户侧确认整档可用；早期 139 / 白横线不再作为阻塞项。
 - V13 整档 / Mali-G925 MC12（天玑 9400 / 9500S）：用户侧确认整档可用；9500S PanProbe `41 pass / 0 fail`。
 - 上述新代设备是用户侧端到端反馈；硬件 Zink/EGL、帧率与 30 分钟长跑原始日志仍待补。
 - LinuxHub App 的 WD 本地呈现已在权威 `arch >= 10` 时复用远程呈现的宿主线性 AHB 环：`AHardwareBuffer_lock` 同步 cache，GLES3 直接按 stride 上传，`eglSwapBuffers` 产生显示 fence；GLES2 保留逐行打包兜底。桌面尺寸与 `desktopFps` 继续取设置页，高通/旧 v9/远程编码器不变。
-- G710（天玑 9000S）、v11 / v14 仍未完成桌面验收；这是当前剩余的三处支持空白。
+- G710（v10）、G715（天玑 9200 / v11）与 v14 尚无成功实测样本；G710 只是尚未完成测试，不判定为跑不通。
 
 > 资产已进 Husk 仓库，宿主的 arch 选路与安装接线在 LinuxHub App `Myth-Hades 203`。
 > 本 `Unreleased` 不改变 `VERSION=0.0.41` 或既有 `v0.0.41` 标签。

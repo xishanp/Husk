@@ -82,7 +82,7 @@ guest 绝对路径转换成应用私有目录里的真实路径，然后调用�
 PRoot 每次经过路径相关的 syscall 都要停下来改写；Husk 只在装载时改写一次 GOT。路径和 syscall
 越密集，这个差别越明显；大块顺序 I/O 主要由存储和内核决定，差距会消失。
 
-参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑另按 GPU arch 分档：Mali-G610（天玑 8200 / v10）、Mali-G720 MC12（v12 整档，含天玑 9300 / 9300+ / 9400E）与 Mali-G925 MC12（v13 整档，含天玑 9400 / 9500S）均已由用户侧确认正常使用。当前剩余桌面支持空白是 G710、v11、v14。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
+参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑另按 GPU arch 分档：Mali-G610（天玑 8200 / v10）、Mali-G615（天玑 8300 系 / v11）、Mali-G720 MC12（v12 整档，含天玑 9300 / 9300+ / 9400E）与 Mali-G925 MC12（v13 整档，含天玑 9400 / 9500S）均已由用户侧确认正常使用。当前没有成功实测样本的是 G710（v10）、G715（天玑 9200 / v11）与 v14；G710 只是尚未完成测试，不判定为跑不通。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
 
 ## 安装与启动
 
@@ -321,9 +321,10 @@ docs/design/evidence/    每个结论对应的设备原始输出
 **天玑 GPU 状态（2026-12-14）**
 
 - 天玑 8200 / Mali-G610 / arch v10：用户实机确认“完美运行”。
+- 天玑 8300 系 / Mali-G615 / arch v11：已实机跑通。
 - V12 整档 / Mali-G720 MC12（天玑 9300 / 9300+ / 9400E）：用户侧确认整档可用；早期 139 / 白横线不再作为阻塞项。
 - V13 整档 / Mali-G925 MC12（天玑 9400 / 9500S）：用户侧确认整档可用；9500S PanProbe `41 pass / 0 fail`。
-- 当前真正剩余的支持空白：G710（v10）、v11、v14。
+- 当前没有成功实测样本的是 G710（v10）、G715（天玑 9200 / v11）与 v14；G710 只是尚未完成测试，不判定为跑不通。
 - LinuxHub App 的本地 WD 呈现只在权威 `arch >= 10` 时复用远程呈现的宿主线性 AHB 环：`AHardwareBuffer_lock` 同步 cache，GLES3 直接按 stride 上传并由 `eglSwapBuffers` 产生显示 fence；GLES2 保留逐行打包兜底。桌面尺寸与 `desktopFps` 继续取设置页。
 
 **KDE 线（灰度测试）—— 26.04 + Plasma 6 推到「能出完整桌面」**
