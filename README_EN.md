@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <strong>Near-native speed without root — runs a real glibc Linux userland as an ordinary Android app, directly on the kernel.</strong><br>
-  Not an emulator, not a VM, not PRoot — no <code>ptrace</code> syscall tracing. Path handling is taken over entirely in-process (libc symbol layer + 20 raw syscall numbers + load-time GOT rewriting), with a path-layer cache that keeps syscall-heavy workloads close to native.<br>
-  The shipping line is <strong>GNOME 46 / Ubuntu 24.04</strong>; <strong>KDE Plasma 6 / Ubuntu 26.04</strong> already brings up a full desktop on real hardware and stays in <strong>canary (grayscale) testing</strong>, not the default desktop.
+  <strong>Near-native speed without root — run a real glibc Linux userland directly as an ordinary Android app.</strong><br>
+  Not an emulator, VM, PRoot, or <code>ptrace</code> tracer; path handling stays entirely in-process.<br>
+  Shipping <strong>GNOME 46 / Ubuntu 24.04</strong>; KDE Plasma 6 is in canary testing. Broadest Dimensity Mali GPU support in the ecosystem: drivers cover arch v6–v14, with v9–v13 verified on real devices.
 </p>
 
 <p align="center">
@@ -48,7 +48,7 @@ kernel.
 PRoot rewrites every path-related syscall through a tracer. Husk rewrites the GOT once at load
 time. The difference grows with path and syscall density and disappears for large sequential I/O.
 
-The reference environment is Ubuntu 24.04, glibc 2.39, arm64 Android 13, and Mali-G77. Mali is routed by GPU architecture: Mali-G610 (Dimensity 8200 / arch v10) and Mali-G925 (Dimensity 9500S / arch v13) have both been confirmed running normally on user devices. Exact device conditions, per-family status and evidence are recorded in [`docs/STATUS.md`](docs/STATUS.md), [`docs/RESULTS.md`](docs/RESULTS.md) and [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md).
+The reference environment is Ubuntu 24.04, glibc 2.39, arm64 Android 13, and Mali-G77. Broadest Dimensity Mali GPU support in the ecosystem: built-in universal PanVK covers Mali arch v6–v14; Mali-G77 MC9 (v9), Mali-G610 (Dimensity 8200 / v10), Mali-G615 (Dimensity 8300 family / v11), Mali-G720 MC12 (v12 family: Dimensity 9300 / 9300+ / 9400E) and Mali-G925 MC12 (v13 family: Dimensity 9400 / 9500S) are confirmed entering the GNOME desktop on real devices. G710 (v10), G715 / Dimensity 9200 (v11) and Mali v14 still have no successful real-device sample and remain UNKNOWN, not known-broken. Exact device conditions, per-family status and evidence are recorded in [`docs/STATUS.md`](docs/STATUS.md), [`docs/RESULTS.md`](docs/RESULTS.md) and [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md).
 
 ## Requirements
 

@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <strong>无 root，也能接近原生效率 —— 让真实的 glibc Linux 用户态，作为普通 Android 应用直接跑在内核上。</strong><br>
-  不是模拟器、不是虚拟机，也不是 PRoot —— 不做 <code>ptrace</code> 系统调用跟踪。路径接管全部在进程内完成（libc 符号层 + 20 个裸 syscall 号 + 装载期 GOT 改写），路径层缓存让密集 syscall 负载贴着原生走。<br>
-  现役线是 <strong>GNOME 46 / Ubuntu 24.04</strong>；<strong>KDE Plasma 6 / Ubuntu 26.04</strong> 已在真机出完整桌面，目前是<strong>灰度测试</strong>，不作为默认桌面。
+  <strong>无 root，也能接近原生效率 —— 让真实的 glibc Linux 用户态作为普通 Android 应用直接运行。</strong><br>
+  不是模拟器、不是虚拟机、不是 PRoot，也无 <code>ptrace</code> 跟踪；路径接管全部在进程内完成。<br>
+  现役 <strong>GNOME 46 / Ubuntu 24.04</strong>，KDE Plasma 6 灰度测试；天玑 Mali GPU 深度适配全网覆盖最广，驱动覆盖 arch v6–v14，v9–v13 已实机验证。
 </p>
 
 <p align="center">
@@ -82,7 +82,7 @@ guest 绝对路径转换成应用私有目录里的真实路径，然后调用�
 PRoot 每次经过路径相关的 syscall 都要停下来改写；Husk 只在装载时改写一次 GOT。路径和 syscall
 越密集，这个差别越明显；大块顺序 I/O 主要由存储和内核决定，差距会消失。
 
-参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑另按 GPU arch 分档：Mali-G610（天玑 8200 / v10）、Mali-G615（天玑 8300 系 / v11）、Mali-G720 MC12（v12 整档，含天玑 9300 / 9300+ / 9400E）与 Mali-G925 MC12（v13 整档，含天玑 9400 / 9500S）均已由用户侧确认正常使用。当前没有成功实测样本的是 G710（v10）、G715（天玑 9200 / v11）与 v14；G710 只是尚未完成测试，不判定为跑不通。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
+参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑 Mali GPU 深度适配全网覆盖最广：内置 universal PanVK，驱动覆盖 Mali arch v6–v14；Mali-G77 MC9（v9）、Mali-G610（天玑 8200 / v10）、Mali-G615（天玑 8300 系 / v11）、Mali-G720 MC12（v12 整档，含天玑 9300 / 9300+ / 9400E）与 Mali-G925 MC12（v13 整档，含天玑 9400 / 9500S）均已实机确认可正常进入 GNOME 桌面。当前没有成功实测样本的是 G710（v10）、G715（天玑 9200 / v11）与 v14；G710 只是尚未完成测试，不判定为跑不通。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
 
 ## 安装与启动
 
