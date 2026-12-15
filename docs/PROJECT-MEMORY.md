@@ -1,6 +1,6 @@
 # Husk 项目长期记忆与接手手册
 
-> 最后更新：2026-11-23
+> 最后更新：2026-12-15（补记当前 GPU 结案状态；正文保留 2026-11-23 历史快照）
 > 用途：上下文被压缩或换人接手时，先读本文件，再读 `GOALS.md`、`STATUS.md` 和证据文件。
 > 这里记录**长期有效的目标、约束、决策、路线与操作纪律**；瞬时调试细节放到 `docs/design/evidence/`。
 
@@ -64,7 +64,9 @@ Husk 是一个 Android 用户态 Linux 运行时：让完整 glibc 发行版以�
 
 对应证据从 [`docs/design/evidence/`](design/evidence/) 读取；不要只引用本文件。
 
-## 4. GPU 路线（2026-11-23 更新）
+## 4. GPU 路线（2026-11-23 历史快照；当前状态以 STATUS.md 为准）
+
+> **后续状态（2026-12-15）**：本节保留 2026-11-23 的早期路线排查。当前 Mali 已收敛到 universal PanVK（默认）与 HuskWD 宿主 AHB 呈现；天玑 v9–v13（含 9500S / G925 / v13）均已实机确认可正常进入 GNOME。下文中的早期 Panfrost/EGL 失败和“未完成”只描述旧路线，不是当前故障。
 
 ### 4.1 不变的验收目标
 
@@ -78,8 +80,8 @@ Husk 是一个 Android 用户态 Linux 运行时：让完整 glibc 发行版以�
 - 上游 Mesa 25.2 / main 没有 kbase 后端；Ubuntu 25.2.8 的 panfrost 模型表也没有 G77/G78。
 - 我们已用 Rust DRM 语义层让 Mesa panfrost 在 guest 内加载，并从 kbase 读到真实 GPU 参数
   （PROD_ID `0x9080` 等，evidence 45）。
-- 但 `panfrost_open_device()` 在发出任何 `CREATE_BO` 之前失败，`egl: failed to create dri2 screen`。
-  把产品号伪装成 G57 仍失败，所以不能继续把它当作唯一实现路线。
+- 但早年 Mesa 25.2 的 panfrost 路线在旧 DRM 语义层下无法建立 EGL screen；把产品号伪装成 G57 仍失败。
+  该路线已由后续 PanVK 方案取代，不再作为当前实现或故障。
 - 前人已有 Mali-G77 + kbase + PanVK 的实机实现：
   `faux123/panvk-faux123-driver-rp4pro`（Mali-G77 MC9，r32p1，Android 13，kernel 4.19.191，
   与本机高度接近）以及通用 panvk kbase 工程 `zenithblue-oss/panvk-kbase-android`。
@@ -93,7 +95,7 @@ Husk 是一个 Android 用户态 Linux 运行时：让完整 glibc 发行版以�
   `VK_KHR_android_surface` 与 `VK_ANDROID_external_memory_android_hardware_buffer`。
   窗口路线必须是 app 侧 AHB → dma-buf fd → `SCM_RIGHTS` → guest 导入；AHB 句柄导出 fd 仍未知。
 
-### 4.3 当前主动路线（JUDGMENT，未完成）
+### 4.3 历史主动路线（2026-11-23 快照，后续已收敛）
 
 1. 用 `FristOneRR-Admin/FristOneRR-Panvk-Source`（commit
    `0c9dce35094dbe89c412b79bf57c6067c7b97e59`，Mesa 26.3.0-devel）交叉编出 **glibc 版**
@@ -124,8 +126,9 @@ Husk 是一个 Android 用户态 Linux 运行时：让完整 glibc 发行版以�
    eventfd fallback 为 0。**已完成（evidence 59）**：3-slot 持久 Vulkan 资源池连续
    10,000 帧 / 665.385 秒；真实 `SYNC_FD` 10,000/10,000，7,106 帧导出时 pending，
    completion/GPU 回读 10,000/10,000，eventfd fallback 为 0，app transaction
-   10,000/10,000；采样期间 app/guest fd 与 RSS 无累积增长。GBM/Wayland/X11、
-   WSI/swapchain、SurfaceFlinger 等待 trace 与窗口生命周期仍未完成。
+   10,000/10,000；采样期间 app/guest fd 与 RSS 无累积增长。当时的 GBM/Wayland/X11、
+   WSI/swapchain、SurfaceFlinger 等待 trace 与窗口生命周期尚未完成；后续已由 HuskWD
+   宿主 AHB 呈现链路收敛，当前状态以 STATUS.md 为准。
 5. `funnymdzz/mesa` 的 `kbase-v0.1.2` 已实测卡在 `drmSyncobjCreate()`，保留为失败证据和对照，
    不再作为唯一主动路线。
 6. DRM 语义层代码保留：它是已经完成的 M1/M2 资产，也是 panfrost 路线的后备，不删除。

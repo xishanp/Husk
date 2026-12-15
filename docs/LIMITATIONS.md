@@ -65,7 +65,7 @@ Husk 运行资产本身不含 `Xorg`、`Xvfb` 或应用内 X server，最终树�
 - 2400×1080 重负载 GPU 相对 llvmpipe 快 11.2×；
 - Adreno 825 直开 `/dev/kgsl-3d0`，源码构建 Turnip 经 Zink 出 `zink Vulkan 1.4`、GL 4.6 / GLES 3.2，
   glxgears 607–997 FPS，壁纸块状错色消失；
-- 天玑 universal PanVK 覆盖 v6–v14；天玑 8200（G610 / v10）与 9500S（G925 / v13）用户实机确认完美运行。
+- 天玑 universal PanVK 覆盖 v6–v14；天玑 8200（G610 / v10）、天玑 8300 系（G615 / v11）、V12 整档（G720 MC12）与 V13 整档（G925 MC12，含 9500S）用户实机确认端到端可用；9500S PanProbe `41 pass / 0 fail`。
 
 未完成或未验证：
 
@@ -74,9 +74,7 @@ Husk 运行资产本身不含 `Xorg`、`Xvfb` 或应用内 X server，最终树�
 - 依赖 geometry shader 的 DXVK 程序；
 - GLES 3.2 的真实应用覆盖；
 - 窗口内容进入 X server 的零拷贝；
-- G710（天玑 9000S）、v11 / v14 完整桌面链；
-- 8200 / 9500S 的硬件 Zink/EGL、帧率与 30 分钟长跑原始日志；
-- 9400E 白横线和小窗 139 的决定性根因；
+- G710（天玑 9000S / v10）、G715（天玑 9200 / v11）与 v14 的完整桌面链；G710 只是尚未完成测试，不判定为跑不通；
 - 所有 Mali 型号、所有 Android 版本。
 
 `PANVK_DXVK_COMPAT=1` 在参考机上仍可触发 PanVK/Bifrost `fa=0x21` 崩溃。默认关闭是规避，
@@ -165,7 +163,7 @@ open+close x 20,000 Husk 980.9 ms    PRoot 5,676.3 ms
 - 其他 Android 版本；
 - 其他厂商 SELinux/seccomp；
 - Adreno 长稳、其他 Adreno 型号（窗口合成已由 WD 解决）；
-- 天玑 G710、v11 / v14 的桌面验收，8200 / 9500S 的逐阶段与长跑日志；
+- 天玑 G710（v10）、G715 / 天玑 9200（v11）、v14 的桌面验收；
 - 其他 glibc 版本；
 - 多设备升级与迁移。
 

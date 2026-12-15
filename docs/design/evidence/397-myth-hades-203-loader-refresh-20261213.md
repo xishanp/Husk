@@ -1,6 +1,8 @@
 # 397 · Myth-Hades 203 换装 0.0.41 loader（GNOME 现役壳交付）
 
 日期：2026-12-13 21:59–22:05（CST）
+
+> **后续状态（2026-12-15）**：本文件是 12-13 当时的证据快照。天玑 9500S / Mali-G925 / v13 后续已由用户实机确认可正常进入 GNOME 并使用；下文“没有任何数据”只描述 12-13 当时的记录状态。
 对象：LinuxHub `com.linuxhub.myth` versionCode 203（`Myth-Hades`），设备 RMX3357 / MT6893 / Android 13（`UKHMMB8PYTGECMNV`）
 
 ## 1 · 为什么要做
@@ -35,7 +37,7 @@
 ## 4 · UNVERIFIED
 
 - tar 嵌套解包 139 的**复测**没在本轮跑（要用户手动，或等下一轮 device test）。
-- 天玑 9500S（arch v13）用这份 loader + 新驱动能否起桌面：没有任何数据。
+- 天玑 9500S（arch v13）用这份 loader + 新驱动能否起桌面：**2026-12-13 当时无数据；2026-12-15 已由用户实机确认可正常进入 GNOME，详见 `STATUS.md`。**
 - 16 KiB / 64 KiB 页真机：仍未验证。
 
 ## 5 · 结论

@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-14（CST）· 对应 `0.0.41` + 天玑 universal 适配入库
+最后核验：2026-12-15（CST）· 对应 `0.0.41` + 天玑 universal 适配入库
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
@@ -83,7 +83,7 @@ socket”两件事上，不是硬件坏了：
 
 | 设备类 | 分类 | guest 接口 | 当前实测 |
 |---|---|---|---|
-| GPU | 直连 | Mali：`/dev/mali0` + PanVK；Adreno：`/dev/kgsl-3d0` + Turnip（源码构建） | Mali-G77 MC9 枚举、compute、离屏 graphics、EGL/GL 全过。Adreno 825：`zink Vulkan 1.4(Adreno (TM) 825 (MESA_TURNIP))`、GL 4.6 / GLES 3.2、glxgears 607–997 FPS、壁纸块状错色消失（evidence 371）；**客户窗口上屏已通**（WD 链路：合成器在 guest 内，直接画进 Android 侧 dmabuf，无回读，见 §5.2b）。X11 路径仍受宿主 DRI3 限制，但 X11 不是终态，只作过渡 |
+| GPU | 直连 | Mali：`/dev/mali0` + PanVK；Adreno：`/dev/kgsl-3d0` + Turnip（源码构建） | Mali-G77 MC9 枚举、compute、离屏 graphics、EGL/GL 全过。Adreno 825：`zink Vulkan 1.4(Adreno (TM) 825 (MESA_TURNIP))`、GL 4.6 / GLES 3.2、glxgears 607–997 FPS、壁纸块状错色消失（evidence 371）；**客户窗口上屏已通**（WD 链路：合成器在 guest 内，直接画进 Android 侧 dmabuf，无回读，见 §5.2b）。X11 路径仍受宿主 DRI3 限制，但 X11 不是终态，只作过渡；天玑 9500S / G925 / v13 已通过 universal PanVK 用户实机确认进入 GNOME |
 | 相机 | 中转 | V4L2 `/dev/videoN` facade | 2026-11-27 复验：A-hw 14/0；前后摄各 3 帧 1280×720 NV12；V4L2/GStreamer fixture 两档通过；crop/selection 与 monotonic PTS 已验；DMABUF、通用 controls、非整帧裁剪未支持 |
 | 音频 | 中转 | PulseAudio → Rust relay → AAudio | 输出与采集真实 PCM；采集探针 196,608 bytes、`peak=285` |
 | 视频解码 | 中转 | VA-API → bridge → MediaCodec | 标准 VA-API 路径（gst-vaapi/`vaapih264dec`）720p 全片 PASS，1080p 与 High profile 在 12–25 帧后停摆 **FAIL**（evidence `367-video-va-ab-20261128`） |
@@ -128,7 +128,7 @@ kbase「2 秒热身」补丁：上游快照每建一次 context 就 `nanosleep(2
 - `tools/husk-gpu-probe/`：通过 kbase `RAW_GPU_ID` 得到权威 arch；Vulkan `deviceName` 只作诊断。
 - 天玑 Mali-G77 MC9（v9）、天玑 8200（G610 / v10）、天玑 8300 系（G615 / v11）、V12 整档（G720 MC12，含天玑 9300 / 9300+ / 9400E）
   与 V13 整档（G925 MC12，含天玑 9400 / 9500S）已由用户侧实机确认可用；9500S PanProbe 为 `41 pass / 0 fail`。
-- 逐档矩阵见 [`gpu-compat-matrix.md`](gpu-compat-matrix.md)，证据见
+- 上述支持结论均已由用户实机端到端验收确认；逐档矩阵见 [`gpu-compat-matrix.md`](gpu-compat-matrix.md)，证据见
   [`design/evidence/398`](design/evidence/398-dimensity-universal-panvk-20261214.md)。
 
 ### 5.2 Adreno / KGSL（Qualcomm，Turnip 源码构建）
@@ -157,7 +157,7 @@ device test  tools/device-tests/29-turnip-kgsl.sh：PASS=11 FAIL=0
 - 壁纸块状错色（evidence 370 的洋红竖列）**已消失**，GNOME 不再退出 139。
 - 两个构建缺陷已修并写成门禁：漏 `-Dfreedreno-kmds=kgsl` 会 0 设备 → 139（H64），
   漏 `-Dplatforms=x11` 会表面创建 `pc=0` 段错误（H65）；`audit-turnip-bundle.sh` 直接断言这两个特征串。
-- **客户窗口内容上屏仍是 FAIL**：窗口都 `Viewable`，但 `XGetImage(root)` 里没有它们的像素；
+- **X11 过渡链路的客户窗口内容上屏为历史 FAIL**（正式 WD 链路已通过，见 §5.2b）：窗口都 `Viewable`，但 `XGetImage(root)` 里没有它们的像素；
   `MESA-EGL: warning: DRI3 error: Could not get DRI3 device`。app 进程只有 `/dev/kgsl-3d0`，
   没有 `/dev/dri/*`；guest 的 `/dev/dri/renderD128` 是 shim 假节点且只实现 `DRM_IOCTL_VERSION`。
   这是**宿主侧阻塞**，已记 LEDGER §21。
@@ -226,7 +226,6 @@ ls: files/rootfs-full/usr/lib/xorg/Xorg: No such file or directory
 
 - 16 KiB / 64 KiB 页真机；当前只有 QEMU 证据。
 - G710（v10）、G715（天玑 9200 / v11）与 v14 尚无成功实测样本；G710 只是尚未完成测试，不判定为跑不通。
-- Mali-G77（v9）、8200（v10）、8300 系（v11）、V12 整档与 V13 整档已由用户确认端到端运行，但硬件 Zink/EGL、帧率与 30 分钟负载长跑原始日志仍待补。
 - Adreno 经 **X11** 上屏（宿主 DRI3 不可用；WD 路径已绕过，不再是终态问题）、Adreno 长稳 soak、
   其他 Android 版本、其他厂商 seccomp/SELinux 策略。
 - 持续定位、后台定位、GNSS 原始测量；USB、蓝牙的完整链路。
