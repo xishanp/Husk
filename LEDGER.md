@@ -5765,3 +5765,37 @@ git revert --no-edit <this-commit>
 ```
 
 不要删除两仓共用的 `docs/gpu-compat-matrix.md` 记录来“回滚症状”；驱动版本问题按上述提交整体撤回。
+
+## §119 2026-12-16 · 原生桌面媒体链路只审计记账：本地显示无编码、A/V 90 ms 未闭环、VA 编码入口缺失
+
+> 状态：只记账，未改实现、未构建、未真机验收。范围 = guest 内的原生 Linux 桌面应用；不含 Android 原生应用窗口、Shizuku、远程桌面。
+
+### 范围纠正（FACT）
+
+- 本地 SurfaceView 只有权威 `arch >= 10` 的 Mali 新驱动走 `host-ahb`（宿主线性 AHB 环 + GLES 上传）；
+  高通与旧 Mali v9 仍走原生 `direct`（SurfaceView BufferQueue 的 dmabuf 直交 guest）。两条本地显示路径都不做 H.264/H.265 视频编码；`host-ahb` 特例增加的是宿主上传开销，不是视频编码链。
+- 本地音频为 PipeWire → `AF_UNIX` → AAudio 的 S16LE 裸 PCM；不做 AAC/Opus 编码。本地直通方向正确。
+
+### 已证实的缺口（FACT）
+
+1. **A/V 同步未闭环**：账本 §13.3 / 2026-12-01 真实测量为音频端到端 ~107 ms、视频 ~17 ms，声音仍晚 ~90 ms；`AAudioStream_getTimestamp` 的 `written - pos` 全程恒 ~85.3 ms（固定延迟、无累积漂移）。`wd_bridge.c` 只写日志，没有把延迟回传 guest；`meta-anland-audio.c` 只设 `PW_KEY_NODE_LATENCY`（请求 quantum），未通过 `SPA_PARAM_Latency` 上报真实输出路径延迟，客户端因此不知道真实输出晚到。
+2. **原生应用硬件编码未打通**：`runtime/crates/va-driver/src/lib.rs` 只广告 H.264 Main/High/Constrained Baseline 的 `VAEntrypointVLD`，`create_config` 拒绝非 VLD，没有 `VAEntrypointEncSlice`。`app-rs/src/encoder.rs` 虽有 MediaCodec 编码桥，但 `queueInputBuffer(..., 0, 0)` 固定 PTS=0，输出 `BufferInfo.pts_us` 被丢弃；`husk-record` 的 MP4 只有一条 H.264 轨、按平均 fps 生成固定时间轴，没有音频轨。它是实验/摄像头录制能力，不是通用 A/V 编码。
+3. **标准 VA 硬解仍不能算稳定完成**：1080p/High 路径此前停摆（H61 / evidence 367-video-va-ab）；当前公开口径仍是软解兜底。
+
+### LinuxHub 新提交 Issue 对照
+
+- `xishanp/Linuxhub#20`（2026-12-16，open）：标题「视频解码很容易出现故障 而」，正文「在软件运行中，一旦涉及到播放声音，绝对会一卡一卡的」。症状与本地音频/音画链路有关，但尚无设备、日志、播放器、文件类型或复现步骤，根因 **UNKNOWN**；不能直接认定等于 ~90 ms 固定延迟。
+- `xishanp/Linuxhub#19`（2026-12-07，open）：标题「视频播放好卡」，正文「视频似乎无法正常编码，尝试更换编码方式了，效果不佳」。与 #20 不是同一描述，根因 **UNKNOWN**；需区分软件解码/硬件解码/渲染合成/音频卡顿。
+- 两个 Issue 都开在 LinuxHub 仓库；Husk 仓库目前没有新 Issue/PR。LinuxHub 侧登记见 `PENDING-2026-12-16-media.md`。
+
+### 社区方案核对（只读）
+
+- 最接近通用路线的是 `lfdevs/termux-va`：Mesa VA 前端 + Android MediaCodec daemon（Unix socket / memfd SHM），无 root；decode 广告 AVC/HEVC/VP8/VP9/AV1，encode 广告 AVC/HEVC/VP9。
+- 其兼容表只明确 FFmpeg 在 Snapdragon 与非 Snapdragon 可用；Chromium/Firefox/OBS/VLC 在非 Snapdragon 为 ❌，OBS/VLC 还需专用构建。它没有音频/A/V 同步桥，编码侧为 NV12 CPU 拷贝和同步帧提交，时间戳以 fps/序号合成为主，不是任意 PTS 原样贯穿。
+- 许可证 GPL-3.0；Husk 为 Apache-2.0，不能直接复制进 Husk，只能作为架构参考。
+- PipeWire 标准做法：用 `SPA_PARAM_Latency` 上报包含硬件渲染延迟的实际输出延迟；`PW_KEY_NODE_LATENCY` 只是图调度请求。本地播放不需要编码音频；录制/推流才需要保留统一 PTS 并由 FFmpeg/GStreamer 封装。
+
+### 当前决定（USER_STATED，2026-12-16）
+
+- **先不做实现**：不改本地显示路径、不动高通/旧 v9 原生 direct、不引入本地桌面视频编码、不改 VA/AAudio。
+- 恢复开工时顺序：先向 #20/#19 补设备与日志取证；再补 AAudio→guest 的 `SPA_PARAM_Latency` 实际延迟闭环；最后再评估 VA-API 编码入口与 PTS 贯穿，不能把 `encoder.sock` 的实验产物当通用方案。
