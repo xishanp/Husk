@@ -200,6 +200,9 @@ jobs:
       - name: runtime package id contract
         run: sh tools/ci/audit-runtime-package.sh
 
+      - name: guest installer asset contract
+        run: sh tools/ci/test-guest-installer-assets.sh
+
       - name: runtime boundary contract
         run: sh tools/ci/test-runtime-boundary.sh
 

@@ -515,7 +515,7 @@ _va_install() {
 }
 _va_install "$HERE/guest/dri/husk_drv_video.so" \
     "$DEST/usr/lib/aarch64-linux-gnu/dri/husk_drv_video.so" 755 \
-    64790599ee0242375b6a32ea1d8012c8d91eba1baa8aba9539814953bc9dd00f
+    c8e9a7348f049381d6205e5a17aeda30630e4a0a2bc6e9c18958e11d2fd16567
 _va_install "$HERE/guest/libva_node_shim.so" \
     "$DEST/usr/lib/aarch64-linux-gnu/libva_node_shim.so" 755 \
     b0e2df3319034dbaa82727dd7794521c8a48c54156890a20ab806fc7ddfe57e0
@@ -1278,13 +1278,65 @@ if [ -x "$HSBIN/husk-usermgr" ]; then
     ln -sf husk-su "$DEST/usr/bin/sudo" 2>/dev/null || true
 fi
 if [ -x "$HSBIN/husk-ldconfig" ]; then
-    for d in usr/sbin sbin; do
-        p="$DEST/$d/ldconfig"
-        [ -e "$p" ] || continue
-        [ -L "$p" ] && continue
-        mv "$p" "$p.ubuntu" && echo "   $d/ldconfig -> husk-ldconfig (distro binary kept as ldconfig.ubuntu)"
+    # Ubuntu 24.04 ships /usr/sbin/ldconfig as a tiny shell wrapper that
+    # execs /sbin/ldconfig.real.  The real static binary is what libc-bin's
+    # postinst runs, so replacing only ldconfig is not enough: a libc upgrade
+    # puts ldconfig.real back and breaks the next dpkg configure.  Redirect both
+    # names, keep the distro copies, and record local diversions so dpkg sends
+    # future package copies to the backups instead of over our wrappers.
+    for _ldc_name in ldconfig ldconfig.real; do
+        _ldc="$DEST/usr/sbin/$_ldc_name"
+        [ -e "$_ldc" ] || continue
+        if [ -f "$_ldc" ] && [ ! -L "$_ldc" ] && \
+           head -n 2 "$_ldc" 2>/dev/null | grep -q 'husk-ldconfig'; then
+            continue
+        fi
+        if [ "$_ldc_name" = ldconfig.real ]; then
+            _ldc_backup="$_ldc.glbc"
+        else
+            _ldc_backup="$_ldc.ubuntu"
+        fi
+        if [ -L "$_ldc" ]; then
+            # An older installer left a symlink here; replace it with the
+            # explicit wrapper so argv[0] stays stable under the loader.
+            rm -f "$_ldc"
+        elif [ -e "$_ldc_backup" ]; then
+            rm -f "$_ldc"
+        elif [ "$_ldc_name" = ldconfig ] && [ -f "$_ldc" ]; then
+            # Keep the distro wrapper as the documented backup name, then
+            # write our wrapper in place.  Both names are preserved because
+            # libc-bin's postinst invokes the real binary directly.
+            cp -p "$_ldc" "$_ldc_backup"
+            rm -f "$_ldc"
+        else
+            mv "$_ldc" "$_ldc_backup" && \
+                echo "   usr/sbin/$_ldc_name -> husk-ldconfig (distro binary kept as $_ldc_backup)"
+        fi
+        printf '#!/bin/sh\nexec /usr/sbin/husk-ldconfig "$@"\n' > "$_ldc"
+        chmod 755 "$_ldc"
     done
-    ln -sf husk-ldconfig "$HSBIN/ldconfig"
+    if [ -x "$DEST/usr/bin/dpkg-divert" ]; then
+        for _ldc_name in ldconfig ldconfig.real; do
+            _ldc="$DEST/usr/sbin/$_ldc_name"
+            [ -e "$_ldc" ] || continue
+            if [ "$_ldc_name" = ldconfig.real ]; then
+                _ldc_backup="$_ldc.glbc"
+            else
+                _ldc_backup="$_ldc.ubuntu"
+            fi
+            guest_run usr/bin/dpkg-divert --local --no-rename \
+                --divert "/usr/sbin/$_ldc_name.${_ldc_backup##*.}" \
+                --add "/usr/sbin/$_ldc_name" >/dev/null 2>&1 || true
+        done
+    fi
+    for _ldc_name in ldconfig ldconfig.real; do
+        _ldc="$DEST/usr/sbin/$_ldc_name"
+        [ -e "$_ldc" ] || continue
+        grep -q '/usr/sbin/husk-ldconfig' "$_ldc" || {
+            echo "install-husk: $_ldc_name was not redirected to husk-ldconfig" >&2
+            exit 77
+        }
+    done
 fi
 
 # DT_RUNPATH is resolved inside glibc's loader, where HusK cannot interpose the

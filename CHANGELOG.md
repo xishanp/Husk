@@ -7,7 +7,20 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
-## [Unreleased]
+## [0.0.42] - 2026-12-20
+
+### 修复
+
+- **VA 资产哈希对齐。** `vendor/va/SHA256SUMS` 和安装器里的 `husk_drv_video.so`
+  expected SHA-256 仍是旧值，而仓库实际文件与 `vendor/va/PROVENANCE.md` 已是
+  `c8e9a7348f049381d6205e5a17aeda30630e4a0a2bc6e9c18958e11d2fd16567`；安装器此前会在
+  `_va_install` 里以 `exit 74` 中止。现在三处一致（LinuxHub issue #21）。
+- **保护 `ldconfig.real`，避免 libc 升级后 apt/dpkg 再次坏掉。** Ubuntu 24.04 的
+  `/usr/sbin/ldconfig` 只是调用 `/sbin/ldconfig.real` 的 wrapper，旧安装器只替换了前者；
+  `libc-bin` 升级会重新装回静态 `ldconfig.real`。现在 `ldconfig` 与 `ldconfig.real` 都
+  指向 `/usr/sbin/husk-ldconfig`，原文件分别保留为 `ldconfig.ubuntu` /
+  `ldconfig.real.glbc`，并用 `dpkg-divert --local --no-rename` 记录本地 diversion，防止后续
+  包升级覆盖（LinuxHub issue #21）。
 
 ### 天玑 Mali / PanVK
 
@@ -34,7 +47,6 @@
 - G710（v10）、G715（天玑 9200 / v11）与 v14 尚无成功实测样本；G710 只是尚未完成测试，不判定为跑不通。
 
 > 资产已进 Husk 仓库，宿主的 arch 选路与安装接线在 LinuxHub App `Myth-Hades 203`。
-> 本 `Unreleased` 不改变 `VERSION=0.0.41` 或既有 `v0.0.41` 标签。
 
 ## [0.0.41] - 2026-12-13
 
@@ -2046,6 +2058,7 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 - 传感器、GPS、USB、蓝牙、NFC、指纹、硬件视频解码、WSI：未开始。
 - 随附 rootfs 里没有浏览器包；Termux 不是支持的环境。
 
+[0.0.42]: https://github.com/xishanp/Husk/releases/tag/v0.0.42
 [0.0.39]: https://github.com/xishanp/Husk/releases/tag/v0.0.39
 [0.0.38]: https://github.com/xishanp/Husk/releases/tag/v0.0.38
 [0.0.37]: https://github.com/xishanp/Husk/releases/tag/v0.0.37

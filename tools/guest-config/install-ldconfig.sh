@@ -50,6 +50,10 @@ adb -s "$DEV" shell "run-as $PKG sh -c '
     cp \$R/sbin/ldconfig.real \$R/sbin/ldconfig.real.glbc
   fi
   cp \$R/sbin/ldconfig.real.husk \$R/sbin/ldconfig.real
+  if [ -f \$R/sbin/ldconfig ] && [ ! -L \$R/sbin/ldconfig ]; then
+    cp -p \$R/sbin/ldconfig \$R/sbin/ldconfig.ubuntu
+  fi
+  cp \$R/sbin/ldconfig.real.husk \$R/sbin/ldconfig
   rm -f \$R/sbin/ldconfig.real.husk
   ls -l \$R/sbin/ldconfig.real \$R/sbin/ldconfig.real.glbc \$R/usr/bin/husk-ldconfig'"
 echo "ok: ldconfig.real -> husk-ldconfig (original kept as ldconfig.real.glbc)"

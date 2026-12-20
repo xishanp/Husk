@@ -56,6 +56,7 @@ check:
 	sh tools/ci/test-loader-distro-selection.sh
 	sh tools/ci/check-fork-safety.sh
 	sh tools/ci/check-shell.sh
+	sh tools/ci/test-guest-installer-assets.sh
 	sh tools/ci/audit-readme-header.sh
 	sh tools/ci/audit-release-offline.sh
 	sh tools/ci/audit-runtime-package.sh

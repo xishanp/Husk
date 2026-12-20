@@ -45,6 +45,11 @@ GOALS 为准，并改这份文件。
 0.0.40 没有重跑整套门禁 A（0.0.39 树的 38/38 仍是最新一次完整结果），验收口径见
 [`docs/RESULTS.md`](docs/RESULTS.md) §0.3。
 
+## 0.0.42（已发布 2026-12-20）
+
+- **安装器两处修复（LinuxHub issue #21）**：VA 资产 `husk_drv_video.so` 的 SHA-256 与实际文件对齐，不再触发 `exit 74`；`ldconfig` 与 `ldconfig.real` 同时替换为 `husk-ldconfig`，保留发行版原文件并用 `dpkg-divert` 防止 `libc-bin` 升级覆盖。
+- 本版同时包含 0.0.41 之后已入库的天玑 universal PanVK 适配。
+
 ## 0.0.41（已发布 2026-12-13）
 
 - **`openat2` 由加载器模拟**：Android app 域 seccomp 直接拦 `openat2(437)`，GNU tar 的目录 fd

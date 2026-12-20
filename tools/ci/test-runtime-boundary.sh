@@ -7,11 +7,15 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/husk-runtime-boundary-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 root="$tmp/root"
-mkdir -p "$root/guest-config"
+mkdir -p "$root/guest-config" \
+    "$root/vendor/panvk/zenithblue-26.3.1-universal"
 for f in libld.so libc.so.6 husk-ldconfig husk-usermgr husk-su husk-symlinks \
          husk-logd audio-setup audio-relay audio-capture audio-probe \
          install-husk.sh husk-session.sh guest-config/husk-gpu-defaults.sh \
-         guest-config/mksys-net.sh; do
+         guest-config/mksys-net.sh \
+         vendor/panvk/zenithblue-26.3.1-universal/PROVENANCE.md \
+         vendor/panvk/zenithblue-26.3.1-universal/libvulkan_panfrost_newgen.so.gz \
+         vendor/panvk/zenithblue-26.3.1-universal/husk-gpu-probe; do
     : > "$root/$f"
 done
 tar czf "$tmp/valid.tar.gz" -C "$root" .
