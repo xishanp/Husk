@@ -7,6 +7,21 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.46] - 2026-12-21
+
+这一版修复身份查询缓存的一个 PID 复用漏洞：`PEER_CACHE` 原来只按 PID 做键，PID 被回收复用后可能直接返回旧进程的 `uid/gid`，绕过 0.0.44 已加入的 `starttime` 校验。它不是 `NR_PERF_CACHE` 的三层路径缓存。
+
+### 修复
+
+- **`PEER_CACHE` 改用 `pid + starttime` 做键。** 命中前读取当前进程 `/proc/<pid>/stat` 的 `starttime` 并同时匹配；读不到或无法校验 `starttime` 的身份不进入缓存。环境变量回退路径在写入缓存前也复核 `starttime`，避免把旧身份的 `uid/gid` 缓存给复用后的新进程；原有 seqlock 并发保护保留。
+
+### 验证
+
+- `cargo fmt --all --manifest-path runtime/Cargo.toml -- --check`。
+- `cargo check -p path-shim --target aarch64-unknown-linux-gnu --manifest-path runtime/Cargo.toml` 通过（既有 warning 不变）。
+- `tools/ci/test-runtime-boundary.sh` 通过：新增 `PEER_CACHE` 的 `pid + starttime` 键、无 `starttime` 不缓存及禁止退回 PID 单键查询的断言。
+- `tools/ci/check-shell.sh` 通过：160 个脚本语法检查通过。
+
 ## [0.0.45] - 2026-12-21
 
 这一版把会话级服务监督器补成可配置的完整实现：依赖排序与就绪/健康探针、进程组回收、重启配额与退避、日志轮转、停机超时、单实例锁和状态快照。它是 app 域内的 subreaper，不是 PID 1。
@@ -2161,3 +2176,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.43]: https://github.com/xishanp/Husk/releases/tag/v0.0.43
 [0.0.44]: https://github.com/xishanp/Husk/releases/tag/v0.0.44
 [0.0.45]: https://github.com/xishanp/Husk/releases/tag/v0.0.45
+[0.0.46]: https://github.com/xishanp/Husk/releases/tag/v0.0.46

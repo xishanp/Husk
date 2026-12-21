@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.45" src="https://img.shields.io/badge/version-0.0.45-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.46" src="https://img.shields.io/badge/version-0.0.46-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库已发布 `0.0.45`（2026-12-21）。这一版把 `husk-init` 补成完整的会话级服务监督器：`after=` 依赖排序、就绪/健康探针、重启配额与退避、日志轮转、独立进程组回收、停机超时、单实例锁和状态快照；新增 `husk-session-init.sh` 入口，安装与 `--upgrade` 路径会同步更新监督器并保留已有 `services.conf`。0.0.44 的身份登记 `pid + starttime` 校验、0.0.43 的加载器符号解析修复与 0.0.42 的安装器修复继续保留。
+仓库当前版本为 `0.0.46`（2026-12-21）。这一版修复身份查询缓存 `PEER_CACHE` 只按 PID 命中、PID 复用后可能返回旧 `uid/gid` 的问题，改为按 `pid + starttime` 校验；它不影响 `NR_PERF_CACHE` 的三层路径加速。0.0.45 的会话级服务监督器、0.0.44 的身份登记 `pid + starttime` 校验、0.0.43 的加载器符号解析修复与 0.0.42 的安装器修复继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 

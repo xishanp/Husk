@@ -19900,7 +19900,10 @@ unsafe fn ident_sync() {
     IDENT_PUB_LOCK.store(0, Ordering::Release);
 }
 
-unsafe fn ident_from_registry(pid: CInt) -> Option<(u32, u32)> {
+/// Return `(uid, gid, verified_starttime)`. `verified_starttime` is 0 when
+/// `/proc/<pid>/stat` cannot be read (or the entry is a legacy two-field
+/// record), so callers may use the answer but must not cache it.
+unsafe fn ident_from_registry(pid: CInt) -> Option<(u32, u32, u64)> {
     let mut p = [0u8; 512];
     if ident_path(pid, &mut p, false).is_none() {
         return None;
@@ -19930,14 +19933,18 @@ unsafe fn ident_from_registry(pid: CInt) -> Option<(u32, u32)> {
     }
     let text = &buf[..have];
     let (uid, gid, started) = ident_fields(text)?;
-    if started != 0 {
-        if let Some(cur) = proc_starttime(pid) {
-            if cur != started {
-                return None;
-            }
-        }
+    if started == 0 {
+        // Legacy two-field file: readable for compatibility, but there is no
+        // starttime to bind a cache entry to.
+        return Some((uid, gid, 0));
     }
-    Some((uid, gid))
+    match proc_starttime(pid) {
+        Some(cur) if cur == started => Some((uid, gid, started)),
+        Some(_) => None,
+        // Hidepid/namespace limitation: keep the old conservative answer, but
+        // never let it enter PEER_CACHE without a verifiable starttime.
+        None => Some((uid, gid, 0)),
+    }
 }
 
 /// A guest process is one this runtime started: it carries `NR_ROOTFS`.
@@ -19945,18 +19952,19 @@ unsafe fn ident_from_registry(pid: CInt) -> Option<(u32, u32)> {
 /// guest without them reports the shim's own default, uid 0 - the same answer
 /// its getuid() gives.
 const PEER_CACHE_SLOTS: usize = 8;
-// 一条缓存项是 24 字节的元组，`PEER_CACHE[i] = (pid, uid, gid)` 在 aarch64 上
-// 是三条 store：pid、uid、gid 分开落地。多线程里 stat 一个属于**别的**进程的
-// 文件时，读者可能看到「pid 是新的、uid 还是上一条的」——那是把一个进程的
-// 身份安到另一个进程头上，属于会给出错误答案的那类竞态，不是性能问题。
-// 所以这里用 seqlock：写之前序号 +1（变奇数），写完再 +1；读者只在偶数时读、
-// 读完核一次序号。读多写少（只有首次见到某个 pid 才写），重试几乎不发生。
-static mut PEER_CACHE: [(CInt, u32, u32); PEER_CACHE_SLOTS] = [(0, 0, 0); PEER_CACHE_SLOTS];
+// 一条缓存项是 `(pid, starttime, uid, gid)`；`starttime` 是 `/proc/<pid>/stat`
+// 第 22 字段。只按 pid 做键时，PID 复用会把旧 uid/gid 安到新进程头上，
+// 所以命中前必须拿当前 starttime 校验；读不到 starttime 就不走缓存。
+// 元组在 aarch64 上是分开的 store，仍用 seqlock 保证多线程读不到半截数据。
+static mut PEER_CACHE: [(CInt, u64, u32, u32); PEER_CACHE_SLOTS] = [(0, 0, 0, 0); PEER_CACHE_SLOTS];
 static mut PEER_CACHE_NEXT: usize = 0;
 static PEER_SEQ: AtomicUsize = AtomicUsize::new(0);
 static PEER_WRITE: AtomicU8 = AtomicU8::new(0);
 
-unsafe fn peer_cache_store(pid: CInt, uid: u32, gid: u32) {
+unsafe fn peer_cache_store(pid: CInt, started: u64, uid: u32, gid: u32) {
+    if pid <= 0 || started == 0 {
+        return;
+    }
     // 有界自旋：拿不到就**不缓存**，让下一次重新算。缓存只是加速，为此把
     // 进程卡在一个可能的死锁上（信号处理里重入同一条路径）不值得。
     let mut spins = 0usize;
@@ -19972,14 +19980,17 @@ unsafe fn peer_cache_store(pid: CInt, uid: u32, gid: u32) {
     }
     PEER_SEQ.fetch_add(1, Ordering::AcqRel);
     let slot = PEER_CACHE_NEXT % PEER_CACHE_SLOTS;
-    PEER_CACHE[slot] = (pid, uid, gid);
+    PEER_CACHE[slot] = (pid, started, uid, gid);
     PEER_CACHE_NEXT = (PEER_CACHE_NEXT + 1) % PEER_CACHE_SLOTS;
     PEER_SEQ.fetch_add(1, Ordering::AcqRel);
     PEER_WRITE.store(0, Ordering::Release);
 }
 
 /// 命中返回 Some，未命中/读到半截返回 None（半截时重试）。
-unsafe fn peer_cache_find(pid: CInt) -> Option<(u32, u32)> {
+unsafe fn peer_cache_find(pid: CInt, started: u64) -> Option<(u32, u32)> {
+    if pid <= 0 || started == 0 {
+        return None;
+    }
     let mut tries = 0usize;
     while tries < 64 {
         let s1 = PEER_SEQ.load(Ordering::Acquire);
@@ -19988,8 +19999,8 @@ unsafe fn peer_cache_find(pid: CInt) -> Option<(u32, u32)> {
             let mut hit: Option<(u32, u32)> = None;
             while i < PEER_CACHE_SLOTS {
                 let e = PEER_CACHE[i];
-                if e.0 == pid {
-                    hit = Some((e.1, e.2));
+                if e.0 == pid && e.1 == started {
+                    hit = Some((e.2, e.3));
                     break;
                 }
                 i += 1;
@@ -20009,13 +20020,18 @@ unsafe fn peer_identity(pid: CInt) -> Option<(u32, u32)> {
     if pid <= 0 {
         return None;
     }
-    if let Some(id) = peer_cache_find(pid) {
-        return Some(id);
+    let started = proc_starttime(pid);
+    if let Some(started) = started {
+        if let Some(id) = peer_cache_find(pid, started) {
+            return Some(id);
+        }
     }
-    if let Some(id) = ident_from_registry(pid) {
-        ident_note(b'R', pid, id.0 as i64, id.1 as i64);
-        peer_cache_store(pid, id.0, id.1);
-        return Some(id);
+    if let Some((uid, gid, verified_started)) = ident_from_registry(pid) {
+        ident_note(b'R', pid, uid as i64, gid as i64);
+        if verified_started != 0 {
+            peer_cache_store(pid, verified_started, uid, gid);
+        }
+        return Some((uid, gid));
     }
     let (guest, uid, gid) = match environ_identity(pid) {
         Some(v) => v,
@@ -20025,7 +20041,13 @@ unsafe fn peer_identity(pid: CInt) -> Option<(u32, u32)> {
         return None;
     }
     let id = (uid.unwrap_or(0), gid.unwrap_or(0));
-    peer_cache_store(pid, id.0, id.1);
+    // Double-check that the same process is still alive before caching the
+    // environ-derived identity; if /proc is unavailable, skip the cache.
+    if let (Some(before), Some(after)) = (started, proc_starttime(pid)) {
+        if before == after {
+            peer_cache_store(pid, before, id.0, id.1);
+        }
+    }
     Some(id)
 }
 

@@ -67,4 +67,27 @@ for needle in 'proc_starttime(me).unwrap_or(0)'; do
     }
 done
 
+# 0.0.46: the peer identity cache is a uid/gid lookup cache, not the
+# multi-layer path-performance cache. Keying it only by pid lets a reused PID
+# inherit the previous process's identity. Its key must include the kernel
+# starttime, unverified identities must not enter it, and the old pid-only
+# lookup must stay gone.
+peer_src=$(sed -n '/unsafe fn ident_from_registry/,/unsafe fn restore_credentials/p' runtime/crates/path-shim/src/lib.rs)
+for needle in \
+    'static mut PEER_CACHE: [(CInt, u64, u32, u32); PEER_CACHE_SLOTS]' \
+    'if pid <= 0 || started == 0 {' \
+    'PEER_CACHE[slot] = (pid, started, uid, gid);' \
+    'if e.0 == pid && e.1 == started {' \
+    'peer_cache_find(pid, started)' \
+    'if verified_started != 0 {'; do
+    printf '%s\n' "$peer_src" | grep -Fq "$needle" || {
+        echo "runtime boundary test: peer identity cache contract missing: $needle" >&2
+        exit 1
+    }
+done
+if printf '%s\n' "$peer_src" | grep -Eq 'peer_cache_find\(pid\)'; then
+    echo "runtime boundary test: peer identity cache regressed to a pid-only lookup" >&2
+    exit 1
+fi
+
 echo "runtime boundary test: PASS (negative Xlorie rejected, valid bundle accepted, loader/ident contracts checked)"
