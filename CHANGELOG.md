@@ -7,6 +7,27 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.44] - 2026-12-21
+
+这一版收口 0.0.43 的真机反馈：身份登记表改为按 `pid + starttime` 校验，关闭 UDS 误报的遗留口径，并把 `/proc/net` socket 表为空写成明确的已知限制。
+
+### 修复
+
+- **`/tmp/.nr-ident/<pid>` 增加 `starttime` 校验。** 登记内容从 `<uid> <gid>` 变为 `<uid> <gid> <starttime>`，`starttime` 取 `/proc/<pid>/stat` 第 22 字段。清理时除 `kill(pid, 0)` 返回 `-ESRCH` 外，PID 仍存活但 `starttime` 与登记不一致（PID 被复用）的条目也按过期删除；`ident_from_registry()` 读取身份时同样拒绝 `starttime` 不匹配的条目。`/proc/<pid>/stat` 读不到时保留原有保守判断，只有两个字段的旧登记文件仍然可读。
+- **UDS 反馈的遗留口径关闭。** 对方 0.0.43 重测确认失败发生在 `bind()`，且纯 Android `toybox` 在 shell 域（uid 2000）同样被拒；app 域下 0.0.41–0.0.43 的文件系统 UDS `bind` + `listen` 都正常。这是 Android shell 域限制，不是 Husk 缺陷；0.0.43 的“未验证 / 待补”条目已更正。
+- **已知限制写清楚。** `/proc/net/tcp|udp|tcp6|udp6|unix` 由 shim 合成只有表头的空表，`ss` / `netstat` 看不到 socket；Android app 域不能读内核 `/proc/net/*`，详见 `docs/design/network.md`，不是本版回归。
+
+### 验证
+
+- `cargo fmt --all -- --check --manifest-path runtime/Cargo.toml`。
+- `cargo check -p path-shim --target aarch64-unknown-linux-gnu`。
+- `tools/ci/test-runtime-boundary.sh`：包含 `ident_publish` 写 `starttime`、`ident_prune` 按 `-ESRCH` 与 `starttime` 不匹配删除、以及 `find_sym` 跳过 `SHN_UNDEF` 的约束。
+- 重建 loader 与 `dist/husk-arm64.tar.gz`，并通过发布包边界 / 私有路径 / SHA-256 审计。
+
+### 反馈口径更正
+
+- 0.0.43 曾把文件系统 UDS `listen()` EACCES 列为待补反馈；对方在 0.0.43 真机重测后撤回：失败发生在 `bind()`，且纯 Android `toybox` 在 shell 域（uid 2000）同样被拒，app 域下 0.0.41–0.0.43 的文件系统 UDS `bind` + `listen` 都正常。它不是 Husk 缺陷，0.0.43 条目的该条已加注更正。
+
 ## [0.0.43] - 2026-12-21
 
 ### 修复
@@ -23,9 +44,9 @@
 - `tools/ci/test-guest-installer-assets.sh` 通过：VA 哈希、主安装器 diversion、独立脚本 diversion 全部断言。
 - `tools/ci/check-shell.sh` 通过：159 个脚本语法检查通过。
 
-### 未验证 / 待补
+### 未验证 / 待补（已撤回）
 
-- 文件系统 UDS 的 `listen()` EACCES 反馈：0.0.42 已有 AF_UNIX pathname `bind()` 翻译；`listen(2)` 不接收路径，不能仅凭旧 evidence 文档判断缺陷。需要对方提供具体复现命令、失败 syscall 与完整 errno/日志后再定位。
+- 文件系统 UDS 的 `listen()` EACCES 反馈：**0.0.44 更正：对方在 0.0.43 重测后撤回该条**。实际失败在 `bind()`，且不经过 Husk；纯 Android `toybox` 在 shell 域（uid 2000）同样被拒绝，app 域下 0.0.41–0.0.43 的文件系统 UDS `bind` + `listen` 全部正常。这是 Android shell 域限制，不是 Husk 缺陷，不再列为待补。
 
 ## [0.0.42] - 2026-12-20
 
@@ -2121,3 +2142,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.12]: https://github.com/xishanp/Husk/releases/tag/v0.0.12
 [0.0.38]: https://github.com/xishanp/Husk/releases/tag/v0.0.38
 [0.0.43]: https://github.com/xishanp/Husk/releases/tag/v0.0.43
+[0.0.44]: https://github.com/xishanp/Husk/releases/tag/v0.0.44

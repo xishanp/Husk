@@ -48,12 +48,21 @@ printf '%s\n' "$find_sym_src" | grep -Fq 'if st_shndx != 0 {' || {
     exit 1
 }
 
-# 0.0.43: identity registry cleanup must only unlink entries the kernel says
-# are gone. A live-but-EPERM PID and a reused PID must never be removed.
-ident_src=$(sed -n '/unsafe fn ident_prune/,/unsafe fn ident_sync/p' runtime/crates/path-shim/src/lib.rs)
-for needle in 'SYS_GETDENTS64' 'SYS_KILL_NR' 'r == -(3isize)' 'SYS_UNLINKAT'; do
+# 0.0.43/0.0.44: identity registry cleanup unlinks entries the kernel says are
+# gone, and 0.0.44 also treats a live PID whose /proc/<pid>/stat starttime no
+# longer matches the stored starttime as a reused PID (stale identity). A live
+# entry whose starttime cannot be read stays untouched.
+ident_src=$(sed -n '/unsafe fn ident_entry_starttime/,/unsafe fn ident_sync/p' runtime/crates/path-shim/src/lib.rs)
+for needle in 'proc_starttime' 'SYS_GETDENTS64' 'SYS_KILL_NR' 'r == -(3isize)' 'cur != started' 'SYS_UNLINKAT'; do
     printf '%s\n' "$ident_src" | grep -Fq "$needle" || {
         echo "runtime boundary test: ident_prune contract missing: $needle" >&2
+        exit 1
+    }
+done
+ident_pub_src=$(sed -n '/unsafe fn ident_publish/,/unsafe fn ident_entry_starttime/p' runtime/crates/path-shim/src/lib.rs)
+for needle in 'proc_starttime(me).unwrap_or(0)'; do
+    printf '%s\n' "$ident_pub_src" | grep -Fq "$needle" || {
+        echo "runtime boundary test: ident_publish starttime missing: $needle" >&2
         exit 1
     }
 done

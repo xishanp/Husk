@@ -19519,7 +19519,13 @@ unsafe fn ident_note(tag: u8, pid: CInt, a: i64, b: i64) {
 // single real uid every guest shares can write, so the fiction travels through
 // it instead:
 //
-//     <rootfs>/tmp/.nr-ident/<pid>   ->  "<uid> <gid>\n"
+//     <rootfs>/tmp/.nr-ident/<pid>   ->  "<uid> <gid> <starttime>\n"
+//
+// `starttime` is field 22 of `/proc/<pid>/stat` (clock ticks since boot).
+// It lets readers and the pruner tell the original process apart from an
+// unrelated process that reused the same PID. Files written by older
+// runtimes with only two fields stay readable; if the proc entry cannot be
+// read, keep the conservative answer and never delete on a guess.
 //
 // A process publishes on the first call that reports its identity; receivers
 // read that first and fall back to environ for the not-yet-published window.
@@ -19566,6 +19572,126 @@ unsafe fn ident_path(pid: CInt, out: &mut [u8; 512], dir_only: bool) -> Option<u
     Some(n)
 }
 
+/// Parse `<uid> <gid> [<starttime>]` from an identity-registry file. The third
+/// field is optional so files written before 0.0.44 (two fields) keep working;
+/// 0 means "unknown starttime".
+fn ident_fields(text: &[u8]) -> Option<(u32, u32, u64)> {
+    let mut vals = [0u64; 3];
+    let mut got = 0usize;
+    let mut i = 0usize;
+    while i < text.len() && got < 3 {
+        if text[i].is_ascii_digit() {
+            let mut n: u64 = 0;
+            while i < text.len() && text[i].is_ascii_digit() {
+                n = n.checked_mul(10)?.checked_add((text[i] - b'0') as u64)?;
+                i += 1;
+            }
+            if got < 2 && n > u32::MAX as u64 {
+                return None;
+            }
+            vals[got] = n;
+            got += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if got < 2 {
+        return None;
+    }
+    Some((vals[0] as u32, vals[1] as u32, vals[2]))
+}
+
+/// Field 22 (`starttime`, clock ticks since boot) of `/proc/<pid>/stat`.
+/// This is a raw host procfs read: the shim's own openat path is not used.
+/// None when the entry is unreadable (hidepid=2, another namespace, gone);
+/// callers must then keep their conservative behaviour instead of guessing.
+unsafe fn proc_starttime(pid: CInt) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut path = [0u8; 48];
+    let pre = b"/proc/";
+    path[..pre.len()].copy_from_slice(pre);
+    let mut n = pre.len();
+    let mut digits = [0u8; 10];
+    let mut k = 0usize;
+    let mut v = pid as u32;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        k += 1;
+        if v == 0 || k == digits.len() {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        path[n] = digits[k];
+        n += 1;
+    }
+    let suf = b"/stat";
+    path[n..n + suf.len()].copy_from_slice(suf);
+    n += suf.len();
+    path[n] = 0;
+    let fd = syscall4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        path.as_ptr() as usize,
+        (O_RDONLY0 | O_CLOEXEC) as usize,
+        0,
+    );
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    let r = syscall4(
+        SYS_READ,
+        fd as usize,
+        buf.as_mut_ptr() as usize,
+        buf.len(),
+        0,
+    );
+    let _ = syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+    if r <= 0 {
+        return None;
+    }
+    let text = &buf[..(r as usize).min(buf.len())];
+    // The comm field can contain spaces and parentheses; fields 3.. start after
+    // the last ')'. starttime is field 22, i.e. token 20 counted from there.
+    let end = text.iter().rposition(|c| *c == b')')?;
+    let mut i = end + 1;
+    let mut token = 0usize;
+    while i < text.len() {
+        while i < text.len() && (text[i] == b' ' || text[i] == b'\n') {
+            i += 1;
+        }
+        if i >= text.len() {
+            break;
+        }
+        let start = i;
+        while i < text.len() && text[i] != b' ' && text[i] != b'\n' {
+            i += 1;
+        }
+        token += 1;
+        if token == 20 {
+            if start == i {
+                return None;
+            }
+            let mut val: u64 = 0;
+            let mut j = start;
+            while j < i {
+                if !text[j].is_ascii_digit() {
+                    return None;
+                }
+                val = val.checked_mul(10)?.checked_add((text[j] - b'0') as u64)?;
+                j += 1;
+            }
+            return Some(val);
+        }
+    }
+    None
+}
+
 unsafe fn ident_publish(uid: u32, gid: u32) {
     let mut dir = [0u8; 512];
     if ident_path(1, &mut dir, true).is_none() {
@@ -19595,6 +19721,8 @@ unsafe fn ident_publish(uid: u32, gid: u32) {
     }
     let (ub, uk) = dec_buf(uid as i64);
     let (gb, gk) = dec_buf(gid as i64);
+    let started = proc_starttime(me).unwrap_or(0);
+    let (sb, sk) = dec_buf(started as i64);
     let _ = syscall4(
         SYS_WRITE,
         fd as usize,
@@ -19610,6 +19738,14 @@ unsafe fn ident_publish(uid: u32, gid: u32) {
         gb.len() - gk,
         0,
     );
+    let _ = syscall4(SYS_WRITE, fd as usize, b" ".as_ptr() as usize, 1, 0);
+    let _ = syscall4(
+        SYS_WRITE,
+        fd as usize,
+        sb.as_ptr().add(sk) as usize,
+        sb.len() - sk,
+        0,
+    );
     let _ = syscall4(SYS_WRITE, fd as usize, b"\n".as_ptr() as usize, 1, 0);
     rc::close(fd as CInt);
     // 每个进程只在身份变化时写一次，长期运行会让这个目录无限增长。周期性
@@ -19620,10 +19756,39 @@ unsafe fn ident_publish(uid: u32, gid: u32) {
     }
 }
 
-/// Remove stale `/tmp/.nr-ident/<pid>` entries for PIDs the kernel reports as
-/// gone. A numeric name that is still alive (or whose liveness check is
-/// denied) is never touched; `.` and `..` are skipped. No allocation: this is
-/// called from no_std shim code.
+/// Remove stale `/tmp/.nr-ident/<pid>` entries: PIDs the kernel reports as
+/// gone (`kill(pid, 0) == -ESRCH`) or live PIDs whose `/proc/<pid>/stat`
+/// starttime no longer matches the one stored in the entry (PID reuse). A live
+/// entry whose liveness or starttime cannot be verified is kept; `.` and `..`
+/// are skipped. No allocation: this is called from no_std shim code.
+unsafe fn ident_entry_starttime(dfd: CInt, name: *const u8) -> u64 {
+    let fd = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        name as usize,
+        (O_RDONLY0 | O_CLOEXEC) as usize,
+        0,
+    );
+    if fd < 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 64];
+    let r = syscall4(
+        SYS_READ,
+        fd as usize,
+        buf.as_mut_ptr() as usize,
+        buf.len(),
+        0,
+    );
+    let _ = syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+    if r <= 0 {
+        return 0;
+    }
+    ident_fields(&buf[..(r as usize).min(buf.len())])
+        .map(|v| v.2)
+        .unwrap_or(0)
+}
+
 unsafe fn ident_prune(dir: *const u8, me: CInt) {
     let dfd = syscall4(
         SYS_OPENAT,
@@ -19680,7 +19845,16 @@ unsafe fn ident_prune(dir: *const u8, me: CInt) {
             }
             if valid && pid > 0 && pid as CInt != me {
                 let r = syscall4(SYS_KILL_NR, pid as usize, 0, 0, 0);
-                if r == -(3isize) {
+                let mut stale = r == -(3isize);
+                if !stale {
+                    let started = ident_entry_starttime(dfd as CInt, name_ptr);
+                    if started != 0 {
+                        if let Some(cur) = proc_starttime(pid as CInt) {
+                            stale = cur != started;
+                        }
+                    }
+                }
+                if stale {
                     let _ = syscall4(SYS_UNLINKAT, dfd as usize, name_ptr as usize, 0, 0);
                 }
             }
@@ -19735,7 +19909,7 @@ unsafe fn ident_from_registry(pid: CInt) -> Option<(u32, u32)> {
     if fd < 0 {
         return None;
     }
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 64];
     let mut have = 0usize;
     while have < buf.len() {
         let r = syscall4(
@@ -19755,30 +19929,15 @@ unsafe fn ident_from_registry(pid: CInt) -> Option<(u32, u32)> {
         return None;
     }
     let text = &buf[..have];
-    let mut i = 0usize;
-    let mut vals = [0u32; 2];
-    let mut got = 0usize;
-    while i < text.len() && got < 2 {
-        if text[i].is_ascii_digit() {
-            let mut n: u64 = 0;
-            while i < text.len() && text[i].is_ascii_digit() {
-                n = n * 10 + (text[i] - b'0') as u64;
-                if n > u32::MAX as u64 {
-                    return None;
-                }
-                i += 1;
+    let (uid, gid, started) = ident_fields(text)?;
+    if started != 0 {
+        if let Some(cur) = proc_starttime(pid) {
+            if cur != started {
+                return None;
             }
-            vals[got] = n as u32;
-            got += 1;
-        } else {
-            i += 1;
         }
     }
-    if got == 2 {
-        Some((vals[0], vals[1]))
-    } else {
-        None
-    }
+    Some((uid, gid))
 }
 
 /// A guest process is one this runtime started: it carries `NR_ROOTFS`.

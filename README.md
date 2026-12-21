@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.43" src="https://img.shields.io/badge/version-0.0.43-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.44" src="https://img.shields.io/badge/version-0.0.44-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -304,7 +304,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库已发布 `0.0.43`（2026-12-21）。这一版修复加载器 `find_sym()` 未跳过 `SHN_UNDEF` 的符号解析问题，并给 `/tmp/.nr-ident/<pid>` 增加只删除已退出进程条目的安全清理；独立 `install-ldconfig.sh` 也补上了 `dpkg-divert`。0.0.42 的安装器修复与 0.0.41 的加载器改动继续保留。
+仓库已发布 `0.0.44`（2026-12-21）。这一版给 `/tmp/.nr-ident/<pid>` 增加 `pid + starttime` 校验：清理时同时识别已退出 PID 和 PID 复用后的过期身份，读取身份也拒绝 `starttime` 不匹配的旧条目；并关闭 0.0.43 的 UDS 误报遗留口径、写明 `/proc/net` socket 表为已知限制。0.0.43 的加载器符号解析修复与 0.0.42 的安装器修复继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 

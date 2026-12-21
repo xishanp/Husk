@@ -45,6 +45,11 @@ GOALS 为准，并改这份文件。
 0.0.40 没有重跑整套门禁 A（0.0.39 树的 38/38 仍是最新一次完整结果），验收口径见
 [`docs/RESULTS.md`](docs/RESULTS.md) §0.3。
 
+## 0.0.44（已发布 2026-12-21）
+
+- **身份登记 `pid + starttime` 校验**：`/tmp/.nr-ident/<pid>` 写入 `/proc/<pid>/stat` 第 22 字段；清理与读取时拒绝 PID 复用后的过期条目，`/proc/<pid>/stat` 不可读时保持保守行为。
+- **反馈口径收口**：UDS `bind()` EACCES 确认是 Android shell 域限制（不是 Husk）；`/proc/net` socket 表为空列为已知限制。
+
 ## 0.0.43（已发布 2026-12-21）
 
 - **加载器符号解析修复**：`find_sym()` 跳过 `SHN_UNDEF`，继续沿 GNU hash 链查找；修掉 Node/libuv 在 `node -e` 场景下挂住、CPU 100% 的问题。
