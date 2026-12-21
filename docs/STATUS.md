@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-21（CST）· 对应 `0.0.44`（ident pid+starttime 校验 + 反馈口径收口）
+最后核验：2026-12-21（CST）· 对应 `0.0.45`（会话级服务监督器 + 入口/升级）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
@@ -69,6 +69,7 @@ socket”两件事上，不是硬件坏了：
 | PTY、信号、进程视图 | 已验证 | 门禁 A 覆盖身份、管道、子 shell、进程可见性和 SIGSYS |
 | apt / dpkg | 已验证 | dpkg 记录完整；离线树没有 apt index，在线安装需先 `apt-get update` |
 | 用户与组管理 | 已验证 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
+| 会话服务监督 | 主机门禁通过；真机待补 | `husk-init` 支持依赖/就绪/健康探针、进程组回收、重启配额、日志轮转、单实例锁和状态快照；本轮 ADB 不可见，`12-supervisor.sh` 未在设备上执行 |
 | 中文默认值 | 已验证 | 未显式设置 locale 时默认 `zh_CN.UTF-8`；显式英文值保留 |
 | GPU 默认值 | 已验证 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 设置；天玑 universal 新驱动默认，只有权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES` |
 | 桌面会话（WD） | 两芯片已验证 | GNOME 46 + mutter 以 WD 后端在两条参考机上跑桌面：Adreno 825 2362×1080、动效在 GPU 上；Mali-G77 2400×1080、60.69 fps、连续 30 分钟、Xwayland 与输入/剪贴板正常（HuskWD evidence 378–380）。见 §5.2b |

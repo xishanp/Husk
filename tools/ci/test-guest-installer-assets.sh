@@ -47,6 +47,17 @@ grep -Fq '/usr/sbin/husk-ldconfig' "$installer" || {
     echo "guest installer assets: wrapper does not target husk-ldconfig" >&2
     exit 1
 }
+grep -Fq 'husk-init' "$installer" && \
+grep -Fq 'guest-config/services.conf.example' "$installer" && \
+grep -Fq 'kept existing /etc/husk/services.conf' "$installer" && \
+grep -Fq 'husk-session-init.sh' "$installer" || {
+    echo "guest installer assets: session supervisor install/upgrade path is missing" >&2
+    exit 1
+}
+grep -Fq '"$_up_dest"|"$_up_dest"/*|"$HERE/libld.so"|"$_up_out/libld.so"|*/husk/libld.so' "$installer" || {
+    echo "guest installer assets: live-upgrade guard misses a running tree" >&2
+    exit 1
+}
 
 standalone=tools/guest-config/install-ldconfig.sh
 grep -Fq 'dpkg-divert --local --no-rename' "$standalone" || {
@@ -58,4 +69,4 @@ grep -Fq 'NR_ROOTFS=' "$standalone" || {
     exit 1
 }
 
-echo "guest installer assets: PASS (VA hash + ldconfig diversion + standalone diversion)"
+echo "guest installer assets: PASS (VA hash + ldconfig diversion + supervisor upgrade path)"

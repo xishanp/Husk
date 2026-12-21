@@ -7,6 +7,28 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.45] - 2026-12-21
+
+这一版把会话级服务监督器补成可配置的完整实现：依赖排序与就绪/健康探针、进程组回收、重启配额与退避、日志轮转、停机超时、单实例锁和状态快照。它是 app 域内的 subreaper，不是 PID 1。
+
+### 变更
+
+- **`husk-init` 扩为完整的会话监督器。** 支持最多 16 个服务、每个 32 个参数；`always` / `on-failure` / `once` 策略；`after=` 依赖（重名、未知依赖和环直接拒绝）；`ready=path:` + `ready_timeout=`；`health=path:` + `health_timeout=`；每服务 `stop_timeout=`、`restart_limit=` / `restart_window=`、`log_max=` 日志轮转。每个服务进入独立进程组并使用 `PR_SET_PDEATHSIG`，监督器用 `PR_SET_CHILD_SUBREAPER` 作为唯一回收点；停机按依赖逆序 `SIGTERM -> SIGKILL`。
+- **状态与入口。** `$NR_ROOTFS/run/husk/init.pid` 提供单实例锁，`run/husk/init.status` 原子写入状态快照，`SIGUSR1` 强制刷新；新增 `husk-session-init.sh` 作为官方会话入口，准备目录后直接 exec 静态监督器。
+- **安装与升级。** `install-husk.sh` 把 `husk-init` 装到 guest `/usr/bin/husk-init`，把 `husk-session-init.sh` 放到 rootfs 父目录；已有 `/etc/husk/services.conf` 保留不动，首次安装才写 `guest-config/services.conf.example` 模板。`--upgrade` 的 live-session 检查补齐直接运行在 rootfs 内的进程路径，避免覆盖正在使用的运行时。
+- **发行包。** 打包 `husk-init`、`husk-session-init.sh` 与 `guest-config/services.conf.example`；边界审计和安装器资产测试同步要求这些文件。
+
+### 验证
+
+- `cargo fmt --all --check --manifest-path runtime/Cargo.toml` 通过；`tools/guest-config/build-init.sh` 成功构建 `aarch64` 静态 `husk-init`（64,480 B）。
+- `tools/ci/check-shell.sh`（160 个脚本）、`tools/ci/test-runtime-boundary.sh`、`tools/ci/test-guest-installer-assets.sh`、`tools/ci/check-fork-safety.sh`、`tools/ci/audit-runtime-package.sh` 通过。
+- `tools/device-tests/12-supervisor.sh` 扩到覆盖基础策略、单实例、进程组回收、依赖 / 就绪 / 日志轮转、就绪超时 / 重启配额 / 健康失败；本轮 `adb devices` 为空（USB 能看到 RMX3357，但 adb 未列出设备），真机矩阵尚未执行，不能记为通过。
+
+### 未验证 / 待补
+
+- 真机运行 `tools/device-tests/12-supervisor.sh`：需要设备解锁并允许 USB 调试，等 ADB 可见后补跑。
+- `husk-init` 是会话级监督器，不是 PID 1；它只管理自己启动的 guest 进程子树，不管理 Android 系统服务。
+
 ## [0.0.44] - 2026-12-21
 
 这一版收口 0.0.43 的真机反馈：身份登记表改为按 `pid + starttime` 校验，关闭 UDS 误报的遗留口径，并把 `/proc/net` socket 表为空写成明确的已知限制。
@@ -2143,3 +2165,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.38]: https://github.com/xishanp/Husk/releases/tag/v0.0.38
 [0.0.43]: https://github.com/xishanp/Husk/releases/tag/v0.0.43
 [0.0.44]: https://github.com/xishanp/Husk/releases/tag/v0.0.44
+[0.0.45]: https://github.com/xishanp/Husk/releases/tag/v0.0.45

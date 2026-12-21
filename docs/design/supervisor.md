@@ -1,81 +1,86 @@
-# 服务监督器（container 式 init）
+# 会话服务监督器（`husk-init`）
 
-> 目标：guest 里的东西能"开机自启、挂了自动拉起、长久驻留"，并且停的时候不留僵尸。
-> 前提：不 root、不解 BL、不开虚拟化、零 ptrace。设备 RMX3357 / 4.19.191 / `untrusted_app`。
-> 实现：`runtime/crates/husk-init`（`husk-init`），构建 `tools/guest-config/build-init.sh`。
+> 目标：让 guest 会话里的服务能按依赖启动、崩溃重启、健康检查、带配额退避地长驻，并在停机时按顺序回收整棵子进程树。
+> 前提：不 root、不解 BL、不开虚拟化、零 ptrace。参考设备 RMX3357 / 4.19.191 / `untrusted_app`。
+> 实现：`runtime/crates/husk-init`；构建：`tools/guest-config/build-init.sh`；入口：`tools/guest/husk-session-init.sh`。
 
 ## 0. 先看前人（开工门禁）
 
 | 仓库 | 读到的可复用点 | 不采用的理由 |
 |---|---|---|
-| `containers/youki`（A 级，见 `husk-notes/prior-art/container-and-page-size-prior-art.md`） | 生命周期分层：init 进程与 main 进程分家、子进程回收集中在 init 侧、"先 TERM、等、再 KILL"的停机顺序 | 它依赖真 PID namespace + cgroup；我们没有。**源码级深读仍未做**，本模块只借了分层与停机顺序，记在这里以免被当成已读完 |
-| `ravindu644/Droidspaces-OSS`（A 级，只读需求） | 能力面清单：真 PID 1、容器开机自启、服务长期驻留、日志落地 | 需 root + 定制内核，实现不采用 |
-| `containers/crun`（B 级） | 无 cgroup 时哪些回收责任必须落在运行时自己身上 | 同上，作用在特权侧 |
+| `containers/youki` | 生命周期分层、init 与 main 分家、“先 TERM、等、再 KILL”的停机顺序 | 依赖真正 PID namespace + cgroup；我们没有。源码级深读仍未做，本模块只借分层与停机顺序 |
+| `ravindu644/Droidspaces-OSS` | 能力面清单：真 PID 1、容器开机自启、服务长期驻留、日志落地 | 需 root + 定制内核，实现不采用 |
+| `containers/crun` | 无 cgroup 时回收责任必须落在运行时自己身上 | 作用在特权侧 |
 
 参考代码不进 Husk 仓库，笔记在 `husk-notes/prior-art/`。
 
 ## 1. 为什么不是 PID 1
 
-PID 1 需要 PID namespace，而 PID namespace 需要 `CAP_SYS_ADMIN`/`unshare(CLONE_NEWPID)`，
-本域拿不到。所以 `husk-init` **不是 PID 1**，它是：
+PID namespace 需要 `CAP_SYS_ADMIN` / `unshare(CLONE_NEWPID)`，app 域拿不到。`husk-init` 是普通 app 子进程：
 
-* 一个普通进程（app 的子进程），
-* `prctl(PR_SET_CHILD_SUBREAPER, 1)` 之后成为"子收割者"：它启动的服务死掉后，服务留下的
-  孤儿（比如 `bash` 死掉后仍在跑的 `sleep`）会被重新挂到它下面，由它 `wait4` 回收。
+- 调用 `prctl(PR_SET_CHILD_SUBREAPER, 1)`，成为它自己子树的 subreaper；
+- 服务死亡留下的孤儿（例如 `bash` 退出后消失的 `sleep`）会被内核重新挂到它下面，由它 `wait4(-1, WNOHANG)` 回收；
+- 每个服务是一个独立进程组，服务主进程退出、就绪/健康超时或整体停机时按组清理。
 
-这就是"零僵尸"的实际机制 —— 与 proot 不同（proot 没有子收割者，孤儿挂到 app 上由 app 收）。
+这保证的是**零僵尸、无遗留服务子进程**，不是 Android 系统级 init，也不管理系统进程。要求 `getpid()==1` 的 systemd 或 `--system` 服务不适用。
 
 ## 2. 为什么是 freestanding 静态二进制
 
-* 停机时容器正在被拆，监督器不能在那一刻依赖 loader / shim / glibc 的存活；
-* 它按**宿主路径**工作（自己拼 `$NR_ROOTFS/...`），不需要路径改写；
-* 没有 libc 就没有 `__write_nocancel` 之类的隐藏调用面，行为就是那几个 syscall。
-* 代价：没有 `std`，`memcpy/memset/memcmp/bcmp` 自带，栈上没有分配器（全静态缓冲）。
-
-`-z max-page-size=65536`，所以同一个二进制在 4K / 16K / 64K 页设备上都是合法映射（evidence 122）。
+- 停机时容器正在被拆，监督器不能依赖 loader / shim / glibc 的存活；
+- 它按宿主路径工作（自己拼 `$NR_ROOTFS/...`），不需要路径改写；
+- 没有 libc 就没有多余的动态依赖；只使用少量 raw syscall；
+- 链接使用 `-z max-page-size=65536`，静态同余覆盖 4K / 16K / 64K 页设备（真机 16K/64K 运行仍是 UNKNOWN，见 `docs/STATUS.md`）。
 
 ## 3. 配置
 
-`$NR_ROOTFS/etc/husk/services.conf`，一行一个服务：
+配置路径固定为 `$NR_ROOTFS/etc/husk/services.conf`。一行一个服务：
 
 ```text
-# name   policy      program and arguments
-ticker   always      /usr/bin/bash /tmp/ticker.sh
-once     once        /usr/bin/bash /tmp/quick.sh
-failure  on-failure  /usr/bin/bash /tmp/boom.sh
+# name   policy       [options...] program [args...]
+dbus     always       ready=path:/run/dbus/system_bus_socket /usr/bin/dbus-daemon --nofork
+shell    always       after=dbus ready_timeout=20 /usr/bin/gnome-shell ...
+oneshot  once         /usr/bin/true
 ```
 
-* `policy`：`always` 无论如何都重启；`on-failure` 只在非 0 退出/被信号杀时重启；
-  `once` 跑完就不管。
-* 程序路径是**guest 绝对路径**，监督器自己加 `$NR_ROOTFS` 前缀。
-* 参数按空白切分，**不支持引号**（要引号就把逻辑写进脚本）。
-* 上限：8 个服务、每个最多 16 个参数、名字 39 字节。
+- `name` 最长 39 字节；最多 16 个服务；每个服务最多 32 个参数。
+- `policy`：`always` 无论退出状态都重启；`on-failure` 仅在非 0 退出或被杀时重启；`once` 不重启。
+- `after=a,b`：只在列出的服务达到 `running` / `done` / `failed`（不是 pending/starting/backoff）后才启动。重名、未知依赖和环在启动前拒绝（退出码 6）。
+- `ready=path:/guest/path` + `ready_timeout=SEC`：服务启动后保持 `starting`，路径存在才转 `running`；超过超时（默认 15 秒）杀进程组并计为失败。
+- `health=path:/guest/path` + `health_timeout=SEC`：`running` 时路径消失超过超时（默认 3 秒）杀进程组并计为失败。
+- `stop_timeout=SEC`（默认 5 秒）：停机时 `SIGTERM` 后等待的秒数，超时 `SIGKILL`。
+- `restart_limit=N` + `restart_window=SEC`（默认窗口 60 秒）：窗口内最多重启 N 次；`0` 表示不限。重启退避从 1 秒翻倍到 30 秒，服务连续运行满 10 秒后退避复位。
+- `log_max=BYTES`：每次拉起服务前，若 `<name>.log` 已达到该大小，轮转为 `<name>.log.1`（单个后备文件）。`0` 表示不轮转。
+- 参数按空白切分，**不支持引号**；复杂命令请写进 guest 脚本再启动脚本。
 
-## 4. 行为
+模板在 `tools/guest-config/services.conf.example`。安装器只在 `$ROOTFS/etc/husk/services.conf` 不存在时复制它，已有配置永不覆盖。
 
-* **启动**：全部立刻启动；子进程 `chdir($NR_ROOTFS)`，stdout/stderr 追加到
-  `$NR_ROOTFS/var/log/husk/<name>.log`。
-* **重启退避**：1s 起，连续失败翻倍到 30s；服务活过 10s 后退避复位为 1s。
-* **回收**：每 200ms `wait4(-1, WNOHANG)` 一次，任何归到它名下的进程都被回收。
-* **信号**：SIGTERM/SIGINT/SIGQUIT/SIGCHLD 被阻塞后走 `signalfd` + `ppoll`（无信号处理函数，
-  没有 async-signal-safety 问题）。收到 TERM/INT/QUIT → 给所有服务发 SIGTERM，
-  等它们退出（最多 5s，全退就提前结束），仍未退的 SIGKILL。
-* **环境**：子进程继承监督器的环境，但 `PATH`/`HOME` 被替换成容器值
-  （`/usr/local/sbin:...:/bin`、`/root`）——否则从 app 继承来的 Android PATH 会让
-  guest 里的 `sleep` 都找不到（这是实测踩到的）。
-* **信号屏蔽不继承**：子进程在 exec 前把信号掩码清空；否则会继承监督器为 signalfd 阻塞的
-  TERM，于是"发 SIGTERM 却杀不掉服务"（也是实测踩到的，见 evidence 120）。
+## 4. 启动、状态和停机
 
-## 5. 已知限制（写清楚）
+- **启动顺序**：按 `after=` 做 Kahn 拓扑排序；没有依赖的服务按配置顺序启动。
+- **进程环境**：子进程到 `$NR_ROOTFS` 下 `chdir`，stdout/stderr 追加到 `$NR_ROOTFS/var/log/husk/<name>.log`；`PATH` / `HOME` 被替换成 guest 值。`NR_ROOTFS`、`NR_LD`、`NR_LIBRARY_PATH` 和调用者环境保留（但 `PATH`、`HOME` 会被覆盖）。未提供 `NR_LIBRARY_PATH` 时监督器自行拼 guest 库路径并读取 `/etc/ld.so.husk-path`。
+- **回收**：主循环每 200ms 轮询 signalfd，并用 `wait4(-1, WNOHANG)` 回收所有归到 subreaper 名下的子进程；未匹配到配置服务的子进程也会被回收。
+- **单实例**：`$NR_ROOTFS/run/husk/init.pid` 使用 `O_CREAT|O_EXCL` 取得，并在退出时删除；已有存活 PID 时第二个实例退出 75。
+- **状态快照**：`$NR_ROOTFS/run/husk/init.status` 以“写临时文件 + rename”原子更新，字段为 `pid`、`services` 和每个服务的 `state/pid/restarts/exits/last`。
+- **信号**：SIGTERM / SIGINT / SIGQUIT 触发优雅停机；SIGUSR1 强制刷新状态快照；SIGCHLD 唤醒回收。
+- **停机顺序**：按依赖逆序逐个停止服务：先 `SIGTERM` 整个进程组，等待 `stop_timeout`，再 `SIGKILL`，并等进程组消失；最后清掉 pidfile 并输出 `done`。
 
-* 不是 PID 1：要求 `getpid()==1` 的程序（systemd、`--system` 模式的服务）不适用。
-* 无依赖排序、无就绪探针、无 cgroup 资源限制。
-* 日志不轮转。
-* 没有开机自启的"官方挂点"：谁在 app 启动时拉起 `husk-init` 属于 2.0 集成的一部分，
-  当前由测试/会话手动启动。
+## 5. 入口与安装
+
+`tools/guest/husk-session-init.sh <rootfs>` 是官方入口。它只做三件事：检查 `libld.so`、`usr/bin/husk-init` 和 `etc/husk/services.conf`；创建 `run/husk`、`var/log/husk`；导出 `NR_ROOTFS` / `NR_LD` 后 `exec "$ROOTFS/usr/bin/husk-init"`。它不会额外起一个不在服务表里的 `husk-logd`，需要 `/dev/log` 时把 logd 写进 `services.conf` 或由调用方管理。
+
+`tools/guest/install-husk.sh` 在首次安装和 `--upgrade` 路径都会：
+
+- 复制 `husk-init` 到 `$DEST/usr/bin/husk-init`（755）；
+- 复制 `husk-session-init.sh` 到 rootfs 父目录（755）；
+- 仅当 `$DEST/etc/husk/services.conf` 不存在时安装 `guest-config/services.conf.example`；
+- 检测并拒绝（退出 75）覆盖正在使用这棵树的会话，`--upgrade` 成功时保留 `/home`、dpkg 状态和已有配置。
 
 ## 6. 验收
 
-`tools/device-tests/12-supervisor.sh`（8 项，全通过）：服务真的在跑、`once` 不重启、
-`on-failure` 重启、`kill -9` 后被拉起、SIGTERM 半秒内停、无残留进程、无僵尸。
-原始输出见 `docs/design/evidence/120-supervisor-20261123.md`。
+`tools/device-tests/12-supervisor.sh` 覆盖三类场景：
+
+- A：服务运行、`once` 恰好一次、`on-failure` 失败记录、状态快照、单实例退出 75、`kill -9` 后重启、后台子进程随进程组清理、pidfile 删除、无残留进程、无僵尸。
+- B：`after=` + `ready=path:` 的启动顺序、两个依赖服务进入 `running`、`log_max` 触发 `.log.1`。
+- C：`ready_timeout` 杀未就绪服务、`restart_limit` 停止循环重启、失败状态落盘、`health=path:` 消失触发不健康、最终 pidfile 清理和零僵尸。
+
+本轮 0.0.45 主机门禁（fmt、静态构建、脚本语法、边界/安装器/包审计）通过；真机测试矩阵需在 ADB 可见且授权后运行，执行结果应另写 `docs/design/evidence/` 记录。没有真机输出时，不得把它写成“真机通过”。

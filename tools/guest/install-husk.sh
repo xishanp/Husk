@@ -68,11 +68,15 @@ fi
 # and half the new one; the observed symptom is gnome-shell dying with 139.
 # Refuse by default and say how to proceed.
 if [ "$UPGRADE" = yes ] && [ -z "${HUSK_ALLOW_LIVE_UPGRADE:-}" ]; then
+    # $DEST is canonicalised later; resolve it here too because /proc/<pid>/exe
+    # always reports a canonical path and a relative --dest would never match.
+    _up_dest=$(cd "$DEST" 2>/dev/null && pwd -P) || _up_dest=$DEST
+    _up_out=$(dirname "$_up_dest")
     _busy=
     for _e in /proc/[0-9]*/exe; do
         _t=$(ls -l "$_e" 2>/dev/null | sed 's/.* -> //') || continue
         case "$_t" in
-            "$DEST/../.."*|"$HERE/libld.so"|*/husk/libld.so) _busy=$_e ;;
+            "$_up_dest"|"$_up_dest"/*|"$HERE/libld.so"|"$_up_out/libld.so"|*/husk/libld.so) _busy=$_e ;;
         esac
         [ -n "$_busy" ] && break
     done
@@ -1234,6 +1238,25 @@ if [ -f "$HERE/husk-logd" ]; then
 else
     echo "install-husk: husk-logd missing; guest syslog and /dev/log will be absent" >&2
 fi
+if [ -f "$HERE/husk-init" ]; then
+    mkdir -p "$DEST/usr/bin" "$DEST/etc/husk" "$DEST/run/husk" "$DEST/var/log/husk"
+    cp "$HERE/husk-init" "$DEST/usr/bin/husk-init"
+    chmod 755 "$DEST/usr/bin/husk-init"
+    if [ ! -f "$DEST/etc/husk/services.conf" ]; then
+        if [ -f "$HERE/guest-config/services.conf.example" ]; then
+            cp "$HERE/guest-config/services.conf.example" "$DEST/etc/husk/services.conf"
+            echo "   installed usr/bin/husk-init + /etc/husk/services.conf template"
+        else
+            : > "$DEST/etc/husk/services.conf"
+            echo "   installed usr/bin/husk-init (empty services.conf)" >&2
+        fi
+    else
+        echo "   installed usr/bin/husk-init (kept existing /etc/husk/services.conf)"
+    fi
+else
+    echo "install-husk: husk-init missing; session services cannot be supervised" >&2
+    exit 80
+fi
 
 if [ -x "$HSBIN/husk-usermgr" ]; then
     for c in useradd groupadd usermod userdel groupdel chpasswd passwd chfn chsh; do
@@ -1467,6 +1490,10 @@ else
 fi
 # husk-desktop.sh 是"起一个可用桌面会话"的单一入口（evidence 200）：清残留、清安全模式
 # 标记、起双总线、起 shell、自检。放在 rootfs 旁边，和 husk-session.sh 同级。
+if [ "$HERE/husk-session-init.sh" != "$OUT/husk-session-init.sh" ]; then
+    cp "$HERE/husk-session-init.sh" "$OUT/husk-session-init.sh"
+fi
+chmod 755 "$OUT/husk-session-init.sh"
 if [ "$HERE/husk-desktop.sh" != "$OUT/husk-desktop.sh" ]; then
     cp "$HERE/husk-desktop.sh" "$OUT/husk-desktop.sh"
 fi

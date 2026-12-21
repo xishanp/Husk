@@ -381,17 +381,19 @@ dist: preloads
 	@test -f tools/loader/libc-nop.so.6 || { echo "guest libc artifact was not produced" >&2; exit 1; }
 	sh tools/guest-config/build-guest-tools.sh
 	sh tools/guest-config/build-logd.sh
+	sh tools/guest-config/build-init.sh
 	@mkdir -p dist
 	cp tools/loader/ld-embedded.so dist/libld.so
 	@chmod 755 dist/libld.so   # tar keeps the mode; a 644 loader is "not executable"
 	cp $(PROFILE_DIR)/husk-ldconfig $(PROFILE_DIR)/husk-usermgr \
 	   $(PROFILE_DIR)/husk-su $(PROFILE_DIR)/husk-symlinks \
 	   $(PROFILE_DIR)/husk-window-wait $(PROFILE_DIR)/husk-logd \
+	   $(PROFILE_DIR)/husk-init \
 	   $(PROFILE_DIR)/audio-setup $(PROFILE_DIR)/audio-relay \
 	   $(PROFILE_DIR)/audio-capture $(PROFILE_DIR)/audio-probe dist/
 	cp tools/loader/libc-nop.so.6 dist/libc.so.6   # the artifact `make libc-patch` refreshed
 	cp tools/guest/install-husk.sh tools/guest/husk-session.sh \
-	   tools/guest/husk-desktop.sh tools/guest/husk-ding-fallback.sh \
+	   tools/guest/husk-session-init.sh tools/guest/husk-desktop.sh tools/guest/husk-ding-fallback.sh \
 	   tools/guest/husk-wallpaper-fit.sh tools/guest/husk-system-services.sh \
 	   tools/guest/husk-media-session.sh dist/
 	@mkdir -p dist/guest dist/guest/gstreamer-1.0 dist/guest-config
@@ -418,7 +420,7 @@ dist: preloads
 	   tools/guest-config/provision-accounts.sh tools/guest-config/guest-accounts.txt \
 	   tools/guest-config/net.hadess.SensorProxy.policy \
 	   tools/guest-config/60-husk-sensor-proxy.rules \
-	   tools/guest-config/mksys-net.sh dist/guest-config/
+	   tools/guest-config/mksys-net.sh tools/guest-config/services.conf.example dist/guest-config/
 	@mkdir -p dist/vendor/panvk dist/vendor/pipewire/src/gst dist/vendor/turnip
 	cp -R vendor/panvk/fristonerr-1.2.0-mali-g77 dist/vendor/panvk/
 	cp -R vendor/panvk/zenithblue-26.3.1-universal dist/vendor/panvk/
@@ -447,8 +449,8 @@ dist: preloads
 	fi
 	COPYFILE_DISABLE=1 tar czf dist/husk-arm64.tar.gz -C dist \
 	    libld.so libc.so.6 husk-ldconfig husk-usermgr husk-su husk-symlinks \
-	    husk-window-wait husk-logd audio-setup audio-relay audio-capture audio-probe \
-	    guest guest-config vendor install-husk.sh husk-session.sh husk-desktop.sh \
+	    husk-window-wait husk-logd husk-init audio-setup audio-relay audio-capture audio-probe \
+	    guest guest-config vendor install-husk.sh husk-session.sh husk-session-init.sh husk-desktop.sh \
 	    husk-ding-fallback.sh husk-wallpaper-fit.sh husk-system-services.sh \
 	    husk-media-session.sh \
 	    husk-lang-zh.tar.gz VERSION RUNTIME-IDENTITY
@@ -469,8 +471,14 @@ dist: preloads
 	    { echo "dist: bundle is missing guest-config/husk-gpu-defaults.sh" >&2; exit 1; }
 	@tar tzf dist/husk-arm64.tar.gz | grep -qx 'husk-logd' || \
 	    { echo "dist: bundle is missing husk-logd; /dev/log and syslog would be absent" >&2; exit 1; }
+	@tar tzf dist/husk-arm64.tar.gz | grep -qx 'husk-init' || \
+	    { echo "dist: bundle is missing husk-init; session services cannot be supervised" >&2; exit 1; }
+	@tar tzf dist/husk-arm64.tar.gz | grep -qx 'husk-session-init.sh' || \
+	    { echo "dist: bundle is missing husk-session-init.sh" >&2; exit 1; }
 	@tar tzf dist/husk-arm64.tar.gz | grep -qx 'guest-config/mksys-net.sh' || \
 	    { echo "dist: bundle is missing guest-config/mksys-net.sh; /sys/class/net would be absent" >&2; exit 1; }
+	@tar tzf dist/husk-arm64.tar.gz | grep -qx 'guest-config/services.conf.example' || \
+	    { echo "dist: bundle is missing guest-config/services.conf.example; supervisor config template is unavailable" >&2; exit 1; }
 # 少了 locale 默认值，装出来的树不会报错，只是桌面回到英文界面、中文按日文字形渲染。
 	@tar tzf dist/husk-arm64.tar.gz | grep -qx 'guest-config/husk-locale.sh' || \
 	    { echo "dist: bundle is missing guest-config/husk-locale.sh" >&2; exit 1; }
@@ -523,14 +531,14 @@ dist: preloads
 	done
 # 0.0.6 补的三条断言：这几个文件少了不会报错，只会让装出来的树缺一件东西
 # （husk-session.sh 的 `[ -x ... ]` 判假、pulse 客户端静默丢掉 enable-shm=no）。
-	@for f in husk-desktop.sh husk-media-session.sh husk-ding-fallback.sh husk-wallpaper-fit.sh \
+	@for f in husk-session-init.sh husk-desktop.sh husk-media-session.sh husk-ding-fallback.sh husk-wallpaper-fit.sh \
 	          husk-window-wait guest/wallpaper-scale guest-config/pulse-client-no-shm.conf; do \
 	    tar tzf dist/husk-arm64.tar.gz | grep -qx "$$f" || \
 	        { echo "dist: bundle is missing $$f" >&2; exit 1; }; \
 	done
 	@rm -f dist/libld.so dist/libc.so.6 dist/husk-ldconfig dist/husk-usermgr \
-	    dist/husk-su dist/husk-symlinks dist/husk-window-wait dist/husk-logd dist/install-husk.sh dist/husk-session.sh \
-	    dist/husk-desktop.sh dist/husk-media-session.sh dist/husk-ding-fallback.sh dist/husk-wallpaper-fit.sh \
+	    dist/husk-su dist/husk-symlinks dist/husk-window-wait dist/husk-logd dist/husk-init dist/install-husk.sh dist/husk-session.sh \
+	    dist/husk-session-init.sh dist/husk-desktop.sh dist/husk-media-session.sh dist/husk-ding-fallback.sh dist/husk-wallpaper-fit.sh \
 	    dist/husk-system-services.sh \
 	    dist/husk-lang-zh.tar.gz dist/VERSION
 	@rm -rf dist/guest dist/guest-config dist/vendor

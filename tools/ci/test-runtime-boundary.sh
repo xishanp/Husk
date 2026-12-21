@@ -10,9 +10,9 @@ root="$tmp/root"
 mkdir -p "$root/guest-config" \
     "$root/vendor/panvk/zenithblue-26.3.1-universal"
 for f in libld.so libc.so.6 husk-ldconfig husk-usermgr husk-su husk-symlinks \
-         husk-logd audio-setup audio-relay audio-capture audio-probe \
-         install-husk.sh husk-session.sh guest-config/husk-gpu-defaults.sh \
-         guest-config/mksys-net.sh \
+         husk-logd husk-init audio-setup audio-relay audio-capture audio-probe \
+         install-husk.sh husk-session.sh husk-session-init.sh guest-config/husk-gpu-defaults.sh \
+         guest-config/mksys-net.sh guest-config/services.conf.example \
          vendor/panvk/zenithblue-26.3.1-universal/PROVENANCE.md \
          vendor/panvk/zenithblue-26.3.1-universal/libvulkan_panfrost_newgen.so.gz \
          vendor/panvk/zenithblue-26.3.1-universal/husk-gpu-probe; do

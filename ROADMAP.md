@@ -45,6 +45,12 @@ GOALS 为准，并改这份文件。
 0.0.40 没有重跑整套门禁 A（0.0.39 树的 38/38 仍是最新一次完整结果），验收口径见
 [`docs/RESULTS.md`](docs/RESULTS.md) §0.3。
 
+## 0.0.45（已发布 2026-12-21）
+
+- **会话级服务监督器完整化**：`husk-init` 支持 16 个服务、32 个参数、依赖排序与就绪/健康路径探针，按策略重启并带退避、窗口配额和日志轮转；每个服务独立进程组，停机按依赖逆序回收，单实例 pidfile 与 `init.status` 快照可观察。
+- **官方入口与升级**：新增 `husk-session-init.sh`；`install-husk.sh` 同步安装 `husk-init`、入口和模板配置，升级保留已有 `services.conf`，并在覆盖前识别运行中的 rootfs 进程。
+- 仍不是 PID 1：只管理会话自己的进程子树，不绕过 Android app 域能力边界。
+
 ## 0.0.44（已发布 2026-12-21）
 
 - **身份登记 `pid + starttime` 校验**：`/tmp/.nr-ident/<pid>` 写入 `/proc/<pid>/stat` 第 22 字段；清理与读取时拒绝 PID 复用后的过期条目，`/proc/<pid>/stat` 不可读时保持保守行为。
