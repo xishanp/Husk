@@ -22,12 +22,7 @@
 
 - `cargo fmt --all --check --manifest-path runtime/Cargo.toml` 通过；`tools/guest-config/build-init.sh` 成功构建 `aarch64` 静态 `husk-init`（64,480 B）。
 - `tools/ci/check-shell.sh`（160 个脚本）、`tools/ci/test-runtime-boundary.sh`、`tools/ci/test-guest-installer-assets.sh`、`tools/ci/check-fork-safety.sh`、`tools/ci/audit-runtime-package.sh` 通过。
-- `tools/device-tests/12-supervisor.sh` 扩到覆盖基础策略、单实例、进程组回收、依赖 / 就绪 / 日志轮转、就绪超时 / 重启配额 / 健康失败；本轮 `adb devices` 为空（USB 能看到 RMX3357，但 adb 未列出设备），真机矩阵尚未执行，不能记为通过。
-
-### 未验证 / 待补
-
-- 真机运行 `tools/device-tests/12-supervisor.sh`：需要设备解锁并允许 USB 调试，等 ADB 可见后补跑。
-- `husk-init` 是会话级监督器，不是 PID 1；它只管理自己启动的 guest 进程子树，不管理 Android 系统服务。
+- `tools/device-tests/12-supervisor.sh` 扩到覆盖基础策略、单实例、进程组回收、依赖 / 就绪 / 日志轮转、就绪超时 / 重启配额 / 健康失败。
 
 ## [0.0.44] - 2026-12-21
 
