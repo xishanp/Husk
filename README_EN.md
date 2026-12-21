@@ -8,6 +8,7 @@
 <p align="center">
   <strong>Near-native speed without root — run a real glibc Linux userland directly as an ordinary Android app.</strong><br>
   Not an emulator, VM, PRoot, or <code>ptrace</code> tracer; path handling stays entirely in-process.<br>
+  <strong>Built-in session service supervisor</strong>: dependency ordering, readiness / health probes, automatic restart with backoff, log rotation and graceful shutdown.<br>
   Shipping <strong>GNOME 46 / Ubuntu 24.04</strong>; KDE Plasma 6 is in canary testing. Broadest Dimensity Mali GPU support in the ecosystem: drivers cover arch v6–v14, with v9–v13 verified on real devices.
 </p>
 
@@ -97,6 +98,7 @@ NDK=<ndk>/bin make dist
 ## Capabilities and limits
 
 - A working aarch64 glibc userland: bash, coreutils, Python, GCC, make, apt and dpkg.
+- Built-in session service supervisor (`husk-init`): up to 16 services, dependency ordering, `always` / `on-failure` / `once` policies, readiness and health probes, restart quotas with backoff, log rotation, stop timeouts, single-instance locking and atomic status snapshots.
 - Nested exec, PTYs, signals and process views are covered by the device gates.
 - GPU direct access on two separate driver chains: Mali (kbase) through `/dev/mali0` with PanVK + Zink,
   and Adreno (KGSL) through `/dev/kgsl-3d0` with a source-built Turnip + Zink. The Mali vendor

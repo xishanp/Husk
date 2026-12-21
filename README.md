@@ -8,6 +8,7 @@
 <p align="center">
   <strong>无 root，也能接近原生效率 —— 让真实的 glibc Linux 用户态作为普通 Android 应用直接运行。</strong><br>
   不是模拟器、不是虚拟机、不是 PRoot，也无 <code>ptrace</code> 跟踪；路径接管全部在进程内完成。<br>
+  <strong>内置会话级服务监督器</strong>：依赖编排、就绪 / 健康探针、自动重启与退避、日志轮转、优雅停机。<br>
   现役 <strong>GNOME 46 / Ubuntu 24.04</strong>，KDE Plasma 6 灰度测试；天玑 Mali GPU 深度适配全网覆盖最广，驱动覆盖 arch v6–v14，v9–v13 已实机验证。
 </p>
 
@@ -207,6 +208,7 @@ evidence 为准。
 | PTY、信号、进程视图 | 可用 | 门禁 A 覆盖管道、子 shell、进程可见性和 SIGSYS |
 | apt / dpkg | 可用 | 安装、配置、包记录和 libc 升级后的恢复链已实测 |
 | 用户与组管理 | 可用 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
+| 会话级服务监督 | 已实现 | `husk-init` 静态监督器：依赖排序、`always` / `on-failure` / `once`、就绪与健康探针、重启配额与退避、日志轮转、停机超时、单实例锁与原子状态快照 |
 | 中文 locale | 可用 | 默认 `zh_CN.UTF-8`，显式英文设置不会被覆盖 |
 | GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；天玑 universal 新驱动默认，只有 kbase 权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`） |
 | 桌面会话 | 两芯片可用 | GNOME 46 + mutter 以 WD 后端跑在两条参考机上，合成器在 guest、输出直送 Surface 的 dmabuf。高通 Adreno 825（2362×1080）：动效在 GPU 上、应用秒开；天玑 Mali-G77（2400×1080）：首帧上屏、Xwayland 与鼠标点击、剪贴板、连续 30 分钟 60.69 fps（HuskWD evidence 378–380） |
