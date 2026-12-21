@@ -7,6 +7,26 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.43] - 2026-12-21
+
+### 修复
+
+- **加载器动态符号解析跳过 `SHN_UNDEF`。** `find_sym()` 只看了 `st_name`/`st_info`/`st_value`，没看 ELF64 的 `st_shndx`。GNU hash 链上同名的未定义符号可能带着非零 `st_value`，于是被当成有效地址；Node/libuv 在 `node -e` 场景里因此挂住并吃满 CPU。现在 `st_shndx == 0` 时跳过该符号并继续沿链查找，不会再返回未定义符号的假地址。
+- **`/tmp/.nr-ident/<pid>` 增加安全清理。** 身份登记文件此前只写不删，长期运行会无限增长。现在周期扫描目录，只对 `kill(pid, 0)` 明确返回 `-ESRCH` 的 PID 条目执行 `unlinkat`；存活进程和 `-EPERM`（同用户但无权探测）条目保留，当前 PID 跳过。
+- **独立 `install-ldconfig.sh` 补齐 `dpkg-divert`。** 主安装器已记录本地 diversion，独立脚本此前只替换 `ldconfig` / `ldconfig.real`。现在也通过 guest loader 调用 `dpkg-divert --local --no-rename`，避免 `libc-bin` 升级重新覆盖 wrapper。
+
+### 验证
+
+- `cargo fmt --all -- --check --manifest-path runtime/Cargo.toml` 通过。
+- `cargo check -p path-shim --target aarch64-unknown-linux-gnu` 通过（既有 warning 不变）。
+- `tools/ci/test-runtime-boundary.sh` 通过：包含 `find_sym` 的 `SHN_UNDEF` 跳过与 `ident_prune` 的 `-ESRCH` 删除约束。
+- `tools/ci/test-guest-installer-assets.sh` 通过：VA 哈希、主安装器 diversion、独立脚本 diversion 全部断言。
+- `tools/ci/check-shell.sh` 通过：159 个脚本语法检查通过。
+
+### 未验证 / 待补
+
+- 文件系统 UDS 的 `listen()` EACCES 反馈：0.0.42 已有 AF_UNIX pathname `bind()` 翻译；`listen(2)` 不接收路径，不能仅凭旧 evidence 文档判断缺陷。需要对方提供具体复现命令、失败 syscall 与完整 errno/日志后再定位。
+
 ## [0.0.42] - 2026-12-20
 
 ### 修复
@@ -2100,3 +2120,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.13]: https://github.com/xishanp/Husk/releases/tag/v0.0.13
 [0.0.12]: https://github.com/xishanp/Husk/releases/tag/v0.0.12
 [0.0.38]: https://github.com/xishanp/Husk/releases/tag/v0.0.38
+[0.0.43]: https://github.com/xishanp/Husk/releases/tag/v0.0.43

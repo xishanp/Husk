@@ -518,25 +518,32 @@ unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
                 return 0;
             }
             if rd1(nm + len) == 0 && mem_eq(nm, name, len) {
-                let st_value = rd8(sp + 8);
-                let st_info = rd1(sp + 4);
-                let addr = match l_addr.checked_add(st_value) {
-                    Some(v) => v,
-                    None => return 0,
-                };
-                if !map.contains(addr as usize, 1) {
-                    return 0;
-                }
-                // An IFUNC resolves to a resolver function; call it, exactly like
-                // the loader does, otherwise callers get the resolver's address.
-                if (st_info & 0xf) == STT_GNU_IFUNC {
-                    if !map.exec_contains(addr as usize, 4) {
+                // ELF64 st_shndx is at +6 (2 bytes). SHN_UNDEF (0) means this
+                // object does not define the symbol; st_value is meaningless
+                // and on some objects is even non-zero. Keep walking the GNU
+                // hash chain: a later entry can still be the defined symbol.
+                let st_shndx = rd2(sp + 6);
+                if st_shndx != 0 {
+                    let st_value = rd8(sp + 8);
+                    let st_info = rd1(sp + 4);
+                    let addr = match l_addr.checked_add(st_value) {
+                        Some(v) => v,
+                        None => return 0,
+                    };
+                    if !map.contains(addr as usize, 1) {
                         return 0;
                     }
-                    let f: extern "C" fn() -> usize = core::mem::transmute(addr as usize);
-                    return f() as u64;
+                    // An IFUNC resolves to a resolver function; call it, exactly like
+                    // the loader does, otherwise callers get the resolver's address.
+                    if (st_info & 0xf) == STT_GNU_IFUNC {
+                        if !map.exec_contains(addr as usize, 4) {
+                            return 0;
+                        }
+                        let f: extern "C" fn() -> usize = core::mem::transmute(addr as usize);
+                        return f() as u64;
+                    }
+                    return addr;
                 }
-                return addr;
             }
         }
         if c & 1 != 0 {

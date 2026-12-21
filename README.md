@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.42" src="https://img.shields.io/badge/version-0.0.42-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.43" src="https://img.shields.io/badge/version-0.0.43-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -304,7 +304,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库已发布 `0.0.42`（2026-12-20）。这一版修复安装器的两处边界：VA 资产哈希与实际文件对齐（不再 `exit 74`），并把 `ldconfig` / `ldconfig.real` 都切到 `husk-ldconfig`、保留原文件并用 dpkg diversion 防止 `libc-bin` 升级覆盖。0.0.41 的加载器改动与天玑 universal 适配继续保留。
+仓库已发布 `0.0.43`（2026-12-21）。这一版修复加载器 `find_sym()` 未跳过 `SHN_UNDEF` 的符号解析问题，并给 `/tmp/.nr-ident/<pid>` 增加只删除已退出进程条目的安全清理；独立 `install-ldconfig.sh` 也补上了 `dpkg-divert`。0.0.42 的安装器修复与 0.0.41 的加载器改动继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 

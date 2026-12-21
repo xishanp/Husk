@@ -35,4 +35,27 @@ if sh tools/ci/audit-runtime-boundary.sh "$tmp/bad.tar.gz" > "$tmp/bad.out" 2>&1
     exit 1
 fi
 
-echo "runtime boundary test: PASS (negative Xlorie rejected, valid bundle accepted)"
+# 0.0.43: the loader's GNU-hash resolver must skip SHN_UNDEF entries and keep
+# walking the chain. Without this, a Node/libuv object whose first same-name
+# symbol is undefined can return a bogus st_value (or 0) and hang at 100% CPU.
+find_sym_src=$(sed -n '/unsafe fn find_sym/,/unsafe fn resolve/p' runtime/crates/path-shim/src/boot.rs)
+printf '%s\n' "$find_sym_src" | grep -Fq 'let st_shndx = rd2(sp + 6);' || {
+    echo "runtime boundary test: find_sym does not read ELF64 st_shndx" >&2
+    exit 1
+}
+printf '%s\n' "$find_sym_src" | grep -Fq 'if st_shndx != 0 {' || {
+    echo "runtime boundary test: find_sym does not skip SHN_UNDEF" >&2
+    exit 1
+}
+
+# 0.0.43: identity registry cleanup must only unlink entries the kernel says
+# are gone. A live-but-EPERM PID and a reused PID must never be removed.
+ident_src=$(sed -n '/unsafe fn ident_prune/,/unsafe fn ident_sync/p' runtime/crates/path-shim/src/lib.rs)
+for needle in 'SYS_GETDENTS64' 'SYS_KILL_NR' 'r == -(3isize)' 'SYS_UNLINKAT'; do
+    printf '%s\n' "$ident_src" | grep -Fq "$needle" || {
+        echo "runtime boundary test: ident_prune contract missing: $needle" >&2
+        exit 1
+    }
+done
+
+echo "runtime boundary test: PASS (negative Xlorie rejected, valid bundle accepted, loader/ident contracts checked)"

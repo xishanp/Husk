@@ -48,4 +48,14 @@ grep -Fq '/usr/sbin/husk-ldconfig' "$installer" || {
     exit 1
 }
 
-echo "guest installer assets: PASS (VA hash + ldconfig diversion)"
+standalone=tools/guest-config/install-ldconfig.sh
+grep -Fq 'dpkg-divert --local --no-rename' "$standalone" || {
+    echo "guest installer assets: standalone install-ldconfig.sh lacks dpkg diversion" >&2
+    exit 1
+}
+grep -Fq 'NR_ROOTFS=' "$standalone" || {
+    echo "guest installer assets: standalone diversion must run through the guest loader" >&2
+    exit 1
+}
+
+echo "guest installer assets: PASS (VA hash + ldconfig diversion + standalone diversion)"

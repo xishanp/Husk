@@ -19612,6 +19612,82 @@ unsafe fn ident_publish(uid: u32, gid: u32) {
     );
     let _ = syscall4(SYS_WRITE, fd as usize, b"\n".as_ptr() as usize, 1, 0);
     rc::close(fd as CInt);
+    // 每个进程只在身份变化时写一次，长期运行会让这个目录无限增长。周期性
+    // 扫一遍，只删掉内核明确回答“这个 PID 已不存在”的条目（kill(pid, 0)
+    // 返回 -ESRCH）。EPERM 表示进程还活着但不属于当前用户，必须保留。
+    if (me as u32) & 0x3f == 0 {
+        ident_prune(dir.as_ptr(), me);
+    }
+}
+
+/// Remove stale `/tmp/.nr-ident/<pid>` entries for PIDs the kernel reports as
+/// gone. A numeric name that is still alive (or whose liveness check is
+/// denied) is never touched; `.` and `..` are skipped. No allocation: this is
+/// called from no_std shim code.
+unsafe fn ident_prune(dir: *const u8, me: CInt) {
+    let dfd = syscall4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        dir as usize,
+        (O_RDONLY0 | O_DIRECTORY | O_CLOEXEC) as usize,
+        0,
+    );
+    if dfd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = syscall4(
+            SYS_GETDENTS64,
+            dfd as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            0,
+        );
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + 20 <= n {
+            let reclen =
+                core::ptr::read_unaligned(buf.as_ptr().add(off + 16) as *const u16) as usize;
+            if reclen < 20 || off + reclen > n {
+                break;
+            }
+            let name_ptr = buf.as_ptr().add(off + 19);
+            let max = reclen - 19;
+            let mut len = 0usize;
+            while len < max && *name_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let name = core::slice::from_raw_parts(name_ptr, len);
+            let mut pid: u64 = 0;
+            let mut valid = len > 0 && len <= 10;
+            let mut k = 0usize;
+            while valid && k < len {
+                let c = name[k];
+                if !c.is_ascii_digit() {
+                    valid = false;
+                    break;
+                }
+                pid = pid * 10 + (c - b'0') as u64;
+                if pid > i32::MAX as u64 {
+                    valid = false;
+                    break;
+                }
+                k += 1;
+            }
+            if valid && pid > 0 && pid as CInt != me {
+                let r = syscall4(SYS_KILL_NR, pid as usize, 0, 0, 0);
+                if r == -(3isize) {
+                    let _ = syscall4(SYS_UNLINKAT, dfd as usize, name_ptr as usize, 0, 0);
+                }
+            }
+            off += reclen;
+        }
+    }
+    let _ = syscall4(SYS_CLOSE, dfd as usize, 0, 0, 0);
 }
 
 /// Publish only when the current identity changed (a launcher seeds it once,

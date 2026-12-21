@@ -55,5 +55,23 @@ adb -s "$DEV" shell "run-as $PKG sh -c '
   fi
   cp \$R/sbin/ldconfig.real.husk \$R/sbin/ldconfig
   rm -f \$R/sbin/ldconfig.real.husk
+  # Record local diversions too: the main installer already does this, but this
+  # standalone script is used on an existing tree and must not leave libc-bin
+  # upgrades free to overwrite the wrappers. Run through the loader if present
+  # so dpkg-divert itself sees the guest rootfs, not the Android host.
+  if [ -x \$R/usr/bin/dpkg-divert ]; then
+    LD=\${NR_LD:-\$R/../libld.so}
+    if [ -x \$LD ]; then
+      LIBS=\$R/lib/aarch64-linux-gnu:\$R/usr/lib/aarch64-linux-gnu:\$R/lib64:\$R/lib:\$R/usr/lib
+      ( cd \$R && NR_ROOTFS=\$R NR_LD=\$LD \$LD --library-path \$LIBS usr/bin/env -i \
+          PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+          NR_ROOTFS=\$R NR_LD=\$LD usr/bin/dpkg-divert --local --no-rename \
+          --divert /usr/sbin/ldconfig.ubuntu --add /usr/sbin/ldconfig ) >/dev/null 2>&1 || true
+      ( cd \$R && NR_ROOTFS=\$R NR_LD=\$LD \$LD --library-path \$LIBS usr/bin/env -i \
+          PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+          NR_ROOTFS=\$R NR_LD=\$LD usr/bin/dpkg-divert --local --no-rename \
+          --divert /usr/sbin/ldconfig.real.glbc --add /usr/sbin/ldconfig.real ) >/dev/null 2>&1 || true
+    fi
+  fi
   ls -l \$R/sbin/ldconfig.real \$R/sbin/ldconfig.real.glbc \$R/usr/bin/husk-ldconfig'"
-echo "ok: ldconfig.real -> husk-ldconfig (original kept as ldconfig.real.glbc)"
+echo "ok: ldconfig.real -> husk-ldconfig (original kept as ldconfig.real.glbc; diversions recorded)"

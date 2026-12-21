@@ -45,6 +45,12 @@ GOALS 为准，并改这份文件。
 0.0.40 没有重跑整套门禁 A（0.0.39 树的 38/38 仍是最新一次完整结果），验收口径见
 [`docs/RESULTS.md`](docs/RESULTS.md) §0.3。
 
+## 0.0.43（已发布 2026-12-21）
+
+- **加载器符号解析修复**：`find_sym()` 跳过 `SHN_UNDEF`，继续沿 GNU hash 链查找；修掉 Node/libuv 在 `node -e` 场景下挂住、CPU 100% 的问题。
+- **身份登记清理**：`/tmp/.nr-ident/<pid>` 周期清理已退出 PID，只删除 `kill(pid, 0)` 返回 `-ESRCH` 的条目。
+- **独立 ldconfig 脚本补 diversion**：`install-ldconfig.sh` 也记录 `dpkg-divert --local --no-rename`，避免 `libc-bin` 升级覆盖 wrapper。
+
 ## 0.0.42（已发布 2026-12-20）
 
 - **安装器两处修复（LinuxHub issue #21）**：VA 资产 `husk_drv_video.so` 的 SHA-256 与实际文件对齐，不再触发 `exit 74`；`ldconfig` 与 `ldconfig.real` 同时替换为 `husk-ldconfig`，保留发行版原文件并用 `dpkg-divert` 防止 `libc-bin` 升级覆盖。
