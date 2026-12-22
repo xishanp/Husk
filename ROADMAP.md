@@ -45,6 +45,12 @@ GOALS 为准，并改这份文件。
 0.0.40 没有重跑整套门禁 A（0.0.39 树的 38/38 仍是最新一次完整结果），验收口径见
 [`docs/RESULTS.md`](docs/RESULTS.md) §0.3。
 
+## 0.0.48（2026-12-22）
+
+- **IPC 热路径优化**：POSIX mqueue 与 SysV message queue 改用每队列 `flock` + `.husk-state` 共享 mmap，SysV semaphore 改用每组值 inode 锁 + `.husk-live` 共享状态；普通收发和信号量操作不再触碰全局 IPC 锁、重复写文本元数据或扫描目录。
+- **语义补齐**：mqueue 支持自定义限制、timed I/O、`mq_notify` 与满队列等待；SysV semaphore 支持 `SEM_UNDO`、退出回收和跨进程阻塞唤醒；SysV message queue 支持 `IPC_SET`、满队列阻塞和 dirty 自愈。
+- **真机验证**：RMX3357 上 `ipc-probe` 三组通过：`mq 23/0`、`shm 13/0`、`sem-msg 39/0`。未使用 IPC 的路径保持零额外开销；使用 IPC 的必要用户态成本保留，不声称内核级零损耗。
+
 ## 0.0.47（2026-12-22）
 
 - **路径兼容层剩余入口收口**：`execl` / `execlp` / `execle` 改为 Rust 原生 C 变参，取消固定参数窗口；`freopen` / `freopen64` 保留 glibc `FILE` 语义；`glob` / `glob64` / `nftw` 补齐通配符与递归遍历回归；`dlmopen` 对非 base 命名空间的整条 `link_map` 链重新打补丁。

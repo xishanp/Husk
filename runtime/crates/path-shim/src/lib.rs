@@ -3637,18 +3637,127 @@ pub unsafe extern "C" fn umount(target: *const CChar) -> CInt {
 // --------------------------------------------------------- POSIX mqueues ---
 //
 // The kernel has no mqueue filesystem here (no mount, no /dev/mqueue), so
-// `mq_open` answers ENOSYS. A container gives programs a working named queue;
-// this is the same service built out of what a namespace of this shape *can*
-// do: a directory per queue under /dev/mqueue/.q, a file per message, and a
-// handle that is simply a directory fd.
+// `mq_open` answers ENOSYS.  A container still gives programs a working named
+// queue.  The queue is one directory under /dev/mqueue/.q/<name>; a small
+// shared-memory header holds the immutable limits and the live message count,
+// and each message is one file in that directory.
 //
-// Message file name: "p<prio 03>_<mono nsec 019>_<pid>". Priority first so a
-// lexicographic scan picks the highest priority, then the oldest.
+// Locking is on the queue directory inode itself.  Every operation opens `.`
+// through a fresh open-file description before flock(2), so independent queues
+// never share a lock, two threads/processes really serialize, and the kernel
+// drops the lock automatically when the holder exits.  The common state is
+// mmap(MAP_SHARED) and is cached per descriptor, so send does not scan the
+// directory and does not open a lock/attribute file on every call.
+//
+// Message file name: "p<prio 03>_<mono ns 019>_<pid>_<nonce 04>".  Priority
+// first, then enqueue time, so a directory scan returns the POSIX order.
 const MQ_ROOT: &[u8] = b"/dev/mqueue\0";
 const MQ_BASE: &[u8] = b"/dev/mqueue/.q\0";
+const MQ_STATE_NAME: &[u8] = b".husk-state\0";
+const MQ_LEGACY_ATTR_NAME: &[u8] = b".husk-attr\0";
+const MQ_NOTIFY_NAME: &[u8] = b".husk-notify\0";
+const MQ_STATE_SIZE: usize = 4096;
+const MQ_STATE_MAGIC: u64 = 0x4853_4b4d_5153_5431; // "HSKMQST1"
+const MQ_STATE_CACHE_MAX: usize = 8192;
 const MQ_FLAGS_CREAT: CInt = 0o100;
 const MQ_FLAGS_EXCL: CInt = 0o200;
 const MQ_FLAGS_NONBLOCK: CInt = 0o4000;
+const MQ_FLAGS_CLOEXEC: CInt = 0o2000000;
+const MQ_DEFAULT_MAXMSG: i64 = 10;
+const MQ_DEFAULT_MSGSIZE: i64 = 8192;
+const MQ_MAXMSG_CEILING: i64 = 65536;
+const MQ_MSGSIZE_CEILING: i64 = 1024 * 1024;
+const MQ_PRIO_MAX: u32 = 32;
+const SIGEV_SIGNAL: CInt = 0;
+const SIGEV_NONE: CInt = 1;
+const SIGEV_THREAD: CInt = 2;
+const SIGEV_THREAD_ID: CInt = 4;
+const SYS_RT_SIGQUEUEINFO: usize = 138;
+const SYS_RT_TGSIGQUEUEINFO: usize = 240;
+const SYS_MMAP_NR: usize = 222;
+const SYS_FTRUNCATE_NR: usize = 46;
+
+#[repr(C)]
+struct MqAttrRaw {
+    flags: i64,
+    maxmsg: i64,
+    msgsize: i64,
+    curmsgs: i64,
+    spare: [i64; 4],
+}
+
+#[repr(C)]
+struct MqSharedState {
+    magic: AtomicU64,
+    maxmsg: AtomicI64,
+    msgsize: AtomicI64,
+    curmsgs: AtomicI64,
+    dirty: AtomicU32,
+}
+
+static MQ_STATE_CACHE: [AtomicUsize; MQ_STATE_CACHE_MAX] =
+    [const { AtomicUsize::new(0) }; MQ_STATE_CACHE_MAX];
+
+#[derive(Clone, Copy)]
+struct MqNotifyRaw {
+    pid: i32,
+    starttime: u64,
+    tid: i32,
+    kind: i32,
+    signo: i32,
+    value: i64,
+}
+
+impl MqNotifyRaw {
+    const fn empty() -> Self {
+        MqNotifyRaw {
+            pid: 0,
+            starttime: 0,
+            tid: 0,
+            kind: -1,
+            signo: 0,
+            value: 0,
+        }
+    }
+}
+
+unsafe fn rmdirat_path(p: &[u8]) -> CInt {
+    let mut z = [0u8; 321];
+    z[..p.len()].copy_from_slice(p);
+    z[p.len()] = 0;
+    pathop(AT_FDCWD, z.as_ptr() as *const CChar, false, |fd, q| {
+        syscall4(SYS_UNLINKAT, fd as usize, q as usize, 0x200, 0)
+    })
+}
+
+/// Open an independent open-file description for the queue directory and take
+/// its flock.  A fresh description is deliberate: threads sharing / dup()ing a
+/// descriptor still have to exclude each other, while independent queues never
+/// touch a common lock.
+unsafe fn mq_lock(dfd: CInt) -> CInt {
+    let lf = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        b".\0".as_ptr() as usize,
+        (O_DIRECTORY | O_CLOEXEC) as usize,
+        0,
+    ) as CInt;
+    if lf < 0 {
+        return -1;
+    }
+    let r = syscall4(SYS_FLOCK_NR, lf as usize, 2 /* LOCK_EX */, 0, 0);
+    if r < 0 {
+        let e = *__errno_location();
+        rc::close(lf);
+        return set_errno(e);
+    }
+    lf
+}
+
+unsafe fn mq_unlock(fd: CInt) {
+    syscall4(SYS_FLOCK_NR, fd as usize, 8 /* LOCK_UN */, 0, 0);
+    rc::close(fd);
+}
 
 unsafe fn mq_mkdirs() {
     mkdirat(AT_FDCWD, MQ_ROOT.as_ptr() as *const CChar, 0o1777);
@@ -3721,23 +3830,281 @@ unsafe fn mq_now_ns() -> u64 {
     (ts[0] as u64) * 1_000_000_000 + (ts[1] as u64)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn mq_open(name: *const CChar, oflag: CInt, mode: CInt) -> CInt {
+unsafe fn mq_write_rel(dfd: CInt, name: &[u8], data: &[u8]) -> CInt {
+    let fd = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        name.as_ptr() as usize,
+        0o1 | 0o100 | 0o1000, // WRONLY|CREAT|TRUNC
+        0o600usize,
+    ) as CInt;
+    if fd < 0 {
+        return ret_or_errno(fd as Ssize);
+    }
+    let mut left = data.len();
+    let mut p = data.as_ptr();
+    while left > 0 {
+        let w = syscall4(SYS_WRITE, fd as usize, p as usize, left, 0) as isize;
+        if w <= 0 {
+            syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+            return set_errno(5);
+        }
+        left -= w as usize;
+        p = p.add(w as usize);
+    }
+    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+    0
+}
+
+unsafe fn mq_read_rel(dfd: CInt, name: &[u8], out: &mut [u8]) -> isize {
+    let fd = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        name.as_ptr() as usize,
+        O_RDONLY0 as usize,
+        0,
+    ) as CInt;
+    if fd < 0 {
+        return -1;
+    }
+    let r = syscall4(
+        SYS_READ,
+        fd as usize,
+        out.as_mut_ptr() as usize,
+        out.len(),
+        0,
+    ) as isize;
+    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+    if r > out.len() as isize {
+        out.len() as isize
+    } else {
+        r
+    }
+}
+
+/// Migrate a queue created by the old text-attribute implementation.  New
+/// queues never read or write this file.
+unsafe fn mq_legacy_limits(dfd: CInt) -> (i64, i64) {
+    let mut b = [0u8; 160];
+    let r = mq_read_rel(dfd, MQ_LEGACY_ATTR_NAME, &mut b);
+    if r > 0 {
+        let mut v = [0i64; 2];
+        if ipc_parse_ints(&b[..r as usize], &mut v) == 2
+            && v[0] > 0
+            && v[0] <= MQ_MAXMSG_CEILING
+            && v[1] > 0
+            && v[1] <= MQ_MSGSIZE_CEILING
+        {
+            return (v[0], v[1]);
+        }
+    }
+    (MQ_DEFAULT_MAXMSG, MQ_DEFAULT_MSGSIZE)
+}
+
+unsafe fn mq_state_map(dfd: CInt, create: bool) -> usize {
+    let mut flags = 0o2 | O_CLOEXEC;
+    if create {
+        flags |= 0o100;
+    }
+    let sfd = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        MQ_STATE_NAME.as_ptr() as usize,
+        flags as usize,
+        0o600usize,
+    ) as CInt;
+    if sfd < 0 {
+        return 0;
+    }
+    if syscall4(SYS_FTRUNCATE_NR, sfd as usize, MQ_STATE_SIZE, 0, 0) < 0 {
+        let e = *__errno_location();
+        rc::close(sfd);
+        set_errno(e);
+        return 0;
+    }
+    let addr = syscall6(
+        SYS_MMAP_NR,
+        0,
+        MQ_STATE_SIZE,
+        1 | 2, // PROT_READ|PROT_WRITE
+        1,     // MAP_SHARED
+        sfd as usize,
+        0,
+    );
+    rc::close(sfd);
+    if addr as isize == -1 {
+        return 0;
+    }
+    addr as usize
+}
+
+unsafe fn mq_state_cached(fd: CInt) -> usize {
+    if fd < 0 || (fd as usize) >= MQ_STATE_CACHE_MAX {
+        return 0;
+    }
+    MQ_STATE_CACHE[fd as usize].load(Ordering::Acquire)
+}
+
+unsafe fn mq_state_publish(fd: CInt, addr: usize) -> usize {
+    if fd < 0 || (fd as usize) >= MQ_STATE_CACHE_MAX || addr == 0 {
+        return addr;
+    }
+    let slot = &MQ_STATE_CACHE[fd as usize];
+    match slot.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => addr,
+        Err(old) => {
+            syscall4(SYS_MUNMAP_NR, addr, MQ_STATE_SIZE, 0, 0);
+            old
+        }
+    }
+}
+
+unsafe fn mq_forget_fd(fd: CInt) {
+    if fd < 0 || (fd as usize) >= MQ_STATE_CACHE_MAX {
+        return;
+    }
+    let addr = MQ_STATE_CACHE[fd as usize].swap(0, Ordering::AcqRel);
+    if addr != 0 {
+        syscall4(SYS_MUNMAP_NR, addr, MQ_STATE_SIZE, 0, 0);
+    }
+}
+
+/// Number of real message files in the queue directory.  `dfd` is the private
+/// lock descriptor owned by mq_lock(), so seeking and reading it cannot disturb
+/// an mqdes's directory offset.
+unsafe fn mq_count_dir(dfd: CInt) -> usize {
+    let mut n = 0usize;
+    let mut buf = [0u8; 1024];
+    syscall4(SYS_LSEEK, dfd as usize, 0, 0, 0);
+    loop {
+        let r = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
+        if r <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < r as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 {
+                break;
+            }
+            let nm = &buf[off + 19..off + reclen];
+            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+            let nm = &nm[..len];
+            if nm.len() > 4 && nm[0] == b'p' {
+                n += 1;
+            }
+            off += reclen;
+        }
+    }
+    n
+}
+
+unsafe fn mq_state_reconcile(addr: usize, dfd: CInt) {
+    if addr == 0 {
+        return;
+    }
+    let st = &*(addr as *const MqSharedState);
+    if st.dirty.load(Ordering::Acquire) != 0 {
+        let count = mq_count_dir(dfd) as i64;
+        st.curmsgs.store(count, Ordering::Release);
+        st.dirty.store(0, Ordering::Release);
+    }
+}
+
+/// Ensure this descriptor has a mapped state header.  `mf` is the private lock
+/// descriptor for the queue; `create` is true only from mq_open/migration.
+unsafe fn mq_state_ensure(
+    mqdes: CInt,
+    mf: CInt,
+    create: bool,
+    limits: Option<(i64, i64)>,
+) -> usize {
+    let cached = mq_state_cached(mqdes);
+    if cached != 0 {
+        return cached;
+    }
+    let addr = mq_state_map(mf, create);
+    if addr == 0 {
+        return 0;
+    }
+    let st = &*(addr as *const MqSharedState);
+    if st.magic.load(Ordering::Acquire) != MQ_STATE_MAGIC {
+        let (maxmsg, msgsize) = limits.unwrap_or_else(|| mq_legacy_limits(mf));
+        // A crash in the middle of initialisation leaves the magic unset; a
+        // directory recount recovers the only derived field safely.
+        let count = mq_count_dir(mf) as i64;
+        st.maxmsg.store(maxmsg, Ordering::Relaxed);
+        st.msgsize.store(msgsize, Ordering::Relaxed);
+        st.curmsgs.store(count, Ordering::Relaxed);
+        st.dirty.store(0, Ordering::Release);
+        st.magic.store(MQ_STATE_MAGIC, Ordering::Release);
+    }
+    mq_state_publish(mqdes, addr)
+}
+
+unsafe fn mq_fd_flags(mqdes: CInt) -> Option<CInt> {
+    if mqdes < 0 {
+        return None;
+    }
+    let r = syscall4(25, mqdes as usize, F_GETFL as usize, 0, 0) as CInt;
+    if r < 0 {
+        None
+    } else {
+        Some(r)
+    }
+}
+
+unsafe fn mq_is_nonblock(mqdes: CInt) -> bool {
+    matches!(mq_fd_flags(mqdes), Some(fl) if fl & MQ_FLAGS_NONBLOCK != 0)
+}
+
+/// True when `attr` is safe to hand to the file-backed implementation.  A
+/// zero maxmsg/msgsize is not a "default" on Linux; it is EINVAL and must not
+/// silently create an unbounded queue.
+unsafe fn mq_attr_valid(attr: *const MqAttrRaw) -> Option<(i64, i64)> {
+    if attr.is_null() {
+        return Some((MQ_DEFAULT_MAXMSG, MQ_DEFAULT_MSGSIZE));
+    }
+    let a = core::ptr::read_unaligned(attr);
+    if a.maxmsg <= 0
+        || a.maxmsg > MQ_MAXMSG_CEILING
+        || a.msgsize <= 0
+        || a.msgsize > MQ_MSGSIZE_CEILING
+    {
+        return None;
+    }
+    Some((a.maxmsg, a.msgsize))
+}
+
+unsafe fn mq_open_impl(
+    name: *const CChar,
+    oflag: CInt,
+    mode: CInt,
+    attr: *const MqAttrRaw,
+) -> CInt {
     let mut qp = [0u8; 320];
     let qn = match mq_path(name, &mut qp) {
         Some(n) => n,
         None => return set_errno(22),
     };
     qp[qn] = 0;
+    let limits = if oflag & MQ_FLAGS_CREAT != 0 {
+        match mq_attr_valid(attr) {
+            Some(v) => Some(v),
+            None => return set_errno(22),
+        }
+    } else {
+        None
+    };
     let entry_errno = *__errno_location();
     mq_mkdirs();
-    // The queue is a directory here, so it needs the execute bits whatever the
-    // caller asked for: mode 0666 (what a program passes for a queue it only
-    // wants read/write on) would otherwise make the queue unusable.
-    let m = ((if mode == 0 { 0o666 } else { mode }) & 0o666) | 0o700;
+    let m = ((if mode == 0 { 0o666 } else { mode }) & 0o777) | 0o700;
+    let mut created = false;
     if oflag & MQ_FLAGS_CREAT != 0 {
         let r = mkdirat(AT_FDCWD, qp.as_ptr() as *const CChar, m);
-        if r < 0 {
+        if r == 0 {
+            created = true;
+        } else {
             let e = *__errno_location();
             if e != 17 {
                 return -1;
@@ -3745,64 +4112,97 @@ pub unsafe extern "C" fn mq_open(name: *const CChar, oflag: CInt, mode: CInt) ->
             if oflag & MQ_FLAGS_EXCL != 0 {
                 return set_errno(17);
             }
-            // A queue directory left behind by an older build may lack the
-            // execute bits (0666 with no x). Repair it below, on the open
-            // descriptor: a raw fchmodat here would bypass path translation.
         }
     }
     let mut flags = O_DIRECTORY;
     if oflag & MQ_FLAGS_NONBLOCK != 0 {
         flags |= MQ_FLAGS_NONBLOCK;
     }
+    if oflag & MQ_FLAGS_CLOEXEC != 0 {
+        flags |= O_CLOEXEC;
+    }
     let fd = openat(AT_FDCWD, qp.as_ptr() as *const CChar, flags, 0);
     if fd < 0 {
+        return -1;
+    }
+    let mf = mq_lock(fd);
+    if mf < 0 {
+        rc::close(fd);
         return -1;
     }
     if oflag & MQ_FLAGS_CREAT != 0 {
         syscall4(SYS_FCHMOD, fd as usize, m as usize, 0, 0);
     }
-    // The create path above walks through mkdirat, whose EEXIST leaves errno
-    // set even though this call succeeded. POSIX says a successful call must
-    // not disturb errno, and a stale value here misleads every caller that
-    // inspects errno after a successful mq_open.
+    // Existing queues keep their immutable limits; only a fresh state file
+    // (or a legacy queue being migrated) consumes the requested limits.
+    let state = mq_state_ensure(fd, mf, true, if created { limits } else { None });
+    mq_unlock(mf);
+    if state == 0 {
+        rc::close(fd);
+        if created {
+            let _ = rmdirat_path(&qp[..qn]);
+        }
+        return set_errno(5);
+    }
     *__errno_location() = entry_errno;
     fd
 }
 
-/// The fortified entry point glibc exports alongside `mq_open`. It is called
-/// without a mode argument (it refuses the O_CREAT case), so the third argument
-/// here is never read.
+/// POSIX `mq_open` is variadic: optional mode and attr are present only with
+/// O_CREAT.  Reading a fixed third argument was ABI-fragile on aarch64.
+#[no_mangle]
+pub unsafe extern "C" fn mq_open(name: *const CChar, oflag: CInt, mut ap: ...) -> CInt {
+    let (mode, attr) = if oflag & MQ_FLAGS_CREAT != 0 {
+        let mode = ap.next_arg::<u32>() as CInt;
+        let attr = ap.next_arg::<*const MqAttrRaw>();
+        (mode, attr)
+    } else {
+        (0, core::ptr::null::<MqAttrRaw>())
+    };
+    mq_open_impl(name, oflag, mode, attr)
+}
+
+/// The fortified entry point intentionally has no variadic tail.  glibc's
+/// `__mq_open_2` rejects O_CREAT because it cannot know that mode/attr were
+/// supplied; mirror that instead of silently creating a queue with garbage.
 #[no_mangle]
 pub unsafe extern "C" fn __mq_open_2(name: *const CChar, oflag: CInt) -> CInt {
-    mq_open(name, oflag, 0)
+    if oflag & MQ_FLAGS_CREAT != 0 {
+        return set_errno(22);
+    }
+    mq_open_impl(name, oflag, 0, core::ptr::null())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mq_close(mqdes: CInt) -> CInt {
-    if mqdes < 0 {
+    if mq_fd_flags(mqdes).is_none() {
         return set_errno(9);
     }
+    mq_forget_fd(mqdes);
     rc::close(mqdes);
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mq_unlink(name: *const CChar) -> CInt {
-    let entry_errno = *__errno_location();
     let mut qp = [0u8; 320];
     let qn = match mq_path(name, &mut qp) {
         Some(n) => n,
         None => return set_errno(22),
     };
     qp[qn] = 0;
-    // Drop whatever is queued, then the queue directory itself.
     let dfd = openat(AT_FDCWD, qp.as_ptr() as *const CChar, O_DIRECTORY, 0);
     if dfd < 0 {
         return -1;
     }
+    let lf = mq_lock(dfd);
+    if lf < 0 {
+        rc::close(dfd);
+        return -1;
+    }
     let mut buf = [0u8; 1024];
     loop {
-        let n = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
+        let n = syscall4(61, lf as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
         if n <= 0 {
             break;
         }
@@ -3816,68 +4216,22 @@ pub unsafe extern "C" fn mq_unlink(name: *const CChar) -> CInt {
             let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
             let nm = &nm[..len];
             if nm != b"." && nm != b".." {
-                unlinkat(dfd, nm.as_ptr() as *const CChar, 0);
+                unlinkat(lf, nm.as_ptr() as *const CChar, 0);
             }
             off += reclen;
         }
     }
     rc::close(dfd);
-    let rr = unlinkat(AT_FDCWD, qp.as_ptr() as *const CChar, 0x200);
+    let rr = rmdirat_path(&qp[..qn]);
+    mq_unlock(lf);
     if rr == 0 {
-        *__errno_location() = entry_errno;
+        *__errno_location() = 0;
     }
     rr
 }
 
-unsafe fn rmdirat_path(p: &[u8]) -> CInt {
-    let mut z = [0u8; 321];
-    z[..p.len()].copy_from_slice(p);
-    z[p.len()] = 0;
-    pathop(AT_FDCWD, z.as_ptr() as *const CChar, false, |fd, q| {
-        syscall4(SYS_UNLINKAT, fd as usize, q as usize, 0x200, 0)
-    })
-}
-
-/// Number of messages currently queued: every regular file in the queue
-/// directory is one message, and `.`/`..` are the only other names.
-unsafe fn mq_count(dfd: CInt) -> usize {
-    let mut n = 0usize;
-    let mut buf = [0u8; 1024];
-    let mut pb = [0u8; 32];
-    let scan = openat(
-        AT_FDCWD,
-        fd_proc_path(dfd, &mut pb).as_ptr() as *const CChar,
-        O_DIRECTORY | 0o4000,
-        0,
-    );
-    let sfd = if scan >= 0 { scan } else { dfd };
-    loop {
-        let r = syscall4(61, sfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
-        if r <= 0 {
-            break;
-        }
-        let mut off = 0usize;
-        while off < r as usize {
-            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
-            if reclen == 0 {
-                break;
-            }
-            let nm = &buf[off + 19..off + reclen];
-            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
-            let nm = &nm[..len];
-            if nm != b"." && nm != b".." {
-                n += 1;
-            }
-            off += reclen;
-        }
-    }
-    if scan >= 0 {
-        rc::close(scan);
-    }
-    n
-}
-
 /// Scans the queue directory and remembers the best (priority, name) message.
+/// `dfd` is the private lock descriptor, so its offset can be reset directly.
 unsafe fn mq_pick(
     dfd: CInt,
     best: &mut [u8; 64],
@@ -3886,9 +4240,6 @@ unsafe fn mq_pick(
 ) -> bool {
     let mut found = false;
     let mut buf = [0u8; 1024];
-    // getdents64 keeps a file offset on the descriptor; without this the second
-    // scan of the same queue starts at EOF and every later receive returns
-    // EAGAIN even though messages are still queued.
     syscall4(SYS_LSEEK, dfd as usize, 0, 0, 0);
     loop {
         let n = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
@@ -3904,8 +4255,7 @@ unsafe fn mq_pick(
             let nm = &buf[off + 19..off + reclen];
             let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
             let nm = &nm[..len];
-            if nm.len() > 4 && nm[0] == b'p' && len < 64 {
-                // p<prio 3>_...
+            if nm.len() > 4 && nm[0] == b'p' {
                 let mut prio = 0u32;
                 let mut ok = true;
                 for k in 1..4 {
@@ -3931,55 +4281,276 @@ unsafe fn mq_pick(
     found
 }
 
-unsafe fn mq_is_nonblock(mqdes: CInt) -> bool {
-    let fl = syscall4(25, mqdes as usize, F_GETFL as usize, 0, 0);
-    fl >= 0 && (fl as CInt) & MQ_FLAGS_NONBLOCK != 0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn mq_send(mqdes: CInt, msg: *const CChar, len: usize, prio: u32) -> CInt {
-    mq_send_impl(mqdes, msg, len, prio)
-}
-
-unsafe fn mq_send_impl(mqdes: CInt, msg: *const CChar, len: usize, prio: u32) -> CInt {
-    if mqdes < 0 || msg.is_null() {
-        return set_errno(22);
-    }
+unsafe fn mq_make_msg_name(prio: u32, nonce: usize) -> ([u8; 64], usize) {
     let mut name = [0u8; 64];
     let mut at = 0usize;
     name[at] = b'p';
     at += 1;
-    mq_put_dec(&mut name, &mut at, (prio.min(999)) as u64, 3);
+    mq_put_dec(&mut name, &mut at, prio as u64, 3);
     name[at] = b'_';
     at += 1;
     mq_put_dec(&mut name, &mut at, mq_now_ns(), 19);
     name[at] = b'_';
     at += 1;
-    mq_put_dec(&mut name, &mut at, syscall4(178, 0, 0, 0, 0) as u64, 0); // getpid
-    let fd = syscall4(
-        SYS_OPENAT,
-        mqdes as usize,
-        name.as_ptr() as usize,
-        0o1 | 0o100 | 0o200, // WRONLY|CREAT|EXCL
-        0o666usize,
-    );
-    if fd < 0 {
-        return set_errno((-fd) as CInt);
-    }
-    let mut left = len;
-    let mut p = msg as *const u8;
-    while left > 0 {
-        let w = syscall4(SYS_WRITE, fd as usize, p as usize, left, 0) as isize;
-        if w <= 0 {
+    mq_put_dec(&mut name, &mut at, syscall4(178, 0, 0, 0, 0) as u64, 0);
+    name[at] = b'_';
+    at += 1;
+    mq_put_dec(&mut name, &mut at, nonce as u64, 4);
+    (name, at)
+}
+
+unsafe fn mq_send_file(dfd: CInt, msg: *const CChar, len: usize, prio: u32) -> CInt {
+    let mut nonce = 0usize;
+    loop {
+        let (name, _) = mq_make_msg_name(prio, nonce);
+        let fd = syscall4(
+            SYS_OPENAT,
+            dfd as usize,
+            name.as_ptr() as usize,
+            0o1 | 0o100 | 0o200, // WRONLY|CREAT|EXCL
+            0o600usize,
+        ) as CInt;
+        if fd >= 0 {
+            let mut left = len;
+            let mut p = msg as *const u8;
+            let mut ok = true;
+            while left > 0 {
+                let w = syscall4(SYS_WRITE, fd as usize, p as usize, left, 0) as isize;
+                if w <= 0 {
+                    ok = false;
+                    break;
+                }
+                left -= w as usize;
+                p = p.add(w as usize);
+            }
             syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
-            unlinkat(mqdes, name.as_ptr() as *const CChar, 0);
-            return set_errno(28);
+            if !ok {
+                unlinkat(dfd, name.as_ptr() as *const CChar, 0);
+                return set_errno(5);
+            }
+            return 0;
         }
-        left -= w as usize;
-        p = p.add(w as usize);
+        if *__errno_location() != 17 || nonce >= 9999 {
+            return -1;
+        }
+        nonce += 1;
     }
-    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+}
+
+unsafe fn mq_notify_read(dfd: CInt) -> Option<MqNotifyRaw> {
+    let mut b = [0u8; 192];
+    let r = mq_read_rel(dfd, MQ_NOTIFY_NAME, &mut b);
+    if r <= 0 {
+        return None;
+    }
+    let mut v = [0i64; 6];
+    if ipc_parse_ints(&b[..r as usize], &mut v) != 6 {
+        return None;
+    }
+    let mut n = MqNotifyRaw::empty();
+    n.pid = v[0] as i32;
+    n.starttime = v[1] as u64;
+    n.tid = v[2] as i32;
+    n.kind = v[3] as i32;
+    n.signo = v[4] as i32;
+    n.value = v[5];
+    Some(n)
+}
+
+unsafe fn mq_notify_write(dfd: CInt, n: &MqNotifyRaw) -> CInt {
+    let mut b = [0u8; 192];
+    let mut at = 0usize;
+    for v in [
+        n.pid as i64,
+        n.starttime as i64,
+        n.tid as i64,
+        n.kind as i64,
+        n.signo as i64,
+        n.value,
+    ] {
+        ipc_put_dec(&mut b, &mut at, v);
+        b[at] = b' ';
+        at += 1;
+    }
+    b[at] = b'\n';
+    at += 1;
+    mq_write_rel(dfd, MQ_NOTIFY_NAME, &b[..at])
+}
+
+unsafe fn mq_notify_alive(n: &MqNotifyRaw) -> bool {
+    if n.pid <= 0 {
+        return false;
+    }
+    match proc_starttime(n.pid) {
+        Some(now) => n.starttime == 0 || now == n.starttime,
+        None => syscall4(SYS_KILL_NR, n.pid as usize, 0, 0, 0) == 0,
+    }
+}
+
+/// Deliver one already-claimed registration after the queue lock is dropped:
+/// the signal handler is allowed to call back into mq_* without deadlocking.
+unsafe fn mq_notify_deliver(n: &MqNotifyRaw) {
+    if !mq_notify_alive(n) || n.signo <= 0 || n.signo >= 65 {
+        return;
+    }
+    if n.kind == SIGEV_NONE {
+        return;
+    }
+    if n.kind != SIGEV_SIGNAL && n.kind != SIGEV_THREAD_ID {
+        return;
+    }
+    // Linux aarch64 siginfo_t: signo/errno/code at 0/4/8, __sifields._rt
+    // starts at 16 (pid, uid) and its sigval is at 24.
+    let mut info = [0u8; 128];
+    core::ptr::write_unaligned(info.as_mut_ptr() as *mut i32, n.signo);
+    core::ptr::write_unaligned(info.as_mut_ptr().add(8) as *mut i32, -1); // SI_QUEUE
+    let me = syscall4(172, 0, 0, 0, 0) as i32;
+    core::ptr::write_unaligned(info.as_mut_ptr().add(16) as *mut i32, me);
+    core::ptr::write_unaligned(info.as_mut_ptr().add(20) as *mut u32, 0);
+    core::ptr::write_unaligned(info.as_mut_ptr().add(24) as *mut i64, n.value);
+    if n.kind == SIGEV_THREAD_ID && n.tid > 0 {
+        syscall4(
+            SYS_RT_TGSIGQUEUEINFO,
+            n.pid as usize,
+            n.tid as usize,
+            n.signo as usize,
+            info.as_mut_ptr() as usize,
+        );
+    } else {
+        syscall4(
+            SYS_RT_SIGQUEUEINFO,
+            n.pid as usize,
+            n.signo as usize,
+            info.as_mut_ptr() as usize,
+            0,
+        );
+    }
+}
+
+unsafe fn mq_take_notify(dfd: CInt, out: &mut MqNotifyRaw) -> bool {
+    let n = match mq_notify_read(dfd) {
+        Some(n) => n,
+        None => return false,
+    };
+    unlinkat(dfd, MQ_NOTIFY_NAME.as_ptr() as *const CChar, 0);
+    if !mq_notify_alive(&n) {
+        return false;
+    }
+    *out = n;
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mq_send(mqdes: CInt, msg: *const CChar, len: usize, prio: u32) -> CInt {
+    mq_send_impl(mqdes, msg, len, prio, None)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mq_timedsend(
+    mqdes: CInt,
+    msg: *const CChar,
+    len: usize,
+    prio: u32,
+    abs: *const core::ffi::c_void,
+) -> CInt {
+    mq_send_impl(mqdes, msg, len, prio, Some(abs))
+}
+
+unsafe fn mq_deadline(abs: Option<*const core::ffi::c_void>, timed: &mut bool) -> u64 {
+    *timed = false;
+    if let Some(p) = abs {
+        if !p.is_null() {
+            let ts = core::slice::from_raw_parts(p as *const i64, 2);
+            if ts[0] >= 0 && ts[1] >= 0 && ts[1] < 1_000_000_000 {
+                *timed = true;
+                return (ts[0] as u64) * 1_000_000_000 + ts[1] as u64;
+            }
+        }
+    }
     0
+}
+
+unsafe fn mq_clock_realtime_ns() -> u64 {
+    let mut now = [0i64; 2];
+    syscall4(113, 0, now.as_mut_ptr() as usize, 0, 0);
+    (now[0] as u64) * 1_000_000_000 + now[1] as u64
+}
+
+unsafe fn mq_send_impl(
+    mqdes: CInt,
+    msg: *const CChar,
+    len: usize,
+    prio: u32,
+    abs: Option<*const core::ffi::c_void>,
+) -> CInt {
+    if mqdes < 0 || msg.is_null() || prio >= MQ_PRIO_MAX {
+        return set_errno(22);
+    }
+    if mq_fd_flags(mqdes).is_none() {
+        return set_errno(9);
+    }
+    let nonblock = mq_is_nonblock(mqdes);
+    let mut timed = false;
+    let deadline = mq_deadline(abs, &mut timed);
+    loop {
+        let lf = mq_lock(mqdes);
+        if lf < 0 {
+            return -1;
+        }
+        let state = mq_state_ensure(mqdes, lf, false, None);
+        let (maxmsg, msgsize, count) = if state != 0 {
+            let st = &*(state as *const MqSharedState);
+            mq_state_reconcile(state, lf);
+            (
+                st.maxmsg.load(Ordering::Relaxed),
+                st.msgsize.load(Ordering::Relaxed),
+                st.curmsgs.load(Ordering::Relaxed),
+            )
+        } else {
+            let (mx, sz) = mq_legacy_limits(lf);
+            (mx, sz, mq_count_dir(lf) as i64)
+        };
+        if len > msgsize as usize {
+            mq_unlock(lf);
+            return set_errno(90); // EMSGSIZE
+        }
+        if count >= maxmsg {
+            mq_unlock(lf);
+            if nonblock {
+                return set_errno(11); // EAGAIN
+            }
+            if timed && mq_clock_realtime_ns() >= deadline {
+                return set_errno(110); // ETIMEDOUT
+            }
+            let ts = [0i64, 2_000_000];
+            syscall4(115, ts.as_ptr() as usize, 0, 0, 0);
+            continue;
+        }
+        if state != 0 {
+            (*(state as *const MqSharedState))
+                .dirty
+                .store(1, Ordering::Release);
+        }
+        let r = mq_send_file(lf, msg, len, prio);
+        if r < 0 {
+            // Cleanup can itself fail after a partial create.  Keep dirty set
+            // so the next operation recounts instead of trusting curmsgs.
+            mq_unlock(lf);
+            return r;
+        }
+        if state != 0 {
+            let st = &*(state as *const MqSharedState);
+            st.curmsgs.store(count + 1, Ordering::Release);
+            st.dirty.store(0, Ordering::Release);
+        }
+        let mut notify = MqNotifyRaw::empty();
+        let has_notify = count == 0 && mq_take_notify(lf, &mut notify);
+        mq_unlock(lf);
+        if has_notify {
+            mq_notify_deliver(&notify);
+        }
+        return 0;
+    }
 }
 
 #[no_mangle]
@@ -3990,17 +4561,6 @@ pub unsafe extern "C" fn mq_receive(
     prio_out: *mut u32,
 ) -> isize {
     mq_receive_impl(mqdes, msg, len, prio_out, None)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn mq_timedsend(
-    mqdes: CInt,
-    msg: *const CChar,
-    len: usize,
-    prio: u32,
-    _abs: *const core::ffi::c_void,
-) -> CInt {
-    mq_send_impl(mqdes, msg, len, prio)
 }
 
 #[no_mangle]
@@ -4024,78 +4584,168 @@ unsafe fn mq_receive_impl(
     if mqdes < 0 || msg.is_null() {
         return set_errno(22) as isize;
     }
-    let nonblock = mq_is_nonblock(mqdes);
-    // Deadline from an absolute CLOCK_REALTIME timespec, if one was given.
-    let mut deadline_ns: u64 = 0;
-    let mut timed = false;
-    if let Some(p) = abs {
-        if !p.is_null() {
-            let ts = core::slice::from_raw_parts(p as *const i64, 2);
-            deadline_ns = (ts[0] as u64) * 1_000_000_000 + (ts[1] as u64);
-            timed = true;
-        }
+    if mq_fd_flags(mqdes).is_none() {
+        return set_errno(9) as isize;
     }
+    let nonblock = mq_is_nonblock(mqdes);
+    let mut timed = false;
+    let deadline = mq_deadline(abs, &mut timed);
     loop {
-        let mut best = [0u8; 64];
-        let mut best_len = 0usize;
-        let mut best_prio = 0u32;
-        if mq_pick(mqdes, &mut best, &mut best_len, &mut best_prio) {
-            let fd = syscall4(SYS_OPENAT, mqdes as usize, best.as_ptr() as usize, 0, 0);
-            if fd < 0 {
-                continue;
-            }
-            let r = syscall4(SYS_READ, fd as usize, msg as usize, len, 0) as isize;
-            syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
-            unlinkat(mqdes, best.as_ptr() as *const CChar, 0);
-            if r < 0 {
-                return -1;
-            }
-            if !prio_out.is_null() {
-                core::ptr::write_volatile(prio_out, best_prio);
-            }
-            return r;
+        let lf = mq_lock(mqdes);
+        if lf < 0 {
+            return -1;
         }
+        let state = mq_state_ensure(mqdes, lf, false, None);
+        let (msgsize, count) = if state != 0 {
+            let st = &*(state as *const MqSharedState);
+            mq_state_reconcile(state, lf);
+            (
+                st.msgsize.load(Ordering::Relaxed),
+                st.curmsgs.load(Ordering::Relaxed),
+            )
+        } else {
+            let (_, sz) = mq_legacy_limits(lf);
+            (sz, mq_count_dir(lf) as i64)
+        };
+        if len < msgsize as usize {
+            mq_unlock(lf);
+            return set_errno(90) as isize; // EMSGSIZE
+        }
+        if count > 0 {
+            let mut best = [0u8; 64];
+            let mut best_len = 0usize;
+            let mut best_prio = 0u32;
+            if mq_pick(lf, &mut best, &mut best_len, &mut best_prio) {
+                let fd = syscall4(
+                    SYS_OPENAT,
+                    lf as usize,
+                    best.as_ptr() as usize,
+                    O_RDONLY0 as usize,
+                    0,
+                );
+                if fd < 0 {
+                    let e = *__errno_location();
+                    mq_unlock(lf);
+                    return set_errno(e) as isize;
+                }
+                let r = syscall4(SYS_READ, fd as usize, msg as usize, len, 0) as isize;
+                syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+                if r < 0 {
+                    let e = *__errno_location();
+                    mq_unlock(lf);
+                    return set_errno(e) as isize;
+                }
+                if state != 0 {
+                    (*(state as *const MqSharedState))
+                        .dirty
+                        .store(1, Ordering::Release);
+                }
+                if unlinkat(lf, best.as_ptr() as *const CChar, 0) < 0 {
+                    let e = *__errno_location();
+                    if state != 0 {
+                        let st = &*(state as *const MqSharedState);
+                        // The message file is still present; restore the
+                        // consistent snapshot and report the filesystem error.
+                        st.curmsgs.store(count, Ordering::Release);
+                        st.dirty.store(0, Ordering::Release);
+                    }
+                    mq_unlock(lf);
+                    return set_errno(e) as isize;
+                }
+                if state != 0 {
+                    let st = &*(state as *const MqSharedState);
+                    st.curmsgs.store((count - 1).max(0), Ordering::Release);
+                    st.dirty.store(0, Ordering::Release);
+                }
+                mq_unlock(lf);
+                if !prio_out.is_null() {
+                    core::ptr::write_volatile(prio_out, best_prio);
+                }
+                return r;
+            }
+            // The count and the directory disagreed (for example after a
+            // killed process).  Repair once while holding the queue lock.
+            if state != 0 {
+                (*(state as *const MqSharedState))
+                    .dirty
+                    .store(1, Ordering::Release);
+                mq_state_reconcile(state, lf);
+            }
+            mq_unlock(lf);
+            continue;
+        }
+        mq_unlock(lf);
         if nonblock {
             return set_errno(11) as isize;
         }
-        if timed {
-            // CLOCK_REALTIME, seconds since the epoch.
-            let mut rt: [i64; 2] = [0, 0];
-            syscall4(113, 0, rt.as_mut_ptr() as usize, 0, 0);
-            let now = (rt[0] as u64) * 1_000_000_000 + (rt[1] as u64);
-            if now >= deadline_ns {
-                return set_errno(110) as isize;
-            }
+        if timed && mq_clock_realtime_ns() >= deadline {
+            return set_errno(110) as isize;
         }
-        let ts = [0i64, 2_000_000]; // 2 ms
-        syscall4(115, ts.as_ptr() as usize, 0, 0, 0); // nanosleep
+        let ts = [0i64, 2_000_000];
+        syscall4(115, ts.as_ptr() as usize, 0, 0, 0);
     }
 }
 
-/// struct mq_attr: four longs, plus reserved space. We answer what the queue
-/// actually is: unlimited messages, and the flag this handle was opened with.
 #[no_mangle]
 pub unsafe extern "C" fn mq_getattr(mqdes: CInt, attr: *mut i64) -> CInt {
     if mqdes < 0 || attr.is_null() {
-        return set_errno(22);
+        return set_errno(14);
     }
-    let fl = syscall4(25, mqdes as usize, F_GETFL as usize, 0, 0);
-    let nonblock = fl >= 0 && (fl as CInt) & MQ_FLAGS_NONBLOCK != 0;
-    let a = attr;
+    let fl = match mq_fd_flags(mqdes) {
+        Some(v) => v,
+        None => return set_errno(9),
+    };
+    let state = mq_state_cached(mqdes);
+    let (maxmsg, msgsize, curmsgs) = if state != 0 {
+        let st = &*(state as *const MqSharedState);
+        if st.dirty.load(Ordering::Acquire) != 0 {
+            let lf = mq_lock(mqdes);
+            if lf >= 0 {
+                mq_state_reconcile(state, lf);
+                mq_unlock(lf);
+            }
+        }
+        (
+            st.maxmsg.load(Ordering::Relaxed),
+            st.msgsize.load(Ordering::Relaxed),
+            st.curmsgs.load(Ordering::Relaxed),
+        )
+    } else {
+        let lf = match mq_lock(mqdes) {
+            fd if fd >= 0 => fd,
+            _ => return -1,
+        };
+        let state = mq_state_ensure(mqdes, lf, true, None);
+        let out = if state != 0 {
+            let st = &*(state as *const MqSharedState);
+            mq_state_reconcile(state, lf);
+            (
+                st.maxmsg.load(Ordering::Relaxed),
+                st.msgsize.load(Ordering::Relaxed),
+                st.curmsgs.load(Ordering::Relaxed),
+            )
+        } else {
+            let (mx, sz) = mq_legacy_limits(lf);
+            (mx, sz, mq_count_dir(lf) as i64)
+        };
+        mq_unlock(lf);
+        out
+    };
+    let out = attr;
     core::ptr::write_volatile(
-        a,
-        if nonblock {
+        out,
+        if fl & MQ_FLAGS_NONBLOCK != 0 {
             MQ_FLAGS_NONBLOCK as i64
         } else {
             0
         },
     );
-    core::ptr::write_volatile(a.add(1), 0); // mq_maxmsg: unbounded
-    core::ptr::write_volatile(a.add(2), 8192); // mq_msgsize ceiling we honour
-    core::ptr::write_volatile(a.add(3), mq_count(mqdes) as i64);
+    core::ptr::write_volatile(out.add(1), maxmsg);
+    core::ptr::write_volatile(out.add(2), msgsize);
+    core::ptr::write_volatile(out.add(3), curmsgs);
     let mut i = 4;
     while i < 8 {
-        core::ptr::write_volatile(a.add(i), 0);
+        core::ptr::write_volatile(out.add(i), 0);
         i += 1;
     }
     0
@@ -4104,33 +4754,97 @@ pub unsafe extern "C" fn mq_getattr(mqdes: CInt, attr: *mut i64) -> CInt {
 #[no_mangle]
 pub unsafe extern "C" fn mq_setattr(mqdes: CInt, attr: *const i64, old: *mut i64) -> CInt {
     if mqdes < 0 {
-        return set_errno(22);
+        return set_errno(9);
     }
+    let cur = match mq_fd_flags(mqdes) {
+        Some(v) => v,
+        None => return set_errno(9),
+    };
     if !old.is_null() {
-        mq_getattr(mqdes, old);
+        let r = mq_getattr(mqdes, old);
+        if r < 0 {
+            return r;
+        }
     }
     if attr.is_null() {
         return 0;
     }
-    let want = core::ptr::read_volatile(attr);
-    let cur = syscall4(25, mqdes as usize, F_GETFL as usize, 0, 0) as CInt;
-    if cur >= 0 {
-        let mut fl = cur;
-        if want & (MQ_FLAGS_NONBLOCK as i64) != 0 {
-            fl |= MQ_FLAGS_NONBLOCK;
-        } else {
-            fl &= !MQ_FLAGS_NONBLOCK;
-        }
-        syscall4(25, mqdes as usize, 4 /* F_SETFL */, fl as usize, 0);
+    let want = core::ptr::read_volatile(attr) as CInt;
+    if want & !(MQ_FLAGS_NONBLOCK as CInt) != 0 {
+        return set_errno(22);
     }
-    0
+    let set = (cur & !(MQ_FLAGS_NONBLOCK as CInt)) | (want & MQ_FLAGS_NONBLOCK);
+    let r = syscall4(25, mqdes as usize, F_SETFL as usize, set as usize, 0) as CInt;
+    if r < 0 {
+        set_errno(9)
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mq_notify(_mqdes: CInt, _sev: *const core::ffi::c_void) -> CInt {
-    // No kernel notification: a program that only registers it keeps working,
-    // one that waits on it never will. Documented in docs/design/ipc.md.
-    set_errno(95) // EOPNOTSUPP
+pub unsafe extern "C" fn mq_notify(mqdes: CInt, sev: *const core::ffi::c_void) -> CInt {
+    if mqdes < 0 || mq_fd_flags(mqdes).is_none() {
+        return set_errno(9);
+    }
+    let lf = mq_lock(mqdes);
+    if lf < 0 {
+        return -1;
+    }
+    if sev.is_null() {
+        unlinkat(lf, MQ_NOTIFY_NAME.as_ptr() as *const CChar, 0);
+        mq_unlock(lf);
+        return 0;
+    }
+    if let Some(old) = mq_notify_read(lf) {
+        if mq_notify_alive(&old) {
+            mq_unlock(lf);
+            return set_errno(16); // EBUSY
+        }
+        unlinkat(lf, MQ_NOTIFY_NAME.as_ptr() as *const CChar, 0);
+    }
+    let p = sev as *const u8;
+    let value = core::ptr::read_unaligned(p.add(0) as *const i64);
+    let signo = core::ptr::read_unaligned(p.add(8) as *const i32);
+    let kind = core::ptr::read_unaligned(p.add(12) as *const i32);
+    if kind == SIGEV_THREAD {
+        mq_unlock(lf);
+        return set_errno(95);
+    }
+    if kind != SIGEV_SIGNAL && kind != SIGEV_NONE && kind != SIGEV_THREAD_ID {
+        mq_unlock(lf);
+        return set_errno(22);
+    }
+    if (kind == SIGEV_SIGNAL || kind == SIGEV_THREAD_ID) && (signo <= 0 || signo >= 65) {
+        mq_unlock(lf);
+        return set_errno(22);
+    }
+    let pid = syscall4(172, 0, 0, 0, 0) as i32;
+    let tid = if kind == SIGEV_THREAD_ID {
+        let t = core::ptr::read_unaligned(p.add(16) as *const i32);
+        if t <= 0 {
+            mq_unlock(lf);
+            return set_errno(22);
+        }
+        t
+    } else {
+        0
+    };
+    let n = MqNotifyRaw {
+        pid,
+        starttime: proc_starttime(pid).unwrap_or(0),
+        tid,
+        kind,
+        signo: if kind == SIGEV_NONE { 0 } else { signo },
+        value,
+    };
+    let r = mq_notify_write(lf, &n);
+    mq_unlock(lf);
+    if r < 0 {
+        r
+    } else {
+        0
+    }
 }
 
 unsafe fn virt_mount_text(info: bool) -> usize {
@@ -4856,7 +5570,7 @@ unsafe fn synth_sysvipc(p: &[u8], at: &mut usize) {
     if p == b"/proc/sysvipc/sem" {
         vt_put(at, b"       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n");
         ipc_each(b"/run/husk/ipc/sem\0", |id| {
-            let mut m = [0i64; 4];
+            let mut m = [0i64; 7];
             if !sem_read_meta(id, &mut m) {
                 return;
             }
@@ -4867,7 +5581,11 @@ unsafe fn synth_sysvipc(p: &[u8], at: &mut usize) {
             vt_oct(at, m[2] as u32);
             vt_put(at, b" ");
             vt_num(at, m[1] as u64);
-            vt_put(at, b" 0 0 0 0 0 0\n");
+            vt_put(at, b" 0 0 0 0 ");
+            vt_num(at, m[4] as u64);
+            vt_put(at, b" ");
+            vt_num(at, m[5] as u64);
+            vt_put(at, b"\n");
         });
         return;
     }
@@ -4877,13 +5595,16 @@ unsafe fn synth_sysvipc(p: &[u8], at: &mut usize) {
         if !msg_read_meta(id, &mut m) {
             return;
         }
+        let (qnum, cbytes) = msg_usage(id);
         vt_num(at, m[0] as u64);
         vt_put(at, b" ");
         vt_num(at, id as u64);
         vt_put(at, b" ");
         vt_oct(at, m[1] as u32);
-        vt_put(at, b" 0 ");
-        vt_num(at, msg_count(id) as u64);
+        vt_put(at, b" ");
+        vt_num(at, cbytes as u64);
+        vt_put(at, b" ");
+        vt_num(at, qnum as u64);
         vt_put(at, b" ");
         vt_num(at, m[4] as u64);
         vt_put(at, b" ");
@@ -10021,6 +10742,9 @@ pub unsafe extern "C" fn close(fd: CInt) -> CInt {
 /// The caller closes the descriptor itself: inside `close_range()` the raw
 /// close loop must not recurse through this exported `close()` entry point.
 unsafe fn forget_fake_fd(fd: CInt) {
+    if fd >= 0 {
+        mq_forget_fd(fd);
+    }
     if fd >= 0 && v4l2_is_fake(fd) {
         v4l2_forget(fd);
     }
@@ -10214,6 +10938,7 @@ pub unsafe extern "C" fn dup(fd: CInt) -> CInt {
     let r = ret_or_errno(syscall4(SYS_DUP, fd as usize, 0, 0, 0));
     if r >= 0 {
         cache_drop_fd(r);
+        mq_forget_fd(r);
         drm_inherit_fake(fd, r);
         adreno_inherit(fd, r);
     }
@@ -10230,6 +10955,7 @@ pub unsafe extern "C" fn dup2(fd: CInt, newfd: CInt) -> CInt {
     let r = ret_or_errno(syscall4(SYS_DUP3, fd as usize, newfd as usize, 0, 0));
     if r >= 0 {
         cache_drop_fd(r);
+        mq_forget_fd(r);
         drm_inherit_fake(fd, r);
         adreno_inherit(fd, r);
         v4l2_forget_target(r);
@@ -10248,6 +10974,7 @@ pub unsafe extern "C" fn dup3(fd: CInt, newfd: CInt, flags: CInt) -> CInt {
     ));
     if r >= 0 {
         cache_drop_fd(r);
+        mq_forget_fd(r);
         drm_inherit_fake(fd, r);
         adreno_inherit(fd, r);
         v4l2_forget_target(r);
@@ -17277,6 +18004,7 @@ pub unsafe extern "C" fn fcntl(fd: CInt, cmd: CInt, arg: usize) -> CInt {
     const F_DUPFD_CLOEXEC: CInt = 1030;
     if r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
         cache_drop_fd(r as CInt);
+        mq_forget_fd(r as CInt);
         drm_inherit_fake(fd, r as CInt);
         adreno_inherit(fd, r as CInt);
     }
@@ -17985,19 +18713,25 @@ unsafe fn shmctl_locked(shmid: CInt, cmd: CInt, buf: usize) -> CInt {
 
 // ------------------------------------------------ SysV IPC: semaphores ---
 //
-// Same problem as shared memory (`semget` is ENOSYS here) and the same shape
-// of answer: the counting semaphores live in a small file, and every
-// check-and-update happens under `flock` on that file, so the all-or-nothing
-// rule of `semop` holds across processes without a broker in between.
+// The kernel has SysV IPC compiled out.  Counting semaphores are represented
+// by a small value file and an inode flock, so check-and-update is atomic
+// across processes without a global lock.  Per-process undo records and
+// waiter records live beside the set; dead entries are reaped lazily using
+// pid+starttime, which also makes PID reuse harmless.
 //
-//   /run/husk/ipc/sem/<id>     nsems int32 values
-//   /run/husk/ipc/sem/<id>.m   key nsems mode rmid
+//   /run/husk/ipc/sem/<id>                  nsems int32 values
+//   /run/husk/ipc/sem/<id>.m                metadata (7 integers)
+//   /run/husk/ipc/undo/<id>/<pid>_<start>   SEM_UNDO net deltas
+//   /run/husk/ipc/wait/<id>/<pid>_<start>   blocked operations
 
 const IPC_SEM: &[u8] = b"/run/husk/ipc/sem\0";
+const IPC_UNDO: &[u8] = b"/run/husk/ipc/undo\0";
+const IPC_WAIT: &[u8] = b"/run/husk/ipc/wait\0";
 const SYS_PREAD: usize = 67;
 const SYS_PWRITE: usize = 68;
 const SEM_MAX: usize = 128;
-const SEM_UNDO: CInt = 0o1000;
+const SEMVMX: i32 = 32767;
+const SEM_UNDO: CInt = 0x1000;
 const IPC_NOWAIT: CInt = 0o4000;
 const SETVAL: CInt = 16;
 const GETVAL: CInt = 12;
@@ -18006,10 +18740,49 @@ const GETNCNT: CInt = 14;
 const GETZCNT: CInt = 15;
 const GETALL: CInt = 13;
 const SETALL: CInt = 17;
+const SEM_LIVE_NAME: &[u8] = b".husk-live\0";
+const SEM_LIVE_SIZE: usize = 4096;
+const SEM_LIVE_MAGIC: u64 = 0x4853_4b53_454d_4c31; // "HSKSEML1"
+const SEM_LIVE_CACHE_SLOTS: usize = 64;
+const SYS_FSTAT_NR: usize = 80;
+
+#[repr(C)]
+struct SemLiveState {
+    magic: AtomicU64,
+    otime: AtomicI64,
+    ctime: AtomicI64,
+    last_pid: AtomicI64,
+    has_undo: AtomicU32,
+}
+
+#[repr(C)]
+struct SemLiveCacheSlot {
+    id: AtomicI32,
+    addr: AtomicUsize,
+}
+
+static SEM_LIVE_CACHE: [SemLiveCacheSlot; SEM_LIVE_CACHE_SLOTS] = [const {
+    SemLiveCacheSlot {
+        id: AtomicI32::new(0),
+        addr: AtomicUsize::new(0),
+    }
+}; SEM_LIVE_CACHE_SLOTS];
+static SEM_LIVE_CACHE_LOCK: AtomicU8 = AtomicU8::new(0);
+
+/// Linux's `struct sembuf`: three 16-bit fields, packed on every Linux ABI.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct SembufRaw {
+    num: u16,
+    op: i16,
+    flg: i16,
+}
 
 unsafe fn sem_mkdirs() {
     ipc_mkdirs();
     mkdirat(AT_FDCWD, IPC_SEM.as_ptr() as *const CChar, 0o700);
+    mkdirat(AT_FDCWD, IPC_UNDO.as_ptr() as *const CChar, 0o700);
+    mkdirat(AT_FDCWD, IPC_WAIT.as_ptr() as *const CChar, 0o700);
 }
 
 unsafe fn sem_meta_path(id: i32, out: &mut [u8; 96]) -> usize {
@@ -18022,22 +18795,169 @@ unsafe fn sem_val_path(id: i32, out: &mut [u8; 96]) -> usize {
     out.iter().position(|c| *c == 0).unwrap_or(0)
 }
 
-/// key nsems mode rmid
-unsafe fn sem_read_meta(id: i32, out: &mut [i64; 4]) -> bool {
+unsafe fn sem_live_path(id: i32, out: &mut [u8; 96]) -> usize {
+    ipc_name(b"/run/husk/ipc/sem/", id as i64, b".live\0", out);
+    out.iter().position(|c| *c == 0).unwrap_or(0)
+}
+
+unsafe fn sem_live_cache_lock() {
+    while SEM_LIVE_CACHE_LOCK
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+unsafe fn sem_live_cache_unlock() {
+    SEM_LIVE_CACHE_LOCK.store(0, Ordering::Release);
+}
+
+unsafe fn sem_live_cached(id: i32) -> usize {
+    if id <= 0 {
+        return 0;
+    }
+    let slot = &SEM_LIVE_CACHE[(id as usize) & (SEM_LIVE_CACHE_SLOTS - 1)];
+    if slot.id.load(Ordering::Acquire) == id {
+        slot.addr.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+unsafe fn sem_live_cache_publish(id: i32, addr: usize) -> (usize, bool) {
+    if id <= 0 {
+        return (addr, true);
+    }
+    let slot = &SEM_LIVE_CACHE[(id as usize) & (SEM_LIVE_CACHE_SLOTS - 1)];
+    sem_live_cache_lock();
+    let cur = slot.id.load(Ordering::Relaxed);
+    if cur == id {
+        let old = slot.addr.load(Ordering::Relaxed);
+        sem_live_cache_unlock();
+        if addr != 0 {
+            syscall4(SYS_MUNMAP_NR, addr, SEM_LIVE_SIZE, 0, 0);
+        }
+        return (old, false);
+    }
+    if cur == 0 {
+        slot.addr.store(addr, Ordering::Relaxed);
+        slot.id.store(id, Ordering::Release);
+        sem_live_cache_unlock();
+        return (addr, false);
+    }
+    sem_live_cache_unlock();
+    (addr, true)
+}
+
+unsafe fn sem_live_release(addr: usize, owned: bool) {
+    if owned && addr != 0 {
+        syscall4(SYS_MUNMAP_NR, addr, SEM_LIVE_SIZE, 0, 0);
+    }
+}
+
+unsafe fn sem_live_map(id: i32, create: bool) -> usize {
+    let mut p = [0u8; 96];
+    let n = sem_live_path(id, &mut p);
+    let mut flags = 0o2 | O_CLOEXEC;
+    if create {
+        flags |= 0o100;
+    }
+    let fd = openat(AT_FDCWD, p[..n].as_ptr() as *const CChar, flags, 0o600);
+    if fd < 0 {
+        return 0;
+    }
+    if syscall4(SYS_FTRUNCATE_NR, fd as usize, SEM_LIVE_SIZE, 0, 0) < 0 {
+        let e = *__errno_location();
+        rc::close(fd);
+        set_errno(e);
+        return 0;
+    }
+    let addr = syscall6(SYS_MMAP_NR, 0, SEM_LIVE_SIZE, 1 | 2, 1, fd as usize, 0);
+    rc::close(fd);
+    if addr as isize == -1 {
+        0
+    } else {
+        addr as usize
+    }
+}
+
+/// Shared dynamic semaphore metadata, cached by set id.  `semop` needs only
+/// this mapping plus the value-inode lock; it never reopens the text `.m` file
+/// or rewrites timestamps on every operation.
+unsafe fn sem_live_acquire(id: i32) -> (usize, bool) {
+    let cached = sem_live_cached(id);
+    if cached != 0 {
+        return (cached, false);
+    }
+    let addr = sem_live_map(id, true);
+    if addr == 0 {
+        return (0, false);
+    }
+    let live = &*(addr as *const SemLiveState);
+    if live.magic.load(Ordering::Acquire) != SEM_LIVE_MAGIC {
+        let mut m = [0i64; 7];
+        if !sem_read_meta(id, &mut m) {
+            syscall4(SYS_MUNMAP_NR, addr, SEM_LIVE_SIZE, 0, 0);
+            return (0, false);
+        }
+        live.otime.store(m[4], Ordering::Relaxed);
+        live.ctime.store(m[5], Ordering::Relaxed);
+        live.last_pid.store(m[6], Ordering::Relaxed);
+        // Existing sets can carry legacy undo records created before the live
+        // mapping existed. Scan once, then clear this after the directory is
+        // known to be empty.
+        live.has_undo.store(1, Ordering::Release);
+        live.magic.store(SEM_LIVE_MAGIC, Ordering::Release);
+    }
+    sem_live_cache_publish(id, addr)
+}
+
+unsafe fn sem_fd_nsems(fd: CInt) -> Option<usize> {
+    let mut st = [0u8; 128];
+    if syscall4(SYS_FSTAT_NR, fd as usize, st.as_mut_ptr() as usize, 0, 0) < 0 {
+        return None;
+    }
+    let nlink = u32::from_ne_bytes([st[20], st[21], st[22], st[23]]);
+    if nlink == 0 {
+        return None;
+    }
+    let size = i64::from_ne_bytes([
+        st[48], st[49], st[50], st[51], st[52], st[53], st[54], st[55],
+    ]);
+    if size <= 0 || size % 4 != 0 {
+        return None;
+    }
+    let n = (size / 4) as usize;
+    if n == 0 || n > SEM_MAX {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// key nsems mode rmid sem_otime sem_ctime last_pid
+unsafe fn sem_read_meta(id: i32, out: &mut [i64; 7]) -> bool {
     let mut p = [0u8; 96];
     let n = sem_meta_path(id, &mut p);
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 192];
     let r = ipc_read_file(&p[..n], &mut buf);
     if r <= 0 {
         return false;
     }
-    ipc_parse_ints(&buf[..r as usize], out) == 4
+    let mut v = [0i64; 7];
+    let got = ipc_parse_ints(&buf[..r as usize], &mut v);
+    if got < 4 {
+        return false;
+    }
+    out[..got].copy_from_slice(&v[..got]);
+    true
 }
 
-unsafe fn sem_write_meta(id: i32, m: &[i64; 4]) -> CInt {
+unsafe fn sem_write_meta(id: i32, m: &[i64; 7]) -> CInt {
     let mut p = [0u8; 96];
     let n = sem_meta_path(id, &mut p);
-    let mut b = [0u8; 96];
+    let mut b = [0u8; 160];
     let mut at = 0usize;
     for v in m.iter() {
         ipc_put_dec(&mut b, &mut at, *v);
@@ -18047,6 +18967,108 @@ unsafe fn sem_write_meta(id: i32, m: &[i64; 4]) -> CInt {
     b[at] = b'\n';
     at += 1;
     ipc_write_file(&p[..n], &b[..at])
+}
+
+unsafe fn sem_aux_dir(base: &[u8], id: i32, out: &mut [u8; 96]) -> usize {
+    let mut at = 0usize;
+    out[..base.len()].copy_from_slice(base);
+    at += base.len();
+    ipc_put_dec(out, &mut at, id as i64);
+    out[at] = 0;
+    at
+}
+
+unsafe fn sem_aux_name(pid: i32, start: u64, out: &mut [u8; 48]) -> usize {
+    let mut at = 0usize;
+    ipc_put_dec(out, &mut at, pid as i64);
+    out[at] = b'_';
+    at += 1;
+    // proc_starttime is non-negative in practice and fits in i64.
+    ipc_put_dec(out, &mut at, start as i64);
+    out[at] = 0;
+    at
+}
+
+unsafe fn sem_pid_start_name(name: &[u8]) -> Option<(i32, u64)> {
+    let mut i = 0usize;
+    let mut pid = 0i64;
+    let mut any = false;
+    while i < name.len() && name[i].is_ascii_digit() {
+        pid = pid * 10 + (name[i] - b'0') as i64;
+        i += 1;
+        any = true;
+    }
+    if !any || i == 0 || i >= name.len() || name[i] != b'_' {
+        return None;
+    }
+    i += 1;
+    let mut start = 0u64;
+    let mut any2 = false;
+    while i < name.len() && name[i].is_ascii_digit() {
+        start = start * 10 + (name[i] - b'0') as u64;
+        i += 1;
+        any2 = true;
+    }
+    if !any2 || i != name.len() {
+        return None;
+    }
+    Some((pid as i32, start))
+}
+
+unsafe fn sem_proc_identity() -> (i32, u64) {
+    let pid = syscall4(172, 0, 0, 0, 0) as i32;
+    (pid, proc_starttime(pid).unwrap_or(0))
+}
+
+unsafe fn sem_proc_alive(pid: i32, start: u64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    match proc_starttime(pid) {
+        Some(now) => start == 0 || now == start,
+        None => syscall4(SYS_KILL_NR, pid as usize, 0, 0, 0) == 0,
+    }
+}
+
+unsafe fn sem_read_values_fd(fd: CInt, out: &mut [i32; SEM_MAX], n: usize) -> bool {
+    // One contiguous pread for the whole set: the old per-element loop paid
+    // n syscalls on the semop hot path, which is pure emulation overhead.
+    let bytes = n * core::mem::size_of::<i32>();
+    if bytes == 0 {
+        return true;
+    }
+    syscall4(SYS_PREAD, fd as usize, out.as_mut_ptr() as usize, bytes, 0) == bytes as isize
+}
+
+unsafe fn sem_write_values_fd(fd: CInt, vals: &[i32; SEM_MAX], n: usize) -> bool {
+    let bytes = n * core::mem::size_of::<i32>();
+    if bytes == 0 {
+        return true;
+    }
+    syscall4(SYS_PWRITE, fd as usize, vals.as_ptr() as usize, bytes, 0) == bytes as isize
+}
+
+/// A private fd carrying LOCK_EX on the value inode.  Every semop/semctl uses
+/// a fresh fd, so flock also excludes two threads sharing the process.
+unsafe fn sem_lock(id: i32) -> CInt {
+    let mut p = [0u8; 96];
+    let n = sem_val_path(id, &mut p);
+    let fd = openat(AT_FDCWD, p.as_ptr() as *const CChar, 0o2, 0);
+    if fd < 0 {
+        return -1;
+    }
+    let r = syscall4(SYS_FLOCK_NR, fd as usize, 2, 0, 0);
+    if r < 0 {
+        let e = *__errno_location();
+        rc::close(fd);
+        return set_errno(e);
+    }
+    fd
+}
+
+unsafe fn sem_unlock(fd: CInt) {
+    syscall4(SYS_FLOCK_NR, fd as usize, 8, 0, 0);
+    rc::close(fd);
 }
 
 unsafe fn sem_get(id: i32, idx: usize) -> i32 {
@@ -18066,9 +19088,10 @@ unsafe fn sem_get(id: i32, idx: usize) -> i32 {
     );
     rc::close(fd);
     if r != 4 {
-        return -1;
+        -1
+    } else {
+        v
     }
-    v
 }
 
 unsafe fn sem_set(id: i32, idx: usize, v: i32) -> bool {
@@ -18089,26 +19112,346 @@ unsafe fn sem_set(id: i32, idx: usize, v: i32) -> bool {
     r == 4
 }
 
-/// Locks the value file for a whole semop, so "check every op, then apply every
-/// op" is atomic against other processes and other threads.
-unsafe fn sem_lock(id: i32) -> CInt {
-    let mut p = [0u8; 96];
-    let n = sem_val_path(id, &mut p);
-    let fd = openat(AT_FDCWD, p.as_ptr() as *const CChar, 0o2, 0);
-    if fd < 0 {
-        return -1;
-    }
-    let r = syscall4(SYS_FLOCK_NR, fd as usize, 2, 0, 0);
-    if r < 0 {
-        rc::close(fd);
-        return ret_or_errno(r);
-    }
-    fd
+unsafe fn sem_now_secs() -> i64 {
+    let mut ts = [0i64; 2];
+    syscall4(113, 0, ts.as_mut_ptr() as usize, 0, 0);
+    ts[0]
 }
 
-unsafe fn sem_unlock(fd: CInt) {
-    syscall4(SYS_FLOCK_NR, fd as usize, 8, 0, 0);
-    rc::close(fd);
+/// Read the current process's net SEM_UNDO deltas.  The file is indexed by
+/// semaphore number and contains only signed decimal integers.
+unsafe fn sem_undo_read(id: i32, pid: i32, start: u64, out: &mut [i64; SEM_MAX], n: usize) {
+    for i in 0..n {
+        out[i] = 0;
+    }
+    let mut d = [0u8; 96];
+    let dn = sem_aux_dir(b"/run/husk/ipc/undo/", id, &mut d);
+    let mut name = [0u8; 48];
+    let nn = sem_aux_name(pid, start, &mut name);
+    let mut path = [0u8; 160];
+    path[..dn].copy_from_slice(&d[..dn]);
+    path[dn] = b'/';
+    path[dn + 1..dn + 1 + nn].copy_from_slice(&name[..nn]);
+    let mut b = [0u8; 4096];
+    let r = ipc_read_file(&path[..dn + 1 + nn], &mut b);
+    if r <= 0 {
+        return;
+    }
+    let mut v = [0i64; SEM_MAX];
+    let got = ipc_parse_ints(&b[..r as usize], &mut v);
+    let m = n.min(got);
+    out[..m].copy_from_slice(&v[..m]);
+}
+
+unsafe fn sem_undo_record(id: i32, nsems: usize, ops: &[SembufRaw], live: usize) {
+    // Most semop calls do not request undo.  Do not open/read/write the undo
+    // record unless at least one operation actually uses SEM_UNDO.
+    if live == 0 || !ops.iter().any(|o| o.flg & SEM_UNDO as i16 != 0) {
+        return;
+    }
+    let (pid, start) = sem_proc_identity();
+    let mut deltas = [0i64; SEM_MAX];
+    sem_undo_read(id, pid, start, &mut deltas, nsems);
+    for o in ops.iter() {
+        if o.flg & SEM_UNDO as i16 != 0 {
+            deltas[o.num as usize] += o.op as i64;
+        }
+    }
+    let mut d = [0u8; 96];
+    let dn = sem_aux_dir(b"/run/husk/ipc/undo/", id, &mut d);
+    mkdirat(AT_FDCWD, d.as_ptr() as *const CChar, 0o700);
+    let mut name = [0u8; 48];
+    let nn = sem_aux_name(pid, start, &mut name);
+    let mut path = [0u8; 160];
+    path[..dn].copy_from_slice(&d[..dn]);
+    path[dn] = b'/';
+    path[dn + 1..dn + 1 + nn].copy_from_slice(&name[..nn]);
+    let mut zero = true;
+    for i in 0..nsems {
+        if deltas[i] != 0 {
+            zero = false;
+            break;
+        }
+    }
+    if zero {
+        unlinkat(AT_FDCWD, path.as_ptr() as *const CChar, 0);
+        return;
+    }
+    let mut b = [0u8; 4096];
+    let mut at = 0usize;
+    for i in 0..nsems {
+        ipc_put_dec(&mut b, &mut at, deltas[i]);
+        if i + 1 < nsems {
+            b[at] = b' ';
+            at += 1;
+        }
+    }
+    b[at] = b'\n';
+    at += 1;
+    if ipc_write_file(&path[..dn + 1 + nn], &b[..at]) == 0 {
+        (*(live as *const SemLiveState))
+            .has_undo
+            .store(1, Ordering::Release);
+    }
+}
+
+/// Apply and remove undo records whose owning process is gone. Called while
+/// holding the value-inode lock, so no other semop on this set can interleave.
+/// `has_undo == 0` keeps ordinary non-UNDO semops from touching the directory.
+unsafe fn sem_undo_reap(id: i32, vals: &mut [i32; SEM_MAX], nsems: usize, live: usize) -> bool {
+    let live_ref = &*(live as *const SemLiveState);
+    if live_ref.has_undo.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut d = [0u8; 96];
+    let _dn = sem_aux_dir(b"/run/husk/ipc/undo/", id, &mut d);
+    let dfd = openat(
+        AT_FDCWD,
+        d.as_ptr() as *const CChar,
+        O_DIRECTORY | 0o4000,
+        0,
+    );
+    if dfd < 0 {
+        if *__errno_location() == 2 {
+            live_ref.has_undo.store(0, Ordering::Release);
+        }
+        return false;
+    }
+    let (me, ms) = sem_proc_identity();
+    let mut changed = false;
+    let mut has_live = false;
+    let mut buf = [0u8; 2048];
+    loop {
+        let r = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
+        if r <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < r as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 {
+                break;
+            }
+            let nm = &buf[off + 19..off + reclen];
+            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+            let nm = &nm[..len];
+            if nm != b"." && nm != b".." {
+                if let Some((pid, start)) = sem_pid_start_name(nm) {
+                    let own = pid == me && (ms == 0 || start == ms);
+                    if own || sem_proc_alive(pid, start) {
+                        has_live = true;
+                    } else {
+                        let fd = syscall4(
+                            SYS_OPENAT,
+                            dfd as usize,
+                            nm.as_ptr() as usize,
+                            (O_RDONLY0 as usize),
+                            0,
+                        ) as CInt;
+                        if fd >= 0 {
+                            let mut b = [0u8; 4096];
+                            let n = syscall4(
+                                SYS_READ,
+                                fd as usize,
+                                b.as_mut_ptr() as usize,
+                                b.len(),
+                                0,
+                            ) as isize;
+                            rc::close(fd);
+                            if n > 0 {
+                                let mut u = [0i64; SEM_MAX];
+                                let got = ipc_parse_ints(&b[..n as usize], &mut u);
+                                for i in 0..nsems.min(got) {
+                                    let next = vals[i].saturating_sub(u[i] as i32);
+                                    let clamped = next.clamp(0, SEMVMX);
+                                    if clamped != vals[i] {
+                                        vals[i] = clamped;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        unlinkat(dfd, nm.as_ptr() as *const CChar, 0);
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    rc::close(dfd);
+    if !has_live {
+        // Remove an empty/stale directory so ordinary non-UNDO semops do not
+        // pay for a getdents scan on every call.
+        let removed = unlinkat(AT_FDCWD, d.as_ptr() as *const CChar, 0x200);
+        if removed == 0 || *__errno_location() == 2 {
+            live_ref.has_undo.store(0, Ordering::Release);
+        }
+    } else {
+        live_ref.has_undo.store(1, Ordering::Release);
+    }
+    changed
+}
+unsafe fn sem_clear_aux_set(id: i32) {
+    for base in [
+        b"/run/husk/ipc/undo/".as_slice(),
+        b"/run/husk/ipc/wait/".as_slice(),
+    ] {
+        let mut d = [0u8; 96];
+        let dn = sem_aux_dir(base, id, &mut d);
+        let dfd = openat(
+            AT_FDCWD,
+            d.as_ptr() as *const CChar,
+            O_DIRECTORY | 0o4000,
+            0,
+        );
+        if dfd < 0 {
+            continue;
+        }
+        let mut buf = [0u8; 1024];
+        loop {
+            let r = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
+            if r <= 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off < r as usize {
+                let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                if reclen == 0 {
+                    break;
+                }
+                let nm = &buf[off + 19..off + reclen];
+                let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+                let nm = &nm[..len];
+                if nm != b"." && nm != b".." {
+                    unlinkat(dfd, nm.as_ptr() as *const CChar, 0);
+                }
+                off += reclen;
+            }
+        }
+        rc::close(dfd);
+        unlinkat(AT_FDCWD, d.as_ptr() as *const CChar, 0x200);
+    }
+}
+
+unsafe fn sem_wait_clear(id: i32) {
+    let (pid, start) = sem_proc_identity();
+    let mut d = [0u8; 96];
+    let dn = sem_aux_dir(b"/run/husk/ipc/wait/", id, &mut d);
+    let mut name = [0u8; 48];
+    let nn = sem_aux_name(pid, start, &mut name);
+    let mut path = [0u8; 160];
+    path[..dn].copy_from_slice(&d[..dn]);
+    path[dn] = b'/';
+    path[dn + 1..dn + 1 + nn].copy_from_slice(&name[..nn]);
+    unlinkat(AT_FDCWD, path.as_ptr() as *const CChar, 0);
+}
+
+unsafe fn sem_wait_record(id: i32, ops: &[SembufRaw]) {
+    let (pid, start) = sem_proc_identity();
+    let mut d = [0u8; 96];
+    let dn = sem_aux_dir(b"/run/husk/ipc/wait/", id, &mut d);
+    mkdirat(AT_FDCWD, d.as_ptr() as *const CChar, 0o700);
+    let mut name = [0u8; 48];
+    let nn = sem_aux_name(pid, start, &mut name);
+    let mut path = [0u8; 160];
+    path[..dn].copy_from_slice(&d[..dn]);
+    path[dn] = b'/';
+    path[dn + 1..dn + 1 + nn].copy_from_slice(&name[..nn]);
+    let mut b = [0u8; 2048];
+    let mut at = 0usize;
+    for (i, o) in ops.iter().enumerate() {
+        ipc_put_dec(&mut b, &mut at, o.num as i64);
+        b[at] = b' ';
+        at += 1;
+        ipc_put_dec(&mut b, &mut at, o.op as i64);
+        if i + 1 < ops.len() {
+            b[at] = b' ';
+            at += 1;
+        }
+    }
+    b[at] = b'\n';
+    at += 1;
+    ipc_write_file(&path[..dn + 1 + nn], &b[..at]);
+}
+
+/// Count processes currently blocked on a particular semaphore.  GETNCNT is
+/// the number waiting for a negative op (woken by an increase); GETZCNT is the
+/// number waiting for the value to become zero.
+unsafe fn sem_wait_counts(id: i32, target: i32) -> (i64, i64) {
+    let mut d = [0u8; 96];
+    let dn = sem_aux_dir(b"/run/husk/ipc/wait/", id, &mut d);
+    let dfd = openat(
+        AT_FDCWD,
+        d.as_ptr() as *const CChar,
+        O_DIRECTORY | 0o4000,
+        0,
+    );
+    if dfd < 0 {
+        return (0, 0);
+    }
+    let mut ncnt = 0i64;
+    let mut zcnt = 0i64;
+    let mut buf = [0u8; 2048];
+    loop {
+        let r = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
+        if r <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < r as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 {
+                break;
+            }
+            let nm = &buf[off + 19..off + reclen];
+            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+            let nm = &nm[..len];
+            if nm != b"." && nm != b".." {
+                if let Some((pid, start)) = sem_pid_start_name(nm) {
+                    if !sem_proc_alive(pid, start) {
+                        unlinkat(dfd, nm.as_ptr() as *const CChar, 0);
+                    } else {
+                        let fd = syscall4(
+                            SYS_OPENAT,
+                            dfd as usize,
+                            nm.as_ptr() as usize,
+                            (O_RDONLY0 as usize),
+                            0,
+                        ) as CInt;
+                        if fd >= 0 {
+                            let mut b = [0u8; 2048];
+                            let n = syscall4(
+                                SYS_READ,
+                                fd as usize,
+                                b.as_mut_ptr() as usize,
+                                b.len(),
+                                0,
+                            ) as isize;
+                            rc::close(fd);
+                            if n > 0 {
+                                let mut v = [0i64; SEM_MAX * 2];
+                                let got = ipc_parse_ints(&b[..n as usize], &mut v);
+                                let mut i = 0usize;
+                                while i + 1 < got {
+                                    if v[i] as i32 == target {
+                                        if v[i + 1] < 0 {
+                                            ncnt += 1;
+                                        } else if v[i + 1] == 0 {
+                                            zcnt += 1;
+                                        }
+                                    }
+                                    i += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    rc::close(dfd);
+    (ncnt, zcnt)
 }
 
 #[no_mangle]
@@ -18134,7 +19477,7 @@ unsafe fn semget_locked(key: i32, nsems: CInt, semflg: CInt) -> CInt {
     if !private {
         let id = keys_find(key);
         if id >= 0 {
-            let mut m = [0i64; 4];
+            let mut m = [0i64; 7];
             if !sem_read_meta(id, &mut m) {
                 keys_remove_id(id);
             } else {
@@ -18161,32 +19504,28 @@ unsafe fn semget_locked(key: i32, nsems: CInt, semflg: CInt) -> CInt {
     if fd < 0 {
         return -1;
     }
-    let zeros = [0i32; SEM_MAX];
-    syscall4(
-        SYS_PWRITE,
-        fd as usize,
-        zeros.as_ptr() as usize,
-        nsems as usize * 4,
-        0,
-    );
-    let _ = syscall4(46, fd as usize, nsems as usize * 4, 0, 0);
+    let mut vals = [0i32; SEM_MAX];
+    let ok = sem_write_values_fd(fd, &mut vals, nsems as usize);
     rc::close(fd);
-    let m = [key as i64, nsems as i64, (semflg as u32 & 0o777) as i64, 0];
+    if !ok {
+        return set_errno(5);
+    }
+    let m = [
+        key as i64,
+        nsems as i64,
+        (semflg as u32 & 0o777) as i64,
+        0,
+        0,
+        0,
+        0,
+    ];
     sem_write_meta(id, &m);
+    let (live, owned) = sem_live_acquire(id);
+    sem_live_release(live, owned);
     if !private {
         keys_add(key, id);
     }
     id
-}
-
-/// struct sembuf { unsigned short sem_num; short sem_op; short sem_flg; } — 6
-/// bytes, packed, and that is what crosses this ABI.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct SembufRaw {
-    num: u16,
-    op: i16,
-    flg: i16,
 }
 
 #[no_mangle]
@@ -18204,114 +19543,164 @@ pub unsafe extern "C" fn semtimedop(
     semop_impl(semid, sops, nsops, Some(timeout))
 }
 
+unsafe fn sem_timeout_ns(timeout: usize) -> Option<u64> {
+    if timeout == 0 {
+        return None;
+    }
+    let ts = core::slice::from_raw_parts(timeout as *const i64, 2);
+    if ts[0] < 0 || ts[1] < 0 || ts[1] >= 1_000_000_000 {
+        return Some(u64::MAX);
+    }
+    Some((ts[0] as u64) * 1_000_000_000 + ts[1] as u64)
+}
+
+unsafe fn sem_mono_ns() -> u64 {
+    let mut ts = [0i64; 2];
+    syscall4(113, 1, ts.as_mut_ptr() as usize, 0, 0);
+    (ts[0] as u64) * 1_000_000_000 + ts[1] as u64
+}
+
 unsafe fn semop_impl(semid: CInt, sops: usize, nsops: usize, timeout: Option<usize>) -> CInt {
     if sops == 0 || nsops == 0 || nsops > SEM_MAX {
         return set_errno(22);
     }
-    let mut m = [0i64; 4];
-    if !sem_read_meta(semid, &mut m) || m[3] != 0 {
+    let ops = core::slice::from_raw_parts(sops as *const SembufRaw, nsops);
+    let nowait = ops.iter().any(|o| o.flg & IPC_NOWAIT as i16 != 0);
+    let limit = match timeout {
+        Some(t) => sem_timeout_ns(t),
+        None => None,
+    };
+    if matches!(limit, Some(u64::MAX)) {
         return set_errno(22);
     }
-    let nsems = m[1] as usize;
-    let ops = core::slice::from_raw_parts(sops as *const SembufRaw, nsops);
-    for o in ops.iter() {
-        if o.num as usize >= nsems {
-            return set_errno(22);
-        }
-    }
-    // SEM_UNDO is not implemented; say so rather than silently changing the
-    // meaning of a program's semaphores.
-    for o in ops.iter() {
-        if o.flg & SEM_UNDO as i16 != 0 {
-            return set_errno(95); // EOPNOTSUPP
-        }
-    }
-    let nowait = ops.iter().any(|o| o.flg & IPC_NOWAIT as i16 != 0);
-    let mut deadline = [0i64; 2];
-    let timed = if let Some(t) = timeout {
-        if t != 0 {
-            let ts = core::slice::from_raw_parts(t as *const i64, 2);
-            deadline = [ts[0], ts[1]];
-        }
-        t != 0
-    } else {
-        false
-    };
-    let mut base = [0i64; 2];
-    if timed {
-        syscall4(113, 0, base.as_mut_ptr() as usize, 0, 0); // CLOCK_REALTIME
-    }
+    let started = sem_mono_ns();
+    let mut wait_recorded = false;
     loop {
         let fd = sem_lock(semid);
         if fd < 0 {
-            return -1;
-        }
-        // Read the whole set once.
-        let mut vals = [0i32; SEM_MAX];
-        let mut ok = true;
-        for i in 0..nsems {
-            let mut v = 0i32;
-            let r = syscall4(
-                SYS_PREAD,
-                fd as usize,
-                &mut v as *mut i32 as usize,
-                4,
-                i * 4,
-            );
-            if r != 4 {
-                ok = false;
-                break;
+            let e = *__errno_location();
+            if wait_recorded {
+                sem_wait_clear(semid);
             }
-            vals[i] = v;
+            return set_errno(if e == 2 { 22 } else { e });
         }
-        if !ok {
+        // The locked value inode is the source of truth: its size is nsems and
+        // st_nlink==0 catches an IPC_RMID that won the lock race with us.
+        let nsems = match sem_fd_nsems(fd) {
+            Some(n) => n,
+            None => {
+                sem_unlock(fd);
+                if wait_recorded {
+                    sem_wait_clear(semid);
+                }
+                return set_errno(22);
+            }
+        };
+        for o in ops.iter() {
+            if o.num as usize >= nsems {
+                sem_unlock(fd);
+                if wait_recorded {
+                    sem_wait_clear(semid);
+                }
+                return set_errno(22);
+            }
+        }
+        let (live, live_owned) = sem_live_acquire(semid);
+        if live == 0 {
             sem_unlock(fd);
+            if wait_recorded {
+                sem_wait_clear(semid);
+            }
             return set_errno(22);
         }
+        let mut vals = [0i32; SEM_MAX];
+        if !sem_read_values_fd(fd, &mut vals, nsems) {
+            sem_live_release(live, live_owned);
+            sem_unlock(fd);
+            if wait_recorded {
+                sem_wait_clear(semid);
+            }
+            return set_errno(22);
+        }
+        let undo_changed = sem_undo_reap(semid, &mut vals, nsems, live);
+        if undo_changed && !sem_write_values_fd(fd, &vals, nsems) {
+            sem_live_release(live, live_owned);
+            sem_unlock(fd);
+            if wait_recorded {
+                sem_wait_clear(semid);
+            }
+            return set_errno(5);
+        }
+        // Simulate all operations on a copy.  This is required when the same
+        // semaphore appears more than once in one semop array.
+        let mut trial = vals;
         let mut ready = true;
         for o in ops.iter() {
-            let v = vals[o.num as usize];
-            if o.op < 0 && v < -(o.op as i32) {
-                ready = false;
-                break;
-            }
-            if o.op == 0 && v != 0 {
+            let idx = o.num as usize;
+            let op = o.op as i32;
+            if op > 0 {
+                if trial[idx] + op > SEMVMX {
+                    sem_live_release(live, live_owned);
+                    sem_unlock(fd);
+                    if wait_recorded {
+                        sem_wait_clear(semid);
+                    }
+                    return set_errno(34); // ERANGE
+                }
+                trial[idx] += op;
+            } else if op < 0 {
+                if trial[idx] < -op {
+                    ready = false;
+                    break;
+                }
+                trial[idx] += op;
+            } else if trial[idx] != 0 {
                 ready = false;
                 break;
             }
         }
         if ready {
-            for o in ops.iter() {
-                vals[o.num as usize] += o.op as i32;
-            }
-            let mut wrote = true;
-            for i in 0..nsems {
-                let r = syscall4(
-                    SYS_PWRITE,
-                    fd as usize,
-                    &vals[i] as *const i32 as usize,
-                    4,
-                    i * 4,
-                );
-                if r != 4 {
-                    wrote = false;
+            if !sem_write_values_fd(fd, &trial, nsems) {
+                sem_live_release(live, live_owned);
+                sem_unlock(fd);
+                if wait_recorded {
+                    sem_wait_clear(semid);
                 }
+                return set_errno(5);
             }
+            sem_undo_record(semid, nsems, ops, live);
+            let now = sem_now_secs();
+            let live_ref = &*(live as *const SemLiveState);
+            live_ref.otime.store(now, Ordering::Release);
+            live_ref
+                .last_pid
+                .store(syscall4(172, 0, 0, 0, 0) as i64, Ordering::Release);
+            sem_live_release(live, live_owned);
             sem_unlock(fd);
-            return if wrote { 0 } else { set_errno(5) };
+            if wait_recorded {
+                sem_wait_clear(semid);
+            }
+            return 0;
         }
+        sem_live_release(live, live_owned);
         sem_unlock(fd);
         if nowait {
+            if wait_recorded {
+                sem_wait_clear(semid);
+            }
             return set_errno(11); // EAGAIN
         }
-        if timed {
-            let mut now = [0i64; 2];
-            syscall4(113, 0, now.as_mut_ptr() as usize, 0, 0);
-            let elapsed = (now[0] - base[0]) * 1_000_000_000 + (now[1] - base[1]);
-            let limit = deadline[0] * 1_000_000_000 + deadline[1];
-            if elapsed >= limit {
+        if let Some(lim) = limit {
+            if sem_mono_ns().saturating_sub(started) >= lim {
+                if wait_recorded {
+                    sem_wait_clear(semid);
+                }
                 return set_errno(110); // ETIMEDOUT
             }
+        }
+        if !wait_recorded {
+            sem_wait_record(semid, ops);
+            wait_recorded = true;
         }
         let ts = [0i64, 2_000_000];
         syscall4(115, ts.as_ptr() as usize, 0, 0, 0);
@@ -18320,106 +19709,323 @@ unsafe fn semop_impl(semid: CInt, sops: usize, nsops: usize, timeout: Option<usi
 
 #[no_mangle]
 pub unsafe extern "C" fn semctl(semid: CInt, semnum: CInt, cmd: CInt, arg: usize) -> CInt {
-    let lf = ipc_lockf();
-    if lf < 0 {
-        return -1;
+    // Value operations only need this semaphore set's lock.  The global IPC
+    // metadata lock is required for RMID (key table + destruction), and no
+    // normal GET/SET may be serialized behind unrelated shared memory / queues.
+    let lf = if cmd == IPC_RMID {
+        let f = ipc_lockf();
+        if f < 0 {
+            return -1;
+        }
+        Some(f)
+    } else {
+        None
+    };
+    let fd = sem_lock(semid);
+    if fd < 0 {
+        let e = *__errno_location();
+        if let Some(f) = lf {
+            ipc_unlockf(f);
+        }
+        // A removed set no longer has a value file.  Linux reports the stale
+        // identifier as EINVAL, not as the storage layer's ENOENT.
+        return set_errno(if e == 2 { 22 } else { e });
     }
-    let r = semctl_locked(semid, semnum, cmd, arg);
-    ipc_unlockf(lf);
+    let r = semctl_locked(semid, semnum, cmd, arg, fd);
+    sem_unlock(fd);
+    if let Some(f) = lf {
+        ipc_unlockf(f);
+    }
     r
 }
 
-unsafe fn semctl_locked(semid: CInt, semnum: CInt, cmd: CInt, arg: usize) -> CInt {
-    let mut m = [0i64; 4];
-    if !sem_read_meta(semid, &mut m) {
+unsafe fn semctl_locked(semid: CInt, semnum: CInt, cmd: CInt, arg: usize, fd: CInt) -> CInt {
+    let nsems = match sem_fd_nsems(fd) {
+        Some(n) => n,
+        None => return set_errno(22),
+    };
+    let (live, live_owned) = sem_live_acquire(semid);
+    if live == 0 {
         return set_errno(22);
     }
-    let nsems = m[1] as usize;
+    let live_ref = &*(live as *const SemLiveState);
+
+    let mut vals = [0i32; SEM_MAX];
+    if !sem_read_values_fd(fd, &mut vals, nsems) {
+        sem_live_release(live, live_owned);
+        return set_errno(22);
+    }
+    let undo_changed = sem_undo_reap(semid, &mut vals, nsems, live);
+    if undo_changed && cmd != IPC_RMID && !sem_write_values_fd(fd, &vals, nsems) {
+        sem_live_release(live, live_owned);
+        return set_errno(5);
+    }
+
+    let mut m = [0i64; 7];
+    let needs_meta = matches!(cmd, IPC_STAT | IPC_SET);
+    if needs_meta && !sem_read_meta(semid, &mut m) {
+        sem_live_release(live, live_owned);
+        return set_errno(22);
+    }
+
+    let mut rc = 0;
     match cmd {
         IPC_RMID => {
-            m[3] = 1;
-            sem_write_meta(semid, &m);
+            sem_clear_aux_set(semid);
             keys_remove_id(semid);
             let mut p = [0u8; 96];
             let n = sem_val_path(semid, &mut p);
             unlinkat(AT_FDCWD, p.as_ptr() as *const CChar, 0);
             let n = sem_meta_path(semid, &mut p);
             unlinkat(AT_FDCWD, p.as_ptr() as *const CChar, 0);
-            0
+            let n = sem_live_path(semid, &mut p);
+            unlinkat(AT_FDCWD, p.as_ptr() as *const CChar, 0);
+            live_ref.has_undo.store(0, Ordering::Release);
         }
         GETVAL => {
             if semnum < 0 || semnum as usize >= nsems {
-                return set_errno(22);
+                rc = set_errno(22);
+            } else {
+                rc = vals[semnum as usize];
             }
-            sem_get(semid, semnum as usize)
         }
         SETVAL => {
-            if semnum < 0 || semnum as usize >= nsems {
-                return set_errno(22);
-            }
-            if sem_set(semid, semnum as usize, arg as i32) {
-                0
+            if semnum < 0 || semnum as usize >= nsems || (arg as CInt) < 0 || (arg as CInt) > SEMVMX
+            {
+                rc = set_errno(34);
             } else {
-                set_errno(22)
+                vals[semnum as usize] = arg as CInt;
+                if !sem_write_values_fd(fd, &vals, nsems) {
+                    rc = set_errno(5);
+                } else {
+                    live_ref.ctime.store(sem_now_secs(), Ordering::Release);
+                }
             }
         }
-        GETPID | GETNCNT | GETZCNT => 0,
+        GETPID => {
+            if semnum < 0 || semnum as usize >= nsems {
+                rc = set_errno(22);
+            } else {
+                rc = live_ref.last_pid.load(Ordering::Acquire) as CInt;
+            }
+        }
+        GETNCNT => {
+            if semnum < 0 || semnum as usize >= nsems {
+                rc = set_errno(22);
+            } else {
+                rc = sem_wait_counts(semid, semnum).0 as CInt;
+            }
+        }
+        GETZCNT => {
+            if semnum < 0 || semnum as usize >= nsems {
+                rc = set_errno(22);
+            } else {
+                rc = sem_wait_counts(semid, semnum).1 as CInt;
+            }
+        }
         GETALL => {
             if arg == 0 {
-                return set_errno(14);
-            }
-            let out = core::slice::from_raw_parts_mut(arg as *mut u16, nsems);
-            for i in 0..nsems {
-                let v = sem_get(semid, i);
-                if v < 0 {
-                    return set_errno(22);
+                rc = set_errno(14);
+            } else {
+                let out = core::slice::from_raw_parts_mut(arg as *mut u16, nsems);
+                for i in 0..nsems {
+                    out[i] = vals[i] as u16;
                 }
-                out[i] = v as u16;
             }
-            0
         }
         SETALL => {
             if arg == 0 {
-                return set_errno(14);
+                rc = set_errno(14);
+            } else {
+                let inp = core::slice::from_raw_parts(arg as *const u16, nsems);
+                let mut ok = true;
+                for i in 0..nsems {
+                    if inp[i] as i32 > SEMVMX {
+                        ok = false;
+                        break;
+                    }
+                    vals[i] = inp[i] as i32;
+                }
+                if !ok {
+                    rc = set_errno(34);
+                } else if !sem_write_values_fd(fd, &vals, nsems) {
+                    rc = set_errno(5);
+                } else {
+                    live_ref.ctime.store(sem_now_secs(), Ordering::Release);
+                }
             }
-            let inp = core::slice::from_raw_parts(arg as *const u16, nsems);
-            for i in 0..nsems {
-                sem_set(semid, i, inp[i] as i32);
-            }
-            0
         }
         IPC_STAT => {
-            // glibc 2.39 arm64 struct semid_ds, verified field by field on the
-            // device: ipc_perm 0..48, sem_otime 48, sem_ctime 56, sem_nsems 64.
-            // Only those 72 bytes are touched; whatever reserved tail the
-            // caller's struct has is left alone (writing past what we know
-            // corrupts callers that allocate the smaller layout).
             if arg == 0 {
-                return set_errno(14);
+                rc = set_errno(14);
+            } else {
+                let b = arg as *mut u8;
+                core::ptr::write_bytes(b, 0, 72);
+                core::ptr::write_unaligned(b as *mut i32, m[0] as i32);
+                core::ptr::write_unaligned((b.add(20)) as *mut u32, m[2] as u32);
+                core::ptr::write_unaligned(
+                    (b.add(48)) as *mut i64,
+                    live_ref.otime.load(Ordering::Acquire),
+                );
+                core::ptr::write_unaligned(
+                    (b.add(56)) as *mut i64,
+                    live_ref.ctime.load(Ordering::Acquire),
+                );
+                core::ptr::write_unaligned((b.add(64)) as *mut u64, nsems as u64);
             }
-            let b = arg as *mut u8;
-            core::ptr::write_bytes(b, 0, 72);
-            core::ptr::write_unaligned(b as *mut i32, m[0] as i32);
-            core::ptr::write_unaligned((b.add(20)) as *mut u32, m[2] as u32);
-            core::ptr::write_unaligned((b.add(64)) as *mut u64, nsems as u64);
-            0
         }
-        IPC_SET => 0,
-        _ => set_errno(22),
+        IPC_SET => {
+            if arg == 0 {
+                rc = set_errno(14);
+            } else {
+                let b = arg as *const u8;
+                m[2] = core::ptr::read_unaligned((b.add(20)) as *const u32) as i64;
+                let now = sem_now_secs();
+                m[5] = now;
+                live_ref.ctime.store(now, Ordering::Release);
+                if sem_write_meta(semid, &m) != 0 {
+                    rc = set_errno(5);
+                }
+            }
+        }
+        _ => rc = set_errno(22),
     }
+
+    sem_live_release(live, live_owned);
+    rc
 }
 
 // -------------------------------------------------- SysV IPC: messages ---
 //
-//   /run/husk/ipc/msg/<id>/          one queue, a directory
-//   /run/husk/ipc/msg/<id>/<mtype>_<nsec>_<pid>
-// The file name starts with the message type zero-padded to 20 digits, so a
-// lexicographic scan of the directory is exactly the kernel's ordering: by
-// type, then FIFO.
+//   /run/husk/ipc/msg/<id>/            one queue, a directory
+//   /run/husk/ipc/msg/<id>/.m          immutable key/mode plus legacy state
+//   /run/husk/ipc/msg/<id>/.husk-state  mmap(MAP_SHARED) live queue accounting
+//   /run/husk/ipc/msg/<id>/<mtype>_...  one message file
+//
+// The 20-digit message type prefix keeps the on-disk ordering stable across
+// scans.  The directory inode itself is the queue lock: every caller opens a
+// fresh "." open-file description before flock(2), so independent queues never
+// share a lock and two threads in one process are still serialized.
+//
+// The live count/bytes/timestamps are atomics in the per-queue shared mapping.
+// An ordinary send/receive therefore does not rewrite the text metadata or
+// scan every queued file to calculate capacity.  A crash between a message
+// file change and its state update leaves `dirty` set; the next owner rescans
+// the directory once under the queue lock and repairs the counters.
 
 const IPC_MSG: &[u8] = b"/run/husk/ipc/msg\0";
 const MSG_NOERROR: CInt = 0o10000;
 const MSG_EXCEPT: CInt = 0o20000;
+const MSG_MAX: usize = 8192;
+const MSG_MNB: i64 = 16384;
+const MSG_STATE_NAME: &[u8] = b".husk-state\0";
+const MSG_STATE_SIZE: usize = 4096;
+const MSG_STATE_MAGIC: u64 = 0x4853_4b4d_5347_5331; // "HSKMSGS1"
+const MSG_STATE_CACHE_SLOTS: usize = 64;
+
+#[repr(C)]
+struct MsgSharedState {
+    magic: AtomicU64,
+    qbytes: AtomicI64,
+    curmsgs: AtomicI64,
+    cbytes: AtomicI64,
+    lspid: AtomicI64,
+    lrpid: AtomicI64,
+    stime: AtomicI64,
+    rtime: AtomicI64,
+    ctime: AtomicI64,
+    dirty: AtomicU32,
+    removed: AtomicU32,
+}
+
+#[repr(C)]
+struct MsgStateCacheSlot {
+    id: AtomicI32,
+    addr: AtomicUsize,
+}
+
+static MSG_STATE_CACHE: [MsgStateCacheSlot; MSG_STATE_CACHE_SLOTS] = [const {
+    MsgStateCacheSlot {
+        id: AtomicI32::new(0),
+        addr: AtomicUsize::new(0),
+    }
+}; MSG_STATE_CACHE_SLOTS];
+static MSG_STATE_CACHE_LOCK: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy)]
+struct MsgStateSnapshot {
+    qbytes: i64,
+    curmsgs: i64,
+    cbytes: i64,
+    lspid: i64,
+    lrpid: i64,
+    stime: i64,
+    rtime: i64,
+    ctime: i64,
+    dirty: u32,
+    removed: u32,
+}
+
+unsafe fn msg_cache_lock() {
+    while MSG_STATE_CACHE_LOCK
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+unsafe fn msg_cache_unlock() {
+    MSG_STATE_CACHE_LOCK.store(0, Ordering::Release);
+}
+
+unsafe fn msg_state_cached(id: i32) -> usize {
+    if id <= 0 {
+        return 0;
+    }
+    let slot = &MSG_STATE_CACHE[(id as usize) & (MSG_STATE_CACHE_SLOTS - 1)];
+    if slot.id.load(Ordering::Acquire) == id {
+        slot.addr.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+/// Insert a mapping only into an empty immutable slot.  Replacing or unmapping
+/// a slot while another thread is using its address would be unsafe, so cache
+/// collisions fall back to a per-operation mapping instead.  Queue ids are
+/// monotonically allocated, which also means a cached mapping cannot become a
+/// different live queue with the same id.
+unsafe fn msg_state_cache_publish(id: i32, addr: usize) -> (usize, bool) {
+    if id <= 0 {
+        return (addr, true);
+    }
+    let slot = &MSG_STATE_CACHE[(id as usize) & (MSG_STATE_CACHE_SLOTS - 1)];
+    msg_cache_lock();
+    let cur = slot.id.load(Ordering::Relaxed);
+    if cur == id {
+        let old = slot.addr.load(Ordering::Relaxed);
+        msg_cache_unlock();
+        if addr != 0 {
+            syscall4(SYS_MUNMAP_NR, addr, MSG_STATE_SIZE, 0, 0);
+        }
+        return (old, false);
+    }
+    if cur == 0 {
+        slot.addr.store(addr, Ordering::Relaxed);
+        slot.id.store(id, Ordering::Release);
+        msg_cache_unlock();
+        return (addr, false);
+    }
+    msg_cache_unlock();
+    (addr, true)
+}
+
+unsafe fn msg_state_release(addr: usize, owned: bool) {
+    if owned && addr != 0 {
+        syscall4(SYS_MUNMAP_NR, addr, MSG_STATE_SIZE, 0, 0);
+    }
+}
 
 unsafe fn msg_mkdirs() {
     ipc_mkdirs();
@@ -18436,22 +20042,86 @@ unsafe fn msg_dir_path(id: i32, out: &mut [u8; 96]) -> usize {
     out.iter().position(|c| *c == 0).unwrap_or(0)
 }
 
-/// key mode qbytes rmid lspid lrpid stime rtime ctime
-unsafe fn msg_read_meta(id: i32, out: &mut [i64; 9]) -> bool {
+/// Open a private directory description and take the queue's flock.  The
+/// descriptor returned is used for lock ownership and for getdents/openat;
+/// the original directory fd can be closed immediately.
+unsafe fn msg_open_locked(id: i32) -> CInt {
+    let mut p = [0u8; 96];
+    let n = msg_dir_path(id, &mut p);
+    let dfd = openat(
+        AT_FDCWD,
+        p.as_ptr() as *const CChar,
+        O_DIRECTORY | O_CLOEXEC,
+        0,
+    );
+    if dfd < 0 {
+        return -1;
+    }
+    let lf = msg_lock(dfd);
+    let e = *__errno_location();
+    rc::close(dfd);
+    if lf < 0 {
+        return set_errno(e);
+    }
+    lf
+}
+
+/// Lock the queue directory's own inode rather than a shared lock filename.
+unsafe fn msg_lock(dfd: CInt) -> CInt {
+    let fd = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        b".\0".as_ptr() as usize,
+        (O_DIRECTORY | O_CLOEXEC) as usize,
+        0,
+    ) as CInt;
+    if fd < 0 {
+        return -1;
+    }
+    let r = syscall4(SYS_FLOCK_NR, fd as usize, 2 /* LOCK_EX */, 0, 0);
+    if r < 0 {
+        let e = *__errno_location();
+        rc::close(fd);
+        return set_errno(e);
+    }
+    fd
+}
+
+unsafe fn msg_unlock(fd: CInt) {
+    syscall4(SYS_FLOCK_NR, fd as usize, 8 /* LOCK_UN */, 0, 0);
+    rc::close(fd);
+}
+
+unsafe fn msg_now_secs() -> i64 {
+    let mut ts = [0i64; 2];
+    syscall4(113, 0, ts.as_mut_ptr() as usize, 0, 0);
+    ts[0]
+}
+
+/// Raw on-disk metadata: key mode qbytes rmid lspid lrpid stime rtime ctime.
+/// Dynamic fields live in the shared state after migration; the text file is
+/// the durable fallback for legacy queues and for the immutable fields.
+unsafe fn msg_read_meta_raw(id: i32, out: &mut [i64; 9]) -> bool {
     let mut p = [0u8; 96];
     let n = msg_meta_path(id, &mut p);
-    let mut buf = [0u8; 160];
+    let mut buf = [0u8; 192];
     let r = ipc_read_file(&p[..n], &mut buf);
     if r <= 0 {
         return false;
     }
-    ipc_parse_ints(&buf[..r as usize], out) == 9
+    let mut v = [0i64; 9];
+    let got = ipc_parse_ints(&buf[..r as usize], &mut v);
+    if got < 9 {
+        return false;
+    }
+    out.copy_from_slice(&v);
+    true
 }
 
-unsafe fn msg_write_meta(id: i32, m: &[i64; 9]) -> CInt {
+unsafe fn msg_write_meta_raw(id: i32, m: &[i64; 9]) -> CInt {
     let mut p = [0u8; 96];
     let n = msg_meta_path(id, &mut p);
-    let mut b = [0u8; 200];
+    let mut b = [0u8; 220];
     let mut at = 0usize;
     for v in m.iter() {
         ipc_put_dec(&mut b, &mut at, *v);
@@ -18461,6 +20131,398 @@ unsafe fn msg_write_meta(id: i32, m: &[i64; 9]) -> CInt {
     b[at] = b'\n';
     at += 1;
     ipc_write_file(&p[..n], &b[..at])
+}
+
+unsafe fn msg_state_map(dfd: CInt, create: bool) -> usize {
+    let mut flags = 0o2 | O_CLOEXEC;
+    if create {
+        flags |= 0o100;
+    }
+    let sfd = syscall4(
+        SYS_OPENAT,
+        dfd as usize,
+        MSG_STATE_NAME.as_ptr() as usize,
+        flags as usize,
+        0o600usize,
+    ) as CInt;
+    if sfd < 0 {
+        return 0;
+    }
+    if syscall4(SYS_FTRUNCATE_NR, sfd as usize, MSG_STATE_SIZE, 0, 0) < 0 {
+        let e = *__errno_location();
+        rc::close(sfd);
+        set_errno(e);
+        return 0;
+    }
+    let addr = syscall6(
+        SYS_MMAP_NR,
+        0,
+        MSG_STATE_SIZE,
+        1 | 2, // PROT_READ|PROT_WRITE
+        1,     // MAP_SHARED
+        sfd as usize,
+        0,
+    );
+    rc::close(sfd);
+    if addr as isize == -1 {
+        return 0;
+    }
+    addr as usize
+}
+
+unsafe fn msg_state_snapshot(addr: usize) -> Option<MsgStateSnapshot> {
+    if addr == 0 {
+        return None;
+    }
+    let st = &*(addr as *const MsgSharedState);
+    if st.magic.load(Ordering::Acquire) != MSG_STATE_MAGIC {
+        return None;
+    }
+    Some(MsgStateSnapshot {
+        qbytes: st.qbytes.load(Ordering::Acquire),
+        curmsgs: st.curmsgs.load(Ordering::Acquire),
+        cbytes: st.cbytes.load(Ordering::Acquire),
+        lspid: st.lspid.load(Ordering::Acquire),
+        lrpid: st.lrpid.load(Ordering::Acquire),
+        stime: st.stime.load(Ordering::Acquire),
+        rtime: st.rtime.load(Ordering::Acquire),
+        ctime: st.ctime.load(Ordering::Acquire),
+        dirty: st.dirty.load(Ordering::Acquire),
+        removed: st.removed.load(Ordering::Acquire),
+    })
+}
+
+/// Look up the mapping without creating it.  Used by /proc and IPC_STAT so a
+/// legacy queue's first read does not mutate its on-disk shape.
+unsafe fn msg_state_snapshot_by_id(id: i32) -> Option<MsgStateSnapshot> {
+    let cached = msg_state_cached(id);
+    if cached != 0 {
+        return msg_state_snapshot(cached);
+    }
+    let mut p = [0u8; 96];
+    let _ = msg_dir_path(id, &mut p);
+    let dfd = openat(
+        AT_FDCWD,
+        p.as_ptr() as *const CChar,
+        O_DIRECTORY | O_CLOEXEC,
+        0,
+    );
+    if dfd < 0 {
+        return None;
+    }
+    let entry_errno = *__errno_location();
+    let addr = msg_state_map(dfd, false);
+    rc::close(dfd);
+    if addr == 0 {
+        return None;
+    }
+    let snap = msg_state_snapshot(addr);
+    syscall4(SYS_MUNMAP_NR, addr, MSG_STATE_SIZE, 0, 0);
+    if snap.is_some() {
+        *__errno_location() = entry_errno;
+    }
+    snap
+}
+
+unsafe fn msg_scan_usage_fd(dfd: CInt) -> (usize, usize) {
+    let mut buf = [0u8; 4096];
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    syscall4(SYS_LSEEK, dfd as usize, 0, 0, 0);
+    loop {
+        let r = syscall4(
+            SYS_GETDENTS64,
+            dfd as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            0,
+        ) as isize;
+        if r <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < r as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 || off + reclen > r as usize {
+                break;
+            }
+            let nm = &buf[off + 19..off + reclen];
+            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+            let nm = &nm[..len];
+            if msg_is_message_name(nm) {
+                let fd = syscall4(
+                    SYS_OPENAT,
+                    dfd as usize,
+                    nm.as_ptr() as usize,
+                    O_RDONLY0 as usize,
+                    0,
+                ) as CInt;
+                if fd >= 0 {
+                    let sz = syscall4(SYS_LSEEK, fd as usize, 0, 2, 0) as isize;
+                    rc::close(fd);
+                    if sz >= 0 {
+                        count += 1;
+                        bytes += sz as usize;
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    (count, bytes)
+}
+
+unsafe fn msg_state_reconcile(addr: usize, dfd: CInt) {
+    if addr == 0 {
+        return;
+    }
+    let st = &*(addr as *const MsgSharedState);
+    if st.dirty.load(Ordering::Acquire) != 0 {
+        let (count, bytes) = msg_scan_usage_fd(dfd);
+        st.curmsgs.store(count as i64, Ordering::Release);
+        st.cbytes.store(bytes as i64, Ordering::Release);
+        st.dirty.store(0, Ordering::Release);
+    }
+}
+
+/// Get the shared state for an operation that already holds the queue lock.
+/// On the first access, migrate a legacy queue from its text metadata and one
+/// directory scan.  The second return value says whether the caller owns a
+/// non-cached mapping and must munmap it on release.
+unsafe fn msg_state_acquire(id: i32, dfd: CInt) -> (usize, bool) {
+    let cached = msg_state_cached(id);
+    if cached != 0 {
+        return (cached, false);
+    }
+    let entry_errno = *__errno_location();
+    let mut meta = [0i64; 9];
+    if !msg_read_meta_raw(id, &mut meta) {
+        *__errno_location() = entry_errno;
+        return (0, false);
+    }
+    let mut addr = msg_state_map(dfd, false);
+    if addr == 0 {
+        addr = msg_state_map(dfd, true);
+    }
+    if addr == 0 {
+        *__errno_location() = entry_errno;
+        return (0, false);
+    }
+    let st = &*(addr as *const MsgSharedState);
+    if st.magic.load(Ordering::Acquire) != MSG_STATE_MAGIC {
+        let (count, bytes) = msg_scan_usage_fd(dfd);
+        st.qbytes.store(meta[2], Ordering::Relaxed);
+        st.curmsgs.store(count as i64, Ordering::Relaxed);
+        st.cbytes.store(bytes as i64, Ordering::Relaxed);
+        st.lspid.store(meta[4], Ordering::Relaxed);
+        st.lrpid.store(meta[5], Ordering::Relaxed);
+        st.stime.store(meta[6], Ordering::Relaxed);
+        st.rtime.store(meta[7], Ordering::Relaxed);
+        st.ctime.store(meta[8], Ordering::Relaxed);
+        st.dirty.store(0, Ordering::Release);
+        st.removed.store(0, Ordering::Release);
+        st.magic.store(MSG_STATE_MAGIC, Ordering::Release);
+    }
+    let (out, owned) = msg_state_cache_publish(id, addr);
+    *__errno_location() = entry_errno;
+    (out, owned)
+}
+
+unsafe fn msg_state_merge(id: i32, m: &mut [i64; 9]) {
+    if let Some(s) = msg_state_snapshot_by_id(id) {
+        if s.removed == 0 {
+            m[2] = s.qbytes;
+            m[4] = s.lspid;
+            m[5] = s.lrpid;
+            m[6] = s.stime;
+            m[7] = s.rtime;
+            m[8] = s.ctime;
+        }
+    }
+}
+
+/// The non-hot view used by IPC_STAT and /proc: durable metadata merged with
+/// the live shared fields.  Hot send/receive never calls this.
+unsafe fn msg_read_meta(id: i32, out: &mut [i64; 9]) -> bool {
+    if !msg_read_meta_raw(id, out) {
+        return false;
+    }
+    msg_state_merge(id, out);
+    true
+}
+
+unsafe fn msg_is_message_name(nm: &[u8]) -> bool {
+    nm.len() > 20 && nm[..20].iter().all(|c| c.is_ascii_digit())
+}
+
+/// Fallback accounting for /proc and for a state file that is being repaired.
+/// It opens every message to read its exact byte length; no hot path uses it.
+unsafe fn msg_usage(id: i32) -> (usize, usize) {
+    if let Some(s) = msg_state_snapshot_by_id(id) {
+        if s.removed == 0 && s.dirty == 0 && s.curmsgs >= 0 && s.cbytes >= 0 {
+            return (s.curmsgs as usize, s.cbytes as usize);
+        }
+    }
+    let mut p = [0u8; 96];
+    let _ = msg_dir_path(id, &mut p);
+    let dfd = openat(
+        AT_FDCWD,
+        p.as_ptr() as *const CChar,
+        O_DIRECTORY | O_CLOEXEC,
+        0,
+    );
+    if dfd < 0 {
+        return (0, 0);
+    }
+    let out = msg_scan_usage_fd(dfd);
+    rc::close(dfd);
+    out
+}
+
+unsafe fn msg_pick(
+    dfd: CInt,
+    msgtyp: i64,
+    except: bool,
+    out: &mut [u8; 64],
+    out_len: &mut usize,
+) -> bool {
+    syscall4(SYS_LSEEK, dfd as usize, 0, 0, 0);
+    let mut buf = [0u8; 4096];
+    let mut best_type = u64::MAX;
+    let mut best_name = [0u8; 64];
+    let mut best_len = 0usize;
+    let mut any = false;
+    let limit_type = if msgtyp < 0 {
+        (-msgtyp) as u64
+    } else {
+        msgtyp as u64
+    };
+    loop {
+        let r = syscall4(
+            SYS_GETDENTS64,
+            dfd as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            0,
+        ) as isize;
+        if r <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < r as usize {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 || off + reclen > r as usize {
+                break;
+            }
+            let nm = &buf[off + 19..off + reclen];
+            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+            let nm = &nm[..len];
+            if msg_is_message_name(nm) {
+                let mut t = 0u64;
+                let mut ok = true;
+                for k in 0..20 {
+                    if !nm[k].is_ascii_digit() {
+                        ok = false;
+                        break;
+                    }
+                    t = t * 10 + (nm[k] - b'0') as u64;
+                }
+                if ok {
+                    let take = if msgtyp == 0 {
+                        true
+                    } else if msgtyp > 0 {
+                        if except {
+                            t != limit_type
+                        } else {
+                            t == limit_type
+                        }
+                    } else {
+                        t <= limit_type
+                    };
+                    if take {
+                        let better = !any
+                            || t < best_type
+                            || (t == best_type && nm < &best_name[..best_len]);
+                        if better {
+                            best_type = t;
+                            best_name[..len].copy_from_slice(nm);
+                            best_len = len;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    if any {
+        out[..best_len].copy_from_slice(&best_name[..best_len]);
+        *out_len = best_len;
+    }
+    any
+}
+
+/// Fixed-width message name: 20-digit type, 19-digit monotonic time, 10-digit
+/// pid, then a 4-digit retry nonce.  Fixed widths make lexicographic comparison
+/// coincide with (type, enqueue time) ordering even when values cross decimal
+/// digit boundaries.  The nonce makes two sends in one nanosecond collision-free.
+unsafe fn msg_make_name(mtype: i64, nonce: usize) -> ([u8; 64], usize) {
+    let mut name = [0u8; 64];
+    let mut at = 0usize;
+    mq_put_dec(&mut name, &mut at, mtype as u64, 20);
+    name[at] = b'_';
+    at += 1;
+    mq_put_dec(&mut name, &mut at, mq_now_ns(), 19);
+    name[at] = b'_';
+    at += 1;
+    mq_put_dec(&mut name, &mut at, syscall4(172, 0, 0, 0, 0) as u64, 10);
+    name[at] = b'_';
+    at += 1;
+    mq_put_dec(&mut name, &mut at, nonce as u64, 4);
+    (name, at)
+}
+
+unsafe fn msg_send_file(dfd: CInt, msgp: usize, msgsz: usize, mtype: i64) -> CInt {
+    let entry_errno = *__errno_location();
+    let mut nonce = 0usize;
+    loop {
+        let (name, _) = msg_make_name(mtype, nonce);
+        let fd = syscall4(
+            SYS_OPENAT,
+            dfd as usize,
+            name.as_ptr() as usize,
+            0o1 | 0o100 | 0o200, // WRONLY|CREAT|EXCL
+            0o600usize,
+        ) as CInt;
+        if fd >= 0 {
+            let body = msgp + 8;
+            let mut left = msgsz;
+            let mut q = body;
+            let mut ok = true;
+            while left > 0 {
+                let w = syscall4(SYS_WRITE, fd as usize, q, left, 0) as isize;
+                if w <= 0 {
+                    ok = false;
+                    break;
+                }
+                left -= w as usize;
+                q += w as usize;
+            }
+            let e = *__errno_location();
+            syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+            if !ok {
+                unlinkat(dfd, name.as_ptr() as *const CChar, 0);
+                return set_errno(e);
+            }
+            *__errno_location() = entry_errno;
+            return 0;
+        }
+        let e = *__errno_location();
+        if e != 17 || nonce >= 9999 {
+            return set_errno(e);
+        }
+        nonce += 1;
+    }
 }
 
 #[no_mangle]
@@ -18487,7 +20549,7 @@ unsafe fn msgget_locked(key: i32, msgflg: CInt) -> CInt {
         let id = keys_find(key);
         if id >= 0 {
             let mut m = [0i64; 9];
-            if !msg_read_meta(id, &mut m) {
+            if !msg_read_meta_raw(id, &mut m) {
                 keys_remove_id(id);
             } else {
                 if create && excl {
@@ -18504,118 +20566,43 @@ unsafe fn msgget_locked(key: i32, msgflg: CInt) -> CInt {
     let mut p = [0u8; 96];
     let n = msg_dir_path(id, &mut p);
     mkdirat(AT_FDCWD, p.as_ptr() as *const CChar, 0o700);
+    let now = msg_now_secs();
     let m = [
         key as i64,
         (msgflg as u32 & 0o777) as i64,
-        16384, // qbytes
+        MSG_MNB,
         0,
         0,
         0,
         0,
         0,
-        0,
+        now,
     ];
-    msg_write_meta(id, &m);
+    msg_write_meta_raw(id, &m);
+    // Eagerly create the shared header for a new queue.  If this fails, the
+    // queue remains usable and the first message operation performs migration.
+    let dfd = openat(
+        AT_FDCWD,
+        p.as_ptr() as *const CChar,
+        O_DIRECTORY | O_CLOEXEC,
+        0,
+    );
+    if dfd >= 0 {
+        let lf = msg_lock(dfd);
+        let e = *__errno_location();
+        rc::close(dfd);
+        if lf >= 0 {
+            let (addr, owned) = msg_state_acquire(id, lf);
+            msg_state_release(addr, owned);
+            msg_unlock(lf);
+        } else {
+            *__errno_location() = e;
+        }
+    }
     if !private {
         keys_add(key, id);
     }
     id
-}
-
-/// Picks the message the kernel would pick, and returns its name.
-unsafe fn msg_pick(
-    id: i32,
-    msgtyp: i64,
-    except: bool,
-    out: &mut [u8; 64],
-    out_len: &mut usize,
-) -> bool {
-    let mut p = [0u8; 96];
-    let n = msg_dir_path(id, &mut p);
-    let dfd = openat(AT_FDCWD, p.as_ptr() as *const CChar, O_DIRECTORY, 0);
-    if dfd < 0 {
-        return false;
-    }
-    // Read one directory listing, then rewind for the next call.
-    let mut buf = [0u8; 4096];
-    let mut best_type = u64::MAX;
-    let mut best_name = [0u8; 64];
-    let mut best_len = 0usize;
-    let mut any = false;
-    let use_lowest = msgtyp < 0;
-    let limit_type = if msgtyp < 0 {
-        (-msgtyp) as u64
-    } else {
-        msgtyp as u64
-    };
-    loop {
-        let r = syscall4(61, dfd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) as isize;
-        if r <= 0 {
-            break;
-        }
-        let mut off = 0usize;
-        while off < r as usize {
-            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
-            if reclen == 0 {
-                break;
-            }
-            let nm = &buf[off + 19..off + reclen];
-            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
-            let nm = &nm[..len];
-            if nm != b"." && nm != b".." && nm.len() > 20 {
-                let mut t = 0u64;
-                let mut ok = true;
-                for k in 0..20 {
-                    if !nm[k].is_ascii_digit() {
-                        ok = false;
-                        break;
-                    }
-                    t = t * 10 + (nm[k] - b'0') as u64;
-                }
-                if ok {
-                    let take = if msgtyp == 0 {
-                        true
-                    } else if msgtyp > 0 {
-                        if except {
-                            t != limit_type
-                        } else {
-                            t == limit_type
-                        }
-                    } else {
-                        t <= limit_type
-                    };
-                    if take {
-                        if use_lowest {
-                            if t < best_type || !any {
-                                best_type = t;
-                                best_name[..len].copy_from_slice(nm);
-                                best_len = len;
-                                any = true;
-                            }
-                        } else if !any {
-                            // First in directory order is already the oldest of
-                            // its type, and types come in name order.
-                            best_type = t;
-                            best_name[..len].copy_from_slice(nm);
-                            best_len = len;
-                            any = true;
-                        } else if msgtyp == 0 && t < best_type {
-                            best_type = t;
-                            best_name[..len].copy_from_slice(nm);
-                            best_len = len;
-                        }
-                    }
-                }
-            }
-            off += reclen;
-        }
-    }
-    rc::close(dfd);
-    if any {
-        out[..best_len].copy_from_slice(&best_name[..best_len]);
-        *out_len = best_len;
-    }
-    any
 }
 
 #[no_mangle]
@@ -18623,78 +20610,80 @@ pub unsafe extern "C" fn msgsnd(msqid: CInt, msgp: usize, msgsz: usize, msgflg: 
     msgsnd_impl(msqid, msgp, msgsz, msgflg)
 }
 
-unsafe fn msgsnd_impl(msqid: CInt, msgp: usize, msgsz: usize, _msgflg: CInt) -> CInt {
-    let mut m = [0i64; 9];
-    if !msg_read_meta(msqid, &mut m) {
-        return set_errno(22);
-    }
-    if msgp == 0 || msgsz > 8192 {
+unsafe fn msgsnd_impl(msqid: CInt, msgp: usize, msgsz: usize, msgflg: CInt) -> CInt {
+    if msgp == 0 || msgsz > MSG_MAX {
         return set_errno(22);
     }
     let mtype = core::ptr::read_unaligned(msgp as *const i64);
     if mtype < 1 {
         return set_errno(22);
     }
-    let mut p = [0u8; 96];
-    let n = msg_dir_path(msqid, &mut p);
-    let dfd = openat(AT_FDCWD, p.as_ptr() as *const CChar, O_DIRECTORY, 0);
-    if dfd < 0 {
-        return -1;
-    }
-    let mut name = [0u8; 64];
-    let mut at = 0usize;
-    // 20 digits so the name sorts by type numerically
-    let mut digits = [b'0'; 20];
-    let mut t = mtype as u64;
-    let mut k = 20;
-    while k > 0 {
-        k -= 1;
-        digits[k] = b'0' + (t % 10) as u8;
-        t /= 10;
-    }
-    name[..20].copy_from_slice(&digits);
-    at = 20;
-    name[at] = b'_';
-    at += 1;
-    let mut now = [0i64; 2];
-    syscall4(113, 4 /* MONOTONIC */, now.as_mut_ptr() as usize, 0, 0);
-    ipc_put_dec(&mut name, &mut at, now[0] * 1_000_000_000 + now[1]);
-    name[at] = b'_';
-    at += 1;
-    ipc_put_dec(&mut name, &mut at, syscall4(172, 0, 0, 0, 0) as i64);
-    let fd = syscall4(
-        SYS_OPENAT,
-        dfd as usize,
-        name.as_ptr() as usize,
-        0o1 | 0o100 | 0o200,
-        0o600,
-    ) as CInt;
-    if fd < 0 {
-        rc::close(dfd);
-        return ret_or_errno(fd as Ssize);
-    }
-    let body = msgp + 8;
-    let mut left = msgsz;
-    let mut q = body;
-    while left > 0 {
-        let w = syscall4(SYS_WRITE, fd as usize, q, left, 0) as isize;
-        if w <= 0 {
-            syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
-            rc::close(dfd);
-            return set_errno(5);
+    let nowait = msgflg & IPC_NOWAIT != 0;
+    let entry_errno = *__errno_location();
+    loop {
+        let lf = msg_open_locked(msqid);
+        if lf < 0 {
+            return -1;
         }
-        left -= w as usize;
-        q += w as usize;
+        let (state, owned) = msg_state_acquire(msqid, lf);
+        if state == 0 {
+            msg_unlock(lf);
+            return set_errno(22);
+        }
+        let st = &*(state as *const MsgSharedState);
+        if st.removed.load(Ordering::Acquire) != 0 {
+            msg_state_release(state, owned);
+            msg_unlock(lf);
+            return set_errno(22);
+        }
+        msg_state_reconcile(state, lf);
+        let qbytes = st.qbytes.load(Ordering::Acquire);
+        let count = st.curmsgs.load(Ordering::Acquire);
+        let used = st.cbytes.load(Ordering::Acquire);
+        if msgsz as i64 > qbytes {
+            msg_state_release(state, owned);
+            msg_unlock(lf);
+            return set_errno(22);
+        }
+        if used.saturating_add(msgsz as i64) > qbytes {
+            msg_state_release(state, owned);
+            msg_unlock(lf);
+            if nowait {
+                return set_errno(11); // EAGAIN
+            }
+            let ts = [0i64, 2_000_000];
+            let sr = syscall4(115, ts.as_ptr() as usize, 0, 0, 0) as isize;
+            if sr == -4 {
+                return set_errno(4); // EINTR
+            }
+            continue;
+        }
+        // The file appears before the counters advance.  A crash in between
+        // leaves dirty=1 and the next operation recounts the directory once.
+        st.dirty.store(1, Ordering::Release);
+        let sent = msg_send_file(lf, msgp, msgsz, mtype);
+        if sent < 0 {
+            let e = *__errno_location();
+            // Preserve the dirty marker if cleanup after a partial write
+            // failed; the next send/receive will recount the directory.
+            msg_state_release(state, owned);
+            msg_unlock(lf);
+            return set_errno(e);
+        }
+        let now = msg_now_secs();
+        let pid = syscall4(172, 0, 0, 0, 0) as i64;
+        st.curmsgs.store(count.saturating_add(1), Ordering::Release);
+        st.cbytes
+            .store(used.saturating_add(msgsz as i64), Ordering::Release);
+        st.lspid.store(pid, Ordering::Release);
+        st.stime.store(now, Ordering::Release);
+        st.ctime.store(now, Ordering::Release);
+        st.dirty.store(0, Ordering::Release);
+        msg_state_release(state, owned);
+        msg_unlock(lf);
+        *__errno_location() = entry_errno;
+        return 0;
     }
-    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
-    rc::close(dfd);
-    m[6] = m[6].max(0); // stime touched below by the caller-visible STAT
-    let mut now2 = [0i64; 2];
-    syscall4(113, 0, now2.as_mut_ptr() as usize, 0, 0);
-    m[6] = now2[0];
-    m[4] = syscall4(172, 0, 0, 0, 0) as i64;
-    msg_write_meta(msqid, &m);
-    0
 }
 
 #[no_mangle]
@@ -18705,198 +20694,303 @@ pub unsafe extern "C" fn msgrcv(
     msgtyp: i64,
     msgflg: CInt,
 ) -> isize {
-    let mut m = [0i64; 9];
-    if !msg_read_meta(msqid, &mut m) {
-        return set_errno(22) as isize;
-    }
     if msgp == 0 {
         return set_errno(14) as isize;
     }
     let nowait = msgflg & IPC_NOWAIT != 0;
     let except = msgflg & MSG_EXCEPT != 0 && msgtyp > 0;
+    let entry_errno = *__errno_location();
     loop {
-        let mut name = [0u8; 64];
-        let mut nl = 0usize;
-        if msg_pick(msqid, msgtyp, except, &mut name, &mut nl) {
-            let mut p = [0u8; 96];
-            let n = msg_dir_path(msqid, &mut p);
-            let fd = openat(AT_FDCWD, p.as_ptr() as *const CChar, O_DIRECTORY, 0);
-            if fd < 0 {
-                return -1;
-            }
-            let ffd = syscall4(SYS_OPENAT, fd as usize, name.as_ptr() as usize, 0, 0) as CInt;
-            rc::close(fd);
-            if ffd < 0 {
-                continue;
-            }
-            // The type comes back from the name, the text from the file. The
-            // real length is asked of the file, not of the read: a message
-            // longer than the caller's buffer must fail with E2BIG *and stay
-            // on the queue*, which is what the kernel does.
-            let mut t = 0i64;
-            for k in 0..20 {
-                t = t * 10 + (name[k] - b'0') as i64;
-            }
-            let size = syscall4(SYS_LSEEK, ffd as usize, 0, 2, 0) as isize;
-            if size > 0 && size as usize > msgsz && msgflg & MSG_NOERROR == 0 {
-                syscall4(SYS_CLOSE, ffd as usize, 0, 0, 0);
-                return set_errno(7) as isize; // E2BIG
-            }
-            let want = if size < 0 {
-                0
-            } else {
-                (size as usize).min(msgsz)
-            };
-            let mut total = 0usize;
-            syscall4(SYS_LSEEK, ffd as usize, 0, 0, 0);
-            while total < want {
-                let r =
-                    syscall4(SYS_READ, ffd as usize, msgp + 8 + total, want - total, 0) as isize;
-                if r <= 0 {
-                    break;
-                }
-                total += r as usize;
-            }
-            syscall4(SYS_CLOSE, ffd as usize, 0, 0, 0);
-            let mut pp = [0u8; 96];
-            let pn = msg_dir_path(msqid, &mut pp);
-            let _ = pn;
-            let dfd = openat(AT_FDCWD, pp.as_ptr() as *const CChar, O_DIRECTORY, 0);
-            if dfd >= 0 {
-                unlinkat(dfd, name.as_ptr() as *const CChar, 0);
-                rc::close(dfd);
-            }
-            core::ptr::write_unaligned(msgp as *mut i64, t);
-            let mut now2 = [0i64; 2];
-            syscall4(113, 0, now2.as_mut_ptr() as usize, 0, 0);
-            m[7] = now2[0];
-            m[5] = syscall4(172, 0, 0, 0, 0) as i64;
-            msg_write_meta(msqid, &m);
-            return total as isize;
+        let lf = msg_open_locked(msqid);
+        if lf < 0 {
+            return -1;
         }
+        let (state, owned) = msg_state_acquire(msqid, lf);
+        if state == 0 {
+            msg_unlock(lf);
+            return set_errno(22) as isize;
+        }
+        let st = &*(state as *const MsgSharedState);
+        if st.removed.load(Ordering::Acquire) != 0 {
+            msg_state_release(state, owned);
+            msg_unlock(lf);
+            return set_errno(22) as isize;
+        }
+        msg_state_reconcile(state, lf);
+        let count = st.curmsgs.load(Ordering::Acquire);
+        let used = st.cbytes.load(Ordering::Acquire);
+        if count > 0 {
+            let mut name = [0u8; 64];
+            let mut nl = 0usize;
+            if msg_pick(lf, msgtyp, except, &mut name, &mut nl) {
+                let ffd = syscall4(
+                    SYS_OPENAT,
+                    lf as usize,
+                    name.as_ptr() as usize,
+                    O_RDONLY0 as usize,
+                    0,
+                ) as CInt;
+                if ffd < 0 {
+                    let e = *__errno_location();
+                    st.dirty.store(1, Ordering::Release);
+                    msg_state_reconcile(state, lf);
+                    msg_state_release(state, owned);
+                    msg_unlock(lf);
+                    return set_errno(e) as isize;
+                }
+                let size = syscall4(SYS_LSEEK, ffd as usize, 0, 2, 0) as isize;
+                if size < 0 {
+                    let e = *__errno_location();
+                    rc::close(ffd);
+                    msg_state_release(state, owned);
+                    msg_unlock(lf);
+                    return set_errno(e) as isize;
+                }
+                if size as usize > msgsz && (msgflg & MSG_NOERROR) == 0 {
+                    rc::close(ffd);
+                    msg_state_release(state, owned);
+                    msg_unlock(lf);
+                    return set_errno(7) as isize; // E2BIG, message stays queued
+                }
+                let want = (size as usize).min(msgsz);
+                syscall4(SYS_LSEEK, ffd as usize, 0, 0, 0);
+                let mut total = 0usize;
+                let mut read_err = 0;
+                while total < want {
+                    let r = syscall4(SYS_READ, ffd as usize, msgp + 8 + total, want - total, 0)
+                        as isize;
+                    if r < 0 {
+                        read_err = *__errno_location();
+                        break;
+                    }
+                    if r == 0 {
+                        read_err = 5; // EIO
+                        break;
+                    }
+                    total += r as usize;
+                }
+                rc::close(ffd);
+                if read_err != 0 {
+                    st.dirty.store(1, Ordering::Release);
+                    msg_state_reconcile(state, lf);
+                    msg_state_release(state, owned);
+                    msg_unlock(lf);
+                    return set_errno(read_err) as isize;
+                }
+                st.dirty.store(1, Ordering::Release);
+                if unlinkat(lf, name.as_ptr() as *const CChar, 0) < 0 {
+                    let e = *__errno_location();
+                    msg_state_reconcile(state, lf);
+                    msg_state_release(state, owned);
+                    msg_unlock(lf);
+                    return set_errno(e) as isize;
+                }
+                let mut t = 0i64;
+                for k in 0..20 {
+                    t = t * 10 + (name[k] - b'0') as i64;
+                }
+                core::ptr::write_unaligned(msgp as *mut i64, t);
+                let now = msg_now_secs();
+                let pid = syscall4(172, 0, 0, 0, 0) as i64;
+                st.curmsgs.store(count.saturating_sub(1), Ordering::Release);
+                st.cbytes
+                    .store(used.saturating_sub(size as i64), Ordering::Release);
+                st.lrpid.store(pid, Ordering::Release);
+                st.rtime.store(now, Ordering::Release);
+                st.ctime.store(now, Ordering::Release);
+                st.dirty.store(0, Ordering::Release);
+                msg_state_release(state, owned);
+                msg_unlock(lf);
+                *__errno_location() = entry_errno;
+                return total as isize;
+            }
+            // The queue has messages, just none matching this type selector.
+            // Keep the state intact; IPC_NOWAIT reports ENOMSG and a blocking
+            // receive polls again after other producers may enqueue.
+            msg_state_release(state, owned);
+            msg_unlock(lf);
+            if nowait {
+                return set_errno(42) as isize; // ENOMSG
+            }
+            let ts = [0i64, 2_000_000];
+            let sr = syscall4(115, ts.as_ptr() as usize, 0, 0, 0) as isize;
+            if sr == -4 {
+                return set_errno(4) as isize; // EINTR
+            }
+            continue;
+        }
+        msg_state_release(state, owned);
+        msg_unlock(lf);
         if nowait {
             return set_errno(42) as isize; // ENOMSG
         }
         let ts = [0i64, 2_000_000];
-        syscall4(115, ts.as_ptr() as usize, 0, 0, 0);
+        let sr = syscall4(115, ts.as_ptr() as usize, 0, 0, 0) as isize;
+        if sr == -4 {
+            return set_errno(4) as isize; // EINTR
+        }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn msgctl(msqid: CInt, cmd: CInt, buf: usize) -> CInt {
-    let lf = ipc_lockf();
-    if lf < 0 {
-        return -1;
-    }
+    let entry_errno = *__errno_location();
+    // RMID mutates the global key table.  IPC_STAT/SET only need this queue's
+    // own lock and must not queue behind unrelated shared memory or messages.
+    let global = if cmd == IPC_RMID {
+        let lf = ipc_lockf();
+        if lf < 0 {
+            return -1;
+        }
+        Some(lf)
+    } else {
+        None
+    };
     let r = msgctl_locked(msqid, cmd, buf);
-    ipc_unlockf(lf);
+    if let Some(lf) = global {
+        ipc_unlockf(lf);
+    }
+    if r >= 0 {
+        *__errno_location() = entry_errno;
+    }
     r
 }
 
 unsafe fn msgctl_locked(msqid: CInt, cmd: CInt, buf: usize) -> CInt {
-    let mut m = [0i64; 9];
-    if !msg_read_meta(msqid, &mut m) {
+    let qlf = msg_open_locked(msqid);
+    if qlf < 0 {
+        return -1;
+    }
+    let (state, owned) = msg_state_acquire(msqid, qlf);
+    if state == 0 {
+        msg_unlock(qlf);
         return set_errno(22);
     }
-    match cmd {
+    let st = &*(state as *const MsgSharedState);
+    if st.removed.load(Ordering::Acquire) != 0 {
+        msg_state_release(state, owned);
+        msg_unlock(qlf);
+        return set_errno(22);
+    }
+    msg_state_reconcile(state, qlf);
+    let result = match cmd {
         IPC_RMID => {
+            st.removed.store(1, Ordering::Release);
+            st.dirty.store(0, Ordering::Release);
             keys_remove_id(msqid);
-            let mut p = [0u8; 96];
-            let n = msg_dir_path(msqid, &mut p);
-            let dfd = openat(AT_FDCWD, p.as_ptr() as *const CChar, O_DIRECTORY, 0);
-            if dfd >= 0 {
-                let mut b = [0u8; 1024];
-                loop {
-                    let r =
-                        syscall4(61, dfd as usize, b.as_mut_ptr() as usize, b.len(), 0) as isize;
-                    if r <= 0 {
+            let mut b = [0u8; 1024];
+            loop {
+                let r = syscall4(
+                    SYS_GETDENTS64,
+                    qlf as usize,
+                    b.as_mut_ptr() as usize,
+                    b.len(),
+                    0,
+                ) as isize;
+                if r <= 0 {
+                    break;
+                }
+                let mut off = 0usize;
+                while off < r as usize {
+                    let reclen = u16::from_le_bytes([b[off + 16], b[off + 17]]) as usize;
+                    if reclen == 0 || off + reclen > r as usize {
                         break;
                     }
-                    let mut off = 0usize;
-                    while off < r as usize {
-                        let reclen = u16::from_le_bytes([b[off + 16], b[off + 17]]) as usize;
-                        if reclen == 0 {
-                            break;
-                        }
-                        let nm = &b[off + 19..off + reclen];
-                        let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
-                        let nm = &nm[..len];
-                        if nm != b"." && nm != b".." {
-                            unlinkat(dfd, nm.as_ptr() as *const CChar, 0);
-                        }
-                        off += reclen;
+                    let nm = &b[off + 19..off + reclen];
+                    let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+                    let nm = &nm[..len];
+                    if nm != b"." && nm != b".." {
+                        unlinkat(qlf, nm.as_ptr() as *const CChar, 0);
                     }
+                    off += reclen;
                 }
-                rc::close(dfd);
             }
-            unlinkat(AT_FDCWD, p.as_ptr() as *const CChar, 0x200);
-            let n = msg_meta_path(msqid, &mut p);
+            let mut p = [0u8; 96];
+            let _ = msg_meta_path(msqid, &mut p);
             unlinkat(AT_FDCWD, p.as_ptr() as *const CChar, 0);
             0
         }
         IPC_STAT => {
             if buf == 0 {
-                return set_errno(14);
+                set_errno(14)
+            } else {
+                let cbytes = st.cbytes.load(Ordering::Acquire).max(0) as u64;
+                let qnum = st.curmsgs.load(Ordering::Acquire).max(0) as u64;
+                let qbytes = st.qbytes.load(Ordering::Acquire).max(0) as u64;
+                let mut m = [0i64; 9];
+                if !msg_read_meta_raw(msqid, &mut m) {
+                    set_errno(22)
+                } else {
+                    let b = buf as *mut u8;
+                    core::ptr::write_bytes(b, 0, 120);
+                    core::ptr::write_unaligned(b as *mut i32, m[0] as i32);
+                    core::ptr::write_unaligned((b.add(20)) as *mut u32, m[1] as u32);
+                    core::ptr::write_unaligned(
+                        (b.add(48)) as *mut i64,
+                        st.stime.load(Ordering::Acquire),
+                    );
+                    core::ptr::write_unaligned(
+                        (b.add(56)) as *mut i64,
+                        st.rtime.load(Ordering::Acquire),
+                    );
+                    core::ptr::write_unaligned(
+                        (b.add(64)) as *mut i64,
+                        st.ctime.load(Ordering::Acquire),
+                    );
+                    core::ptr::write_unaligned((b.add(72)) as *mut u64, cbytes);
+                    core::ptr::write_unaligned((b.add(80)) as *mut u64, qnum);
+                    core::ptr::write_unaligned((b.add(88)) as *mut u64, qbytes);
+                    core::ptr::write_unaligned(
+                        (b.add(96)) as *mut i32,
+                        st.lspid.load(Ordering::Acquire) as i32,
+                    );
+                    core::ptr::write_unaligned(
+                        (b.add(100)) as *mut i32,
+                        st.lrpid.load(Ordering::Acquire) as i32,
+                    );
+                    0
+                }
             }
-            let qnum = msg_count(msqid);
-            let b = buf as *mut u8;
-            core::ptr::write_bytes(b, 0, 120);
-            core::ptr::write_unaligned(b as *mut i32, m[0] as i32);
-            core::ptr::write_unaligned((b.add(20)) as *mut u32, m[1] as u32);
-            core::ptr::write_unaligned((b.add(48)) as *mut i64, m[6]);
-            core::ptr::write_unaligned((b.add(56)) as *mut i64, m[7]);
-            core::ptr::write_unaligned((b.add(64)) as *mut i64, m[8]);
-            core::ptr::write_unaligned((b.add(72)) as *mut u64, m[2] as u64);
-            core::ptr::write_unaligned((b.add(80)) as *mut u64, qnum as u64);
-            core::ptr::write_unaligned((b.add(88)) as *mut u64, m[2] as u64);
-            core::ptr::write_unaligned((b.add(96)) as *mut i32, m[4] as i32);
-            core::ptr::write_unaligned((b.add(100)) as *mut i32, m[5] as i32);
-            0
         }
         IPC_SET => {
             if buf == 0 {
-                return set_errno(14);
+                set_errno(14)
+            } else {
+                let b = buf as *const u8;
+                let mode = core::ptr::read_unaligned((b.add(20)) as *const u32) as i64;
+                let qbytes = core::ptr::read_unaligned((b.add(88)) as *const u64) as i64;
+                if qbytes <= 0 || qbytes > MSG_MNB {
+                    set_errno(22)
+                } else {
+                    let mut m = [0i64; 9];
+                    if !msg_read_meta_raw(msqid, &mut m) {
+                        set_errno(22)
+                    } else {
+                        m[1] = mode;
+                        m[2] = qbytes;
+                        m[8] = msg_now_secs();
+                        let w = msg_write_meta_raw(msqid, &m);
+                        if w < 0 {
+                            set_errno(5)
+                        } else {
+                            st.qbytes.store(qbytes, Ordering::Release);
+                            st.ctime.store(m[8], Ordering::Release);
+                            0
+                        }
+                    }
+                }
             }
-            let b = buf as *const u8;
-            m[1] = core::ptr::read_unaligned((b.add(20)) as *const u32) as i64;
-            m[2] = core::ptr::read_unaligned((b.add(88)) as *const u64) as i64;
-            msg_write_meta(msqid, &m)
         }
         _ => set_errno(22),
+    };
+    msg_state_release(state, owned);
+    msg_unlock(qlf);
+    if cmd == IPC_RMID && result == 0 {
+        let mut p = [0u8; 96];
+        let n = msg_dir_path(msqid, &mut p);
+        let _ = rmdirat_path(&p[..n]);
     }
-}
-
-unsafe fn msg_count(id: i32) -> usize {
-    let mut p = [0u8; 96];
-    let n = msg_dir_path(id, &mut p);
-    let dfd = openat(AT_FDCWD, p.as_ptr() as *const CChar, O_DIRECTORY, 0);
-    if dfd < 0 {
-        return 0;
-    }
-    let mut b = [0u8; 2048];
-    let mut count = 0usize;
-    loop {
-        let r = syscall4(61, dfd as usize, b.as_mut_ptr() as usize, b.len(), 0) as isize;
-        if r <= 0 {
-            break;
-        }
-        let mut off = 0usize;
-        while off < r as usize {
-            let reclen = u16::from_le_bytes([b[off + 16], b[off + 17]]) as usize;
-            if reclen == 0 {
-                break;
-            }
-            let nm = &b[off + 19..off + reclen];
-            let len = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
-            let nm = &nm[..len];
-            if nm != b"." && nm != b".." {
-                count += 1;
-            }
-            off += reclen;
-        }
-    }
-    rc::close(dfd);
-    count
+    result
 }
 
 // ------------------------------------------------- AF_NETLINK emulation ---

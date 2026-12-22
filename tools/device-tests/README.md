@@ -50,7 +50,7 @@ Overrides: `PKG=`, `ROOTFS=`, `LD=` (all relative to the app's data dir).
 | `28-snapshot-pipewire.sh` | guest husk end-to-end GNOME Snapshot test through PipeWire/WirePlumber: media readiness, V4L2 enumeration, 20s no-139 survival, redundant-caps skip, numeric target, real DQBUF frames, screenshot and logs | `DEV=<serial> ./28-snapshot-pipewire.sh <serial>` |
 | `19-readback-suite.sh` | full 19-case Rust readback suite through the loader: width boundaries, canary tails, whole-block reads and screenshot row shape | `DEV=<serial> make readback-audit` |
 | `21-gpu-soak-audit.sh` | four concurrent Rust zink/PanVK soaks with renderer, exit, GL error, fd and RSS checks; no desktop claim | `DEV=<serial> make gpu-soak` |
-| `ipc-probe` | POSIX mqueue, SysV shm, SysV sem/msg (12 / 13 / 24 项) | `sh gexec.sh rootfs-full usr/bin/env /tmp/ipc-probe {mq,shm,sem-msg}` |
+| `ipc-probe` | POSIX mqueue, SysV shm, SysV sem/msg (23 / 13 / 39 项) | `sh gexec.sh rootfs-full usr/bin/env /tmp/ipc-probe {mq,shm,sem-msg}` |
 | `09-network-surface.sh` | netlink surface: `ip`/`hostname -I`/`/proc/net/*`/`getent` answer, writes are refused with EPERM/EOPNOTSUPP | `sh gexec.sh rootfs-full usr/bin/bash tmp/09.sh` |
 | `10-device-nodes.sh` | device node surface by name, plus the three platform walls (`/dev` listing, `/dev/full`, `/dev/tty`) asserted as known limits | `sh gexec.sh rootfs-full usr/bin/bash tmp/10.sh` |
 | `11-process-view.sh` | guest processes carry their real names (`ps`/`top`/`pgrep`), and another app's `/proc/<pid>` stays unreadable | `sh gexec.sh rootfs-full usr/bin/bash tmp/11.sh` |

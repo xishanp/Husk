@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-22（CST）· 对应 `0.0.47`（路径兼容层入口缺口收口，真机 coverage-probe 整轮通过）
+最后核验：2026-12-22（CST）· 对应 `0.0.48`（IPC 热路径优化，真机 ipc-probe 三组通过）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
@@ -67,6 +67,7 @@ socket”两件事上，不是硬件坏了：
 | ELF 装载与嵌套 `exec` | 已验证 | 动态解释器、shebang 和嵌套 exec 回到同一 loader |
 | 路径语义 | 已验证 | 绝对路径落到 guest root；绝对符号链接由安装器改为相对链接 |
 | PTY、信号、进程视图 | 已验证 | 门禁 A 覆盖身份、管道、子 shell、进程可见性和 SIGSYS |
+| POSIX / SysV IPC | 已验证（0.0.48） | mqueue 与 SysV message queue 使用每队列锁和 mmap 共享状态，semaphore 使用每组锁和 `.husk-live`；`mq_notify`、timed I/O、`SEM_UNDO`、满队列阻塞、`IPC_SET` 与 dirty 自愈真机通过；`ipc-probe` 为 `mq 23/0`、`shm 13/0`、`sem-msg 39/0` |
 | apt / dpkg | 已验证 | dpkg 记录完整；离线树没有 apt index，在线安装需先 `apt-get update` |
 | 用户与组管理 | 已验证 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
 | 会话服务监督 | 主机门禁通过；真机待补 | `husk-init` 支持依赖/就绪/健康探针、进程组回收、重启配额、日志轮转、单实例锁和状态快照；本轮 ADB 不可见，`12-supervisor.sh` 未在设备上执行 |

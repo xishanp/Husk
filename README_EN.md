@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.47" src="https://img.shields.io/badge/version-0.0.47-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.48" src="https://img.shields.io/badge/version-0.0.48-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -100,6 +100,7 @@ NDK=<ndk>/bin make dist
 - A working aarch64 glibc userland: bash, coreutils, Python, GCC, make, apt and dpkg.
 - Built-in session service supervisor (`husk-init`): up to 16 services, dependency ordering, `always` / `on-failure` / `once` policies, readiness and health probes, restart quotas with backoff, log rotation, stop timeouts, single-instance locking and atomic status snapshots.
 - Nested exec, PTYs, signals and process views are covered by the device gates.
+- POSIX message queues and SysV shared memory, semaphores and message queues are available inside the guest. Queue/set-scoped locks and shared state keep normal send/receive/semaphore operations off the global IPC lock; mqueue timed I/O and notifications, SysV blocking wakeups, `SEM_UNDO`, `IPC_SET` and dirty-state recovery are covered by device probes. Programs that do not use IPC pay no additional path cost outside the ordinary `path-shim` mapping.
 - GPU direct access on two separate driver chains: Mali (kbase) through `/dev/mali0` with PanVK + Zink,
   and Adreno (KGSL) through `/dev/kgsl-3d0` with a source-built Turnip + Zink. The Mali vendor
   directory carries the verified FristOneRR v9 fallback and the universal v6–v14 driver; the App

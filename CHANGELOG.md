@@ -7,6 +7,27 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.48] - 2026-12-22
+
+这一版优化 IPC 兼容层热路径。POSIX mqueue、SysV semaphore 与 SysV message queue 的普通操作改用各自队列/信号量集合的锁和共享状态，不再每调用触碰全局 IPC 锁、重写文本元数据或扫描目录；同时补齐常用阻塞、超时、通知和回收语义。没有使用 IPC 的程序不增加额外路径开销；使用 IPC 时仍保留必要的用户态系统调用与同步成本，不等同于内核原生实现。
+
+### 优化
+
+- **POSIX mqueue 改为每队列锁与共享状态。** 队列目录自身 inode 作为独立 `flock` 目标，`.husk-state` 用 `mmap(MAP_SHARED)` 保存 `maxmsg` / `msgsize` / `curmsgs` / `dirty`；普通发送/接收不重写属性文件、不每调用扫描目录。补齐 `mq_timedsend` / `mq_timedreceive`、`mq_setattr`、自定义限制、满队列 `EAGAIN` / 超时、`mq_notify`（`SIGEV_SIGNAL` / `SIGEV_THREAD_ID` / `SIGEV_NONE`）、旧 `.husk-attr` 迁移和 fd 复用清理。
+- **SysV semaphore 改为每组锁与共享状态。** 值文件一次连续读写，`semop` 用值 inode 的 `flock` 保证跨进程 all-or-nothing；`.husk-live` 缓存 `otime` / `ctime` / `last_pid` / `has_undo`，普通 `semop` 不打开 undo 目录。补齐 `SEM_UNDO` 的 `pid + starttime` 记录、owner 退出恢复和目录回收，以及跨进程阻塞唤醒、超时、`IPC_NOWAIT` 和完整计数维护。
+- **SysV message queue 改为每队列锁与共享状态。** `.husk-state` 维护 `qbytes` / `curmsgs` / `cbytes` / 时间戳与 `dirty` / `removed`，普通 `msgsnd` / `msgrcv` 不重复读写文本 metadata 或全量扫描目录。补齐 `IPC_SET`、满队列 `IPC_NOWAIT` / 阻塞唤醒，以及异常中断后的 dirty 重扫自愈。
+- **失败路径与 fd 生命周期收口。** 消息文件创建、读取、删除或计数更新失败时保留 `dirty`，由下一次持锁操作修复；`dup` / `dup2` / `dup3` / `fcntl(F_DUPFD*)` 会清掉复用的 mqueue fd 缓存，避免映射附着到错误队列。
+
+### 验证
+
+- 真机 RMX3357（`UKHMMB8PYTGECMNV`）用 0.0.48 最终 loader 运行 `ipc-probe`：`mq 23/0`、`shm 13/0`、`sem-msg 39/0`，三组均 `RESULT PASS`。覆盖优先级顺序、自定义限制、`EMSGSIZE`、满队列、timed I/O、`mq_notify`、64 条跨进程并发收发、真实共享内存、`SEM_UNDO` 退出回收、普通 `semop` 不创建 undo 记录、SysV 队列阻塞唤醒与 `IPC_SET`。
+- `cargo fmt --all --manifest-path runtime/Cargo.toml -- --check`、aarch64 `cargo check`（`path-shim` / `ipc-probe`）、loader 双版本可重复构建，以及 CI 脚本、运行时边界、安装器资产、fork safety 和 runtime package audit 门禁通过。
+
+### 边界
+
+- 这是无 root / `untrusted_app` 域内的用户态 IPC 兼容层；未调用 IPC 的程序保持零额外路径开销，调用 IPC 的程序仍要付出必要的用户态文件、锁、映射和轮询成本，不宣传为“完全零损耗”。
+- `mq_notify` 的 `SIGEV_THREAD` 仍返回 `EOPNOTSUPP`；阻塞等待使用有界轮询，不是内核 wait queue。`/proc/sysvipc/*` 的直接文件读取已合成，目录枚举仍不是内核式实现。
+
 ## [0.0.47] - 2026-12-22
 
 这一版把路径兼容层审核列出的入口缺口全部收口：`execl` / `execlp` / `execle` 改为真正的 C 变参，`freopen` / `freopen64` 保留 glibc 的 `FILE` 语义，`glob` / `glob64` / `nftw` 完成路径回归，`dlmopen` 的新命名空间也会重打整条 `link_map` 链。真机 `coverage-probe` 整轮通过；同时移除已过时的 0.0.37 总账与待办文档，避免把历史缺口继续当作当前行为。
@@ -2202,3 +2223,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.45]: https://github.com/xishanp/Husk/releases/tag/v0.0.45
 [0.0.46]: https://github.com/xishanp/Husk/releases/tag/v0.0.46
 [0.0.47]: https://github.com/xishanp/Husk/releases/tag/v0.0.47
+[0.0.48]: https://github.com/xishanp/Husk/releases/tag/v0.0.48

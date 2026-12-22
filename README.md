@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.47" src="https://img.shields.io/badge/version-0.0.47-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.48" src="https://img.shields.io/badge/version-0.0.48-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.47`（2026-12-22）。这一版收口路径兼容层审核列出的入口缺口：`execl` / `execlp` / `execle` 使用真正的 C 变参，`freopen` / `freopen64` 保留 glibc 流语义，`glob` / `glob64` / `nftw` 完成路径回归，`dlmopen` 的新命名空间会重打整条 `link_map` 链；真机 `coverage-probe` 整轮通过。0.0.46 的身份查询缓存校验、0.0.45 的会话级服务监督器、0.0.44 的身份登记校验、0.0.43 的加载器符号解析修复与 0.0.42 的安装器修复继续保留。
+仓库当前版本为 `0.0.48`（2026-12-22）。这一版优化 IPC 兼容层热路径：POSIX mqueue 改为每队列锁与共享状态，补齐自定义限制、timed send/receive 和 `mq_notify`；SysV semaphore 改为每组锁与共享状态，补齐 `SEM_UNDO`、阻塞唤醒和进程退出回收；SysV message queue 补齐共享计数、`IPC_SET`、满队列阻塞和 dirty 自愈。不使用 IPC 的路径不增加额外开销，使用 IPC 的普通收发不再触碰全局 IPC 锁、重复读写文本元数据或每调用扫描目录；真机 `ipc-probe` 为 `mq 23/0`、`shm 13/0`、`sem-msg 39/0`。0.0.47 的路径入口收口、0.0.46 的身份查询缓存校验和 0.0.45 的会话级服务监督器继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 
