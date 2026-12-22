@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_int, c_long, c_void, CString};
 use std::ptr;
 
 #[repr(C)]
-struct Ftw {
+pub(crate) struct Ftw {
     base: c_int,
     level: c_int,
 }

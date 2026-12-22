@@ -12785,75 +12785,134 @@ pub unsafe extern "C" fn execvp(file: *const CChar, argv: *const *const CChar) -
 // "dpkg: unable to execute split package reassembly (dpkg-split): No such file
 // or directory": the child asked the host kernel for /usr/bin/dpkg-split.
 //
-// execl/execlp take a variable argument list. Rather than hand-write the
-// register spill, declare a fixed list longer than any real caller: on AArch64
-// a variadic caller and a fixed-arity callee place the arguments in exactly the
-// same registers and stack slots, the list is NULL-terminated, and anything
-// past the terminator is never read. A caller that overruns the declared
-// window is refused (E2BIG) instead of exec'ing garbage.
+// Rust 1.100 stabilized native C-variadic definitions, so the public entries
+// below read the caller's real `va_list` instead of guessing a fixed AArch64
+// register/stack window. There is no argv-length ceiling; the usual small
+// case stays on the stack and only unusually large argv arrays allocate.
 
-unsafe fn varargs_exec(path: *const CChar, args: &[*const CChar], search: bool) -> CInt {
+const VA_STACK_ARGS: usize = 32;
+
+struct VaExecArgv {
+    ptr: *mut *const CChar,
+    heap: bool,
+}
+
+impl Drop for VaExecArgv {
+    fn drop(&mut self) {
+        if self.heap && !self.ptr.is_null() {
+            unsafe { free(self.ptr.cast::<u8>()) };
+        }
+    }
+}
+
+/// Materialize the NULL-terminated argv from a real C `va_list`.
+///
+/// On success the cursor is left just *after* the last argv entry, i.e. on
+/// the NULL terminator. `execle` relies on that position to read its trailing
+/// `envp` without ever imposing an argument-count limit.
+unsafe fn va_collect_argv(
+    ap: &mut core::ffi::VaList<'_>,
+    stack: &mut [*const CChar; VA_STACK_ARGS],
+) -> Result<VaExecArgv, CInt> {
+    // A cloned VaList is C va_copy: count first without consuming the caller's
+    // cursor, then copy exactly that many pointers into the final argv.
+    let mut probe = ap.clone();
+    let mut len = 0usize;
+    loop {
+        let arg = probe.next_arg::<*const CChar>();
+        if arg.is_null() {
+            break;
+        }
+        len = match len.checked_add(1) {
+            Some(v) => v,
+            None => return Err(7), // E2BIG
+        };
+    }
+
+    let mut argv = if len < stack.len() {
+        VaExecArgv {
+            ptr: stack.as_mut_ptr(),
+            heap: false,
+        }
+    } else {
+        let slots = match len.checked_add(1) {
+            Some(v) => v,
+            None => return Err(7),
+        };
+        let bytes = match slots.checked_mul(core::mem::size_of::<*const CChar>()) {
+            Some(v) => v,
+            None => return Err(7),
+        };
+        let raw = malloc(bytes);
+        if raw.is_null() {
+            return Err(12); // ENOMEM
+        }
+        VaExecArgv {
+            ptr: raw.cast::<*const CChar>(),
+            heap: true,
+        }
+    };
+
+    let mut i = 0usize;
+    while i < len {
+        *argv.ptr.add(i) = ap.next_arg::<*const CChar>();
+        i += 1;
+    }
+    *argv.ptr.add(len) = core::ptr::null();
+    Ok(argv)
+}
+
+unsafe fn varargs_exec_va(path: *const CChar, mut ap: core::ffi::VaList<'_>, search: bool) -> CInt {
     if path.is_null() {
         return set_errno(EFAULT);
     }
-    let mut v: [*const CChar; 20] = [core::ptr::null(); 20];
-    let mut n = 0usize;
-    let mut terminated = false;
-    for &a in args {
-        if n + 1 >= v.len() {
-            break;
-        }
-        v[n] = a;
-        n += 1;
-        if a.is_null() {
-            terminated = true;
-            break;
-        }
-    }
-    if !terminated {
-        return set_errno(7); // E2BIG
-    }
-    if search {
-        execvp(path, v.as_ptr())
-    } else {
-        execv(path, v.as_ptr())
-    }
-}
-
-macro_rules! varargs_fn {
-    ($name:ident, $search:expr) => {
-        #[no_mangle]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $name(
-            path: *const CChar,
-            a0: *const CChar,
-            a1: *const CChar,
-            a2: *const CChar,
-            a3: *const CChar,
-            a4: *const CChar,
-            a5: *const CChar,
-            a6: *const CChar,
-            a7: *const CChar,
-            a8: *const CChar,
-            a9: *const CChar,
-            a10: *const CChar,
-            a11: *const CChar,
-            a12: *const CChar,
-            a13: *const CChar,
-        ) -> CInt {
-            varargs_exec(
-                path,
-                &[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13],
-                $search,
-            )
-        }
+    let mut stack = [core::ptr::null::<CChar>(); VA_STACK_ARGS];
+    let argv = match va_collect_argv(&mut ap, &mut stack) {
+        Ok(v) => v,
+        Err(e) => return set_errno(e),
     };
+    if search {
+        execvp(path, argv.ptr as *const *const CChar)
+    } else {
+        execv(path, argv.ptr as *const *const CChar)
+    }
 }
 
-varargs_fn!(execl, false);
-varargs_fn!(execlp, true);
+#[no_mangle]
+pub unsafe extern "C" fn execl(path: *const CChar, ap: ...) -> CInt {
+    varargs_exec_va(path, ap, false)
+}
 
-/// Shared tail of execl/execlp: x0 = file, x1 = argv, x2 = search PATH.
+#[no_mangle]
+pub unsafe extern "C" fn execlp(path: *const CChar, ap: ...) -> CInt {
+    varargs_exec_va(path, ap, true)
+}
+
+/// `execle(path, arg0, ..., NULL, envp)` carries the environment pointer
+/// after the NULL that terminates argv. The same native variadic reader is
+/// used here; unlike glibc's private `__execve` path, it hands both the guest
+/// executable and the explicit environment to our execve hook.
+#[no_mangle]
+pub unsafe extern "C" fn execle(path: *const CChar, mut ap: ...) -> CInt {
+    if path.is_null() {
+        return set_errno(EFAULT);
+    }
+    let mut stack = [core::ptr::null::<CChar>(); VA_STACK_ARGS];
+    let argv = match va_collect_argv(&mut ap, &mut stack) {
+        Ok(v) => v,
+        Err(e) => return set_errno(e),
+    };
+    // `va_collect_argv` stops on the NULL terminator; consume it before
+    // reading the caller's explicit envp pointer.
+    let terminator = ap.next_arg::<*const CChar>();
+    if !terminator.is_null() {
+        return set_errno(7); // E2BIG: malformed variadic tail
+    }
+    let envp = ap.next_arg::<*const *const CChar>();
+    execve(path, argv.ptr as *const *const CChar, envp)
+}
+
+/// Shared tail used by older callers that already hold an argv vector.
 #[no_mangle]
 pub unsafe extern "C" fn nr_exec_argv(
     path: *const CChar,
@@ -13129,15 +13188,11 @@ pub unsafe extern "C" fn bind(sockfd: CInt, addr: *const u8, addrlen: u32) -> CI
     ret_or_errno(r)
 }
 
-// ------------------------------------------------------- not interposed: execl(3)
-// execl/execle/execlp cannot be interposed from Rust on stable (C-variadic
-// definitions are unstable) and, more importantly, glibc's execl builds its argv
-// and then calls its *own* internal execve, which has no GOT slot. Programs that
-// use them therefore fall back to libc and see their guest path verbatim
-// (ENOENT). execve/execv/execvpe/execvp and posix_spawn *are* interposed, and
-// that is what shells, make, gcc and python use (evidence/16, evidence/18).
-// A pure-asm trampoline is possible but would have to be exported through
-// rustc's cdylib export list, so it is deliberately left out for now.
+// ------------------------------------------------------- varargs exec family
+// execl, execlp and execle are exported above as native C-variadic functions,
+// so their dynamic argv list is read from the caller's real `va_list`. The rest
+// of the exec family (execv/execve/execvp/execvpe/execveat) and posix_spawn are
+// separate fixed-signature hooks in this file.
 
 // ------------------------------------------------------------------- stdio
 // as(1) opens its output with fopen(), not open(): glibc's fopen reaches the
@@ -13205,6 +13260,108 @@ pub unsafe extern "C" fn fopen(path: *const CChar, mode: *const CChar) -> *mut u
 #[no_mangle]
 pub unsafe extern "C" fn fopen64(path: *const CChar, mode: *const CChar) -> *mut u8 {
     fopen_mode(path, mode)
+}
+
+// ---------------------------------------------------------------- freopen
+// fopen() is reimplemented above because glibc's fopen reaches the kernel
+// through a private open that never touches a GOT slot. freopen() is different:
+// it must keep the caller's FILE object (flush, close, orientation, lock
+// state), so reimplementing it would have to clone glibc's stream state
+// machine. Instead resolve the guest path to its host target with the same
+// rules open() uses (absolute symlinks restart inside the guest root) and hand
+// that path to libc's own freopen. The stream semantics stay glibc's; only the
+// path translation is ours.
+static REAL_FREOPEN: AtomicUsize = AtomicUsize::new(0);
+type FreopenFn = unsafe extern "C" fn(*const CChar, *const CChar, *mut u8) -> *mut u8;
+
+unsafe fn real_freopen_addr() -> usize {
+    let v = REAL_FREOPEN.load(Ordering::Acquire);
+    if v != 0 {
+        return v;
+    }
+    let m = crate::boot::nr_get_main_map();
+    let a =
+        crate::boot::nr_resolve_name_skip(m, b"freopen\0".as_ptr() as usize, 7, freopen as usize);
+    if a != 0 {
+        REAL_FREOPEN.store(a, Ordering::Release);
+    }
+    a
+}
+
+/// Resolve one guest file path to the host absolute path libc should open.
+/// Relative paths are resolved against the guest cwd by abs_guest(); paths in
+/// the passthrough set (/proc, /dev, /sys, /sdcard, already-under-root) go to
+/// the kernel unchanged, exactly as open() does. resolve_parent_follow() also
+/// follows a symlink in the final component inside the guest root, so
+/// `/etc/alternatives/...` cannot jump to the host's `/etc/...`.
+unsafe fn freopen_host_path(path: *const CChar, out: &mut [u8; PATH_MAX]) -> Result<usize, CInt> {
+    if bytes(path).is_empty() {
+        return Err(2); // ENOENT, matching glibc freopen on an empty path
+    }
+    let mut gp = [0u8; PATH_MAX];
+    let n = match abs_guest(path, &mut gp) {
+        Some(n) => n,
+        None => return Err(36), // ENAMETOOLONG
+    };
+    if passthrough(&gp[..n]) {
+        out[..n].copy_from_slice(&gp[..n]);
+        out[n] = 0;
+        return Ok(n);
+    }
+    let rfd = rootfd();
+    if rfd < 0 {
+        return Err(13);
+    }
+    let mut name = [0u8; 256];
+    let parent = match rc::resolve_parent_follow(rfd, &gp[..n], &mut name) {
+        Ok(fd) => fd,
+        Err(e) => return Err(e),
+    };
+    let nl = name.iter().position(|c| *c == 0).unwrap_or(0);
+    let r = real_path(parent, &name[..nl], out);
+    rc::close(parent);
+    match r {
+        Some(m) => Ok(m),
+        None => Err(2),
+    }
+}
+
+unsafe fn freopen_impl(path: *const CChar, mode: *const CChar, stream: *mut u8) -> *mut u8 {
+    let a = real_freopen_addr();
+    if a == 0 {
+        *__errno_location() = 38; // ENOSYS: never pretend the open happened
+        return core::ptr::null_mut();
+    }
+    let f: FreopenFn = core::mem::transmute(a);
+    if path.is_null() || mode.is_null() {
+        return f(path, mode, stream);
+    }
+    let mut host = [0u8; PATH_MAX];
+    match freopen_host_path(path, &mut host) {
+        Ok(_) => f(host.as_ptr() as *const CChar, mode, stream),
+        Err(e) => {
+            *__errno_location() = e;
+            core::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn freopen(
+    path: *const CChar,
+    mode: *const CChar,
+    stream: *mut u8,
+) -> *mut u8 {
+    freopen_impl(path, mode, stream)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn freopen64(
+    path: *const CChar,
+    mode: *const CChar,
+    stream: *mut u8,
+) -> *mut u8 {
+    freopen_impl(path, mode, stream)
 }
 
 // ------------------------------------------------------------ fd-level owners
@@ -13451,6 +13608,23 @@ unsafe fn loaded(h: *mut u8) -> *mut u8 {
     h
 }
 
+/// `dlmopen` 的命名空间感知版本：base namespace 走原有 `nr_repatch()`
+/// （遍历 MAIN_MAP），其它 namespace 走 `nr_repatch_handle()` 从返回的
+/// link_map 往前后走到该 namespace 自己的链。只调 `nr_repatch()` 时，
+/// `LM_ID_NEWLM` 里新载入对象的 GOT 槽完全不会被改写——库能载入，但库
+/// 自己的 open/fopen 仍原样把 guest 路径交给宿主内核。
+#[inline]
+unsafe fn loaded_ns(h: *mut u8, nsid: i64) -> *mut u8 {
+    if !h.is_null() {
+        if nsid == LM_ID_BASE {
+            crate::boot::nr_repatch();
+        } else {
+            crate::boot::nr_repatch_handle(h as usize);
+        }
+    }
+    h
+}
+
 /// 把 dlopen/dlmopen 的文件参数翻成「rootfs 里的真路径」。
 ///
 /// - `Ok(Some(n))` 翻译好了，`out[..n]` 是带 NUL 的真路径；
@@ -13690,12 +13864,15 @@ pub unsafe extern "C" fn dlmopen(nsid: i64, file: *const CChar, mode: CInt) -> *
 
 unsafe fn dlmopen_inner(nsid: i64, file: *const CChar, mode: CInt) -> *mut u8 {
     if file.is_null() {
-        return loaded(call_real_dlmopen(nsid, file, mode));
+        return loaded_ns(call_real_dlmopen(nsid, file, mode), nsid);
     }
     let mut real = [0u8; PATH_MAX];
     match dl_translate(file, &mut real) {
-        Ok(Some(_)) => loaded(call_real_dlmopen(nsid, real.as_ptr() as *const CChar, mode)),
-        Ok(None) => loaded(call_real_dlmopen(nsid, file, mode)),
+        Ok(Some(_)) => loaded_ns(
+            call_real_dlmopen(nsid, real.as_ptr() as *const CChar, mode),
+            nsid,
+        ),
+        Ok(None) => loaded_ns(call_real_dlmopen(nsid, file, mode), nsid),
         Err(e) => {
             *__errno_location() = e;
             core::ptr::null_mut()

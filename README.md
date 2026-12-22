@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.46" src="https://img.shields.io/badge/version-0.0.46-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.47" src="https://img.shields.io/badge/version-0.0.47-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.46`（2026-12-21）。这一版修复身份查询缓存 `PEER_CACHE` 只按 PID 命中、PID 复用后可能返回旧 `uid/gid` 的问题，改为按 `pid + starttime` 校验；它不影响 `NR_PERF_CACHE` 的三层路径加速。0.0.45 的会话级服务监督器、0.0.44 的身份登记 `pid + starttime` 校验、0.0.43 的加载器符号解析修复与 0.0.42 的安装器修复继续保留。
+仓库当前版本为 `0.0.47`（2026-12-22）。这一版收口路径兼容层审核列出的入口缺口：`execl` / `execlp` / `execle` 使用真正的 C 变参，`freopen` / `freopen64` 保留 glibc 流语义，`glob` / `glob64` / `nftw` 完成路径回归，`dlmopen` 的新命名空间会重打整条 `link_map` 链；真机 `coverage-probe` 整轮通过。0.0.46 的身份查询缓存校验、0.0.45 的会话级服务监督器、0.0.44 的身份登记校验、0.0.43 的加载器符号解析修复与 0.0.42 的安装器修复继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 

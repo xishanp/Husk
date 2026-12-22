@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-21（CST）· 对应 `0.0.46`（身份查询缓存按 pid + starttime 校验）
+最后核验：2026-12-22（CST）· 对应 `0.0.47`（路径兼容层入口缺口收口，真机 coverage-probe 整轮通过）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页

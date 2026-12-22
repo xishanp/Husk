@@ -105,10 +105,15 @@ GOT 补丁看不见。所以除 POSIX 入口外还补了：
 
 ## 6. 已知绕过与缺口（诚实清单）
 
-| 缺口 | 原因 | 影响 |
+以下路径入口已经收口，并在 2026-12-22 的真机 `coverage-probe` 中回归：
+`execl` / `execlp` / `execle` 用 Rust 原生 C 变参导出，无固定参数窗口；
+`freopen` / `freopen64` 先把 guest 路径解析成宿主路径，再交给 glibc 原版保留 `FILE` 语义；
+`glob` / `glob64` / `nftw` 通过已被接管的底层路径入口工作；
+`dlmopen` 返回非 base 命名空间后，会把该 namespace 的整条 `link_map` 链重新打补丁。
+
+| 仍存在的边界 | 原因 | 影响 |
 |---|---|---|
-| `execl/execle/execlp` | glibc 内部走私有 `execve`，无 PLT 槽；C 变参在稳定版 Rust 里定义不了；汇编蹦床会被 rustc 的 cdylib 导出表本地化 | 这两类调用路径不被重写，子进程拿不到 shim |
-| `freopen` / `glob` / `nftw` / `dlmopen` | 未覆盖 | 少数程序路径解析走宿主 |
+| 手写 `svc #0` / 静态 ELF | 不经过 libc 的 PLT/GOT，也没有可改写的函数入口 | 直接发内核系统调用或整包静态链接的程序仍绕过路径层；libc 的 `syscall(2)` 入口本身已覆盖 |
 | `posix_spawn` 用 `fork` 而非 `vfork` | 实现选择 | 多一次页表拷贝 |
 | 16K 页内核 | 未实测 | loader 的静态同余检查通过，但 App `.so` 和整机运行仍有缺口；见 [design/page-size.md](design/page-size.md)，不能写成已支持 |
 

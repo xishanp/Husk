@@ -11,12 +11,13 @@ set -eu
 DEV=${1:?device serial}
 PKG=${PKG:-com.linuxhub.myth.husk}
 APPDIR=${APPDIR:-/data/data/$PKG/files/linux}
-ROOTFS=${ROOTFS:-$APPDIR/../rootfs-full}
+ROOTFS=${ROOTFS:-$APPDIR/distributions/ubuntu-24.04/rootfs}
 LD=${LD:-$APPDIR/husk/libld.so}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$HERE/../.." && pwd)
 RUNTIME_PROBE=${RUNTIME_PROBE:-$REPO_ROOT/runtime/target/aarch64-unknown-linux-gnu/release/runtime-probe}
-SESS=${SESS:-/data/local/tmp/husk-session.sh}
+DLMOPEN_FIXTURE=${DLMOPEN_FIXTURE:-$REPO_ROOT/runtime/target/aarch64-unknown-linux-gnu/release/dlmopen-fixture.so}
+SESS=${SESS:-$APPDIR/husk-coverage-session.sh}
 
 # The Makefile invocation passes workspace-relative device paths. Normalize them
 # before they cross into the guest session; keeping them relative makes failures
@@ -36,9 +37,18 @@ LD=$(device_path "$LD")
     echo "--- coverage-probe: SKIP (missing $RUNTIME_PROBE; run tools/guest-config/build-guest-tools.sh)" >&2
     exit 0
 }
-adb -s "$DEV" push "$HERE/../guest/husk-session.sh" "$SESS" >/dev/null
-adb -s "$DEV" push "$RUNTIME_PROBE" /data/local/tmp/husk-runtime-probe >/dev/null
-adb -s "$DEV" shell "run-as $PKG sh -c 'cp /data/local/tmp/husk-runtime-probe $ROOTFS/root/runtime-probe && chmod 755 $ROOTFS/root/runtime-probe'"
+[ -f "$DLMOPEN_FIXTURE" ] || {
+    echo "--- coverage-probe: SKIP (missing $DLMOPEN_FIXTURE; run tools/guest-config/build-guest-tools.sh)" >&2
+    exit 0
+}
+# `/data/local/tmp` is shell-owned mode 0771 on Android: `run-as` (the app
+# UID) cannot read it. Feed files through adb's stdin directly into the app's
+# private tree instead of staging in /data/local/tmp.
+adb -s "$DEV" shell "run-as $PKG sh -c 'mkdir -p $(dirname "$SESS")'" >/dev/null
+adb -s "$DEV" shell "run-as $PKG sh -c 'cat > $SESS'" < "$HERE/../guest/husk-session.sh"
+adb -s "$DEV" shell "run-as $PKG sh -c 'mkdir -p $ROOTFS/root && cat > $ROOTFS/root/runtime-probe'" < "$RUNTIME_PROBE"
+adb -s "$DEV" shell "run-as $PKG sh -c 'cat > $ROOTFS/root/dlmopen-fixture.so'" < "$DLMOPEN_FIXTURE"
+adb -s "$DEV" shell "run-as $PKG chmod 755 $ROOTFS/root/runtime-probe $ROOTFS/root/dlmopen-fixture.so $SESS"
 if ! OUT=$(adb -s "$DEV" shell "run-as $PKG env NR_LD=$LD sh $SESS $ROOTFS -- /root/runtime-probe coverage" 2>&1); then
     echo '--- coverage-probe: execution failed' >&2
     echo "$OUT" >&2
@@ -79,8 +89,19 @@ want '^CLOSE_RANGE_PIPE pipe=0 rc=0 errno=0 fd0=-1 fd1=-1' 'close_range 关闭�
 want '^CLOSE_RANGE_CLOEXEC pipe=0 rc=0 errno=0 fd0=1 fd1=1' 'close_range CLOEXEC 不关闭 fd'
 want '^CLOSE_RANGE_UNSHARE rc=-1 errno=95'             'close_range UNHARE 明确拒绝而非伪成功'
 want '^CLOSE_RANGE_ALL child=[0-9]* exit=0 exists=1'  'close_range(3,~0) 不遍历四亿号且保留 rootfd'
-want '^RAW_OPENAT fd=-1 errno=2'                   'raw syscall 仍然绕过（已知边界，不是 bug）'
+want '^RAW_OPENAT fd=[0-9][0-9]* errno=0 exists=1$' 'syscall(SYS_openat) 也经过路径翻译'
 want '^SCANDIRAT n=[1-9][0-9]* errno=0'             'scandirat 翻译（自己实现的扫描体）'
+want '^EXECL exit=0$'                               'execl 翻译（不使用 PATH）'
+want '^EXECLP exit=0$'                              'execlp 翻译（34 个参数走动态 argv 仍成功）'
+want '^EXECLE exit=0$'                              'execle 翻译且长 argv 后 envp 被采用'
+want '^FREOPEN_RW ok=1 a_exists=1 b=alphabeta$'     'freopen 写/追加语义与 guest 路径'
+want '^FREOPEN_LINK ok=1 content=gamma$'            'freopen 跟随 guest 内绝对符号链接目标'
+want '^GLOB_TXT rc=0 count=1 bad=0$'                'glob 通配符命中 guest 文件且返回 guest 路径'
+want '^GLOB_SUB rc=0 count=2 bad=0$'                'glob 子目录模式返回全部 guest 路径'
+want '^GLOB64_TXT rc=0 count=1 bad=0$'              'glob64 通配符命中 guest 文件且返回 guest 路径'
+want '^GLOB64_SUB rc=0 count=2 bad=0$'              'glob64 子目录模式返回全部 guest 路径'
+want '^NFTW rc=0 count=6 bad=0$'                    'nftw 递归遍历 guest 目录且路径不泄漏到宿主'
+want '^DLMOPEN_NS ok=1 open_n=12 fopen_n=12$'       'dlmopen 新命名空间内 open/fopen 也经 shim'
 
 nl=$(echo "$OUT" | grep '^CLOSE_RANGE_NETLINK before=' | tail -1)
 if [ -n "$nl" ]; then
@@ -96,8 +117,7 @@ if [ -n "$nl" ]; then
     fi
 fi
 
-adb -s "$DEV" shell "run-as $PKG rm -f $ROOTFS/root/runtime-probe" || true
-adb -s "$DEV" shell 'rm -f /data/local/tmp/husk-runtime-probe' || true
+adb -s "$DEV" shell "run-as $PKG rm -f $ROOTFS/root/runtime-probe $ROOTFS/root/dlmopen-fixture.so $SESS" || true
 if [ "$fail" -ne 0 ]; then
     echo '--- coverage-probe: FAIL' >&2
     exit 1

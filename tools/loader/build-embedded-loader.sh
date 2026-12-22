@@ -65,8 +65,9 @@ TOOLS=$ROOT/runtime/target/release/nr-tools
 # unit tests all stay green while the shipped loader no longer intercepts.
 # (This is not hypothetical: it happened to the SCM_RIGHTS orphan-fd check on
 # 2026-11-26 and was only caught by grepping the built artifact.)
-for sym in open openat ioctl mmap close dup dup2 dup3 execve read fork forkpty \
-           stat fstat unlink rename mkdir chmod chown utimensat; do
+for sym in open openat ioctl mmap close dup dup2 dup3 execve execl execlp execle \
+           freopen freopen64 dlmopen read fork forkpty stat fstat unlink rename \
+           mkdir chmod chown utimensat; do
   "$NDK/llvm-nm" -D --defined-only "$SHIM" | awk '{print $3}' | grep -qx "$sym" || {
     echo "build-embedded-loader: shim does not export $sym" >&2
     echo "  (an item inserted between #[no_mangle] and its fn detaches the attribute)" >&2
@@ -93,7 +94,7 @@ embed "$SHIM" ld-stage1.so init-hook.bin ld-embedded.so
 # be present in the shim yet absent from the shipped loader if `embed` skipped
 # it. Assert against the actual artifact, not just the intermediate shim.
 STRINGS=${STRINGS:-strings}
-for sym in fork forkpty execve openat; do
+for sym in fork forkpty execve execl execlp execle freopen freopen64 dlmopen openat; do
   "$STRINGS" ld-embedded.so | grep -qx "$sym" || {
     echo "build-embedded-loader: final loader has no interpose entry for $sym" >&2
     exit 1

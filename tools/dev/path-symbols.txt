@@ -90,6 +90,9 @@ execve
 execvp
 execvpe
 execveat
+execl
+execlp
+execle
 posix_spawn
 posix_spawnp
 system

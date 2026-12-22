@@ -42,6 +42,7 @@ const L_ADDR: usize = 0;
 const L_NAME: usize = 8;
 const L_LD: usize = 16;
 const L_NEXT: usize = 24;
+const L_PREV: usize = 32;
 
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
@@ -1680,33 +1681,9 @@ unsafe fn repatch_remember(l_addr: u64) {
     }
 }
 
-/// Re-apply the GOT interposition over every object reachable from the link
-/// map. Idempotent: objects already patched are remembered by load bias.
-#[no_mangle]
-pub unsafe extern "C" fn nr_repatch() -> usize {
-    if BOOTED == 0 || INTERP == 0 {
-        return 0;
-    }
-    // Bisect knob: NR_NO_REPATCH=1 keeps dlopen'ed objects unpatched, which is
-    // exactly the pre-evidence-100 behaviour. Needed because the first run with
-    // repatch on ended in "double free or corruption" after the shell got past
-    // JS init -- see evidence 102.
-    if debug_var(b"NR_NO_REPATCH=1") {
-        return 0;
-    }
-    if REPATCH_LOCK
-        .compare_exchange(
-            0,
-            1,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return 0;
-    }
-    REPATCH_CALLS = REPATCH_CALLS.wrapping_add(1);
-    let mut l = MAIN_MAP;
+/// Walk one link_map chain and patch every object not seen before.
+/// Caller holds REPATCH_LOCK. Returns (objects, fresh, slots, failures, complete).
+unsafe fn repatch_chain(mut l: usize) -> (usize, usize, usize, usize, bool) {
     let mut guard = 0;
     let mut objects = 0;
     let mut fresh = 0;
@@ -1742,17 +1719,13 @@ pub unsafe extern "C" fn nr_repatch() -> usize {
         l = rd8(l + L_NEXT) as usize;
         guard += 1;
     }
-    let rc = if l != 0 {
-        // Longer than any walk we can trust: say so instead of stopping in the
-        // middle and pretending the pass was complete.
-        say(&[b"nr-repatch: link_map chain truncated\n"]);
-        70
-    } else {
-        0
-    };
-    REPATCH_LOCK.store(0, core::sync::atomic::Ordering::Release);
+    (objects, fresh, slots, failures, l == 0)
+}
+
+#[inline]
+unsafe fn repatch_summary(tag: &[u8], objects: usize, fresh: usize, slots: usize, failures: usize) {
     if debug_on() {
-        say(&[b"nr-repatch: call="]);
+        say(&[tag, b": call="]);
         say_hex(REPATCH_CALLS as usize);
         say(&[b" objects="]);
         say_hex(objects);
@@ -1764,5 +1737,106 @@ pub unsafe extern "C" fn nr_repatch() -> usize {
         say_hex(failures);
         say(&[b"\n"]);
     }
-    rc
+}
+
+/// Re-apply the GOT interposition over every object reachable from the link
+/// map. Idempotent: objects already patched are remembered by load bias.
+#[no_mangle]
+pub unsafe extern "C" fn nr_repatch() -> usize {
+    if BOOTED == 0 || INTERP == 0 {
+        return 0;
+    }
+    // Bisect knob: NR_NO_REPATCH=1 keeps dlopen'ed objects unpatched, which is
+    // exactly the pre-evidence-100 behaviour. Needed because the first run with
+    // repatch on ended in "double free or corruption" after the shell got past
+    // JS init -- see evidence 102.
+    if debug_var(b"NR_NO_REPATCH=1") {
+        return 0;
+    }
+    if REPATCH_LOCK
+        .compare_exchange(
+            0,
+            1,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return 0;
+    }
+    REPATCH_CALLS = REPATCH_CALLS.wrapping_add(1);
+    let (objects, fresh, slots, failures, complete) = repatch_chain(MAIN_MAP);
+    if !complete {
+        // Longer than any walk we can trust: say so instead of stopping in the
+        // middle and pretending the pass was complete.
+        say(&[b"nr-repatch: link_map chain truncated\n"]);
+    }
+    REPATCH_LOCK.store(0, core::sync::atomic::Ordering::Release);
+    repatch_summary(b"nr-repatch", objects, fresh, slots, failures);
+    if complete {
+        0
+    } else {
+        70
+    }
+}
+
+/// Repatch the namespace that a `dlopen`/`dlmopen` handle belongs to.
+///
+/// `nr_repatch` only walks MAIN_MAP (the base namespace). Objects loaded by
+/// `dlmopen(nsid, ...)` with a non-base namespace are linked into a *different*
+/// link_map chain, so they never appeared in that walk and every GOT slot in
+/// them still pointed at libc: a library opened with `LM_ID_NEWLM` loaded fine
+/// but its `open()`/`fopen()` calls escaped to the host filesystem.
+///
+/// glibc's `dlopen`/`dlmopen` return the link_map of the loaded object; the
+/// public `struct link_map` puts `l_prev`/`l_next` at fixed offsets and those
+/// links stay inside one namespace. Walk `l_prev` back to that namespace's
+/// head, then patch the whole chain. This also works for an already-existing
+/// non-base namespace handle; base-namespace callers keep using `nr_repatch`.
+#[no_mangle]
+pub unsafe extern "C" fn nr_repatch_handle(handle: usize) -> usize {
+    if BOOTED == 0 || INTERP == 0 || handle == 0 {
+        return 0;
+    }
+    if debug_var(b"NR_NO_REPATCH=1") {
+        return 0;
+    }
+    if REPATCH_LOCK
+        .compare_exchange(
+            0,
+            1,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return 0;
+    }
+    REPATCH_CALLS = REPATCH_CALLS.wrapping_add(1);
+    let mut head = handle;
+    let mut back = 0usize;
+    while back < 4096 {
+        let prev = rd8(head + L_PREV) as usize;
+        if prev == 0 {
+            break;
+        }
+        head = prev;
+        back += 1;
+    }
+    if back >= 4096 {
+        REPATCH_LOCK.store(0, core::sync::atomic::Ordering::Release);
+        say(&[b"nr-repatch-handle: l_prev chain truncated\n"]);
+        return 70;
+    }
+    let (objects, fresh, slots, failures, complete) = repatch_chain(head);
+    if !complete {
+        say(&[b"nr-repatch-handle: link_map chain truncated\n"]);
+    }
+    REPATCH_LOCK.store(0, core::sync::atomic::Ordering::Release);
+    repatch_summary(b"nr-repatch-handle", objects, fresh, slots, failures);
+    if complete {
+        0
+    } else {
+        70
+    }
 }

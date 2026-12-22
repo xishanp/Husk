@@ -7,6 +7,30 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.47] - 2026-12-22
+
+这一版把路径兼容层审核列出的入口缺口全部收口：`execl` / `execlp` / `execle` 改为真正的 C 变参，`freopen` / `freopen64` 保留 glibc 的 `FILE` 语义，`glob` / `glob64` / `nftw` 完成路径回归，`dlmopen` 的新命名空间也会重打整条 `link_map` 链。真机 `coverage-probe` 整轮通过；同时移除已过时的 0.0.37 总账与待办文档，避免把历史缺口继续当作当前行为。
+
+### 修复
+
+- **`execl` / `execlp` / `execle` 改为 Rust 原生 C 变参实现。** 删除旧的 14 参数固定窗口，`va_collect_argv` 动态收集到 NULL 结束的 `argv`：32 个以内留在栈上，更长时按实际长度分配；`execle` 在 NULL 终止符之后继续读取 `envp`，不再有固定参数数量上限。
+- **`freopen` / `freopen64` 接管 guest 路径后交回 glibc 原版。** 保留 `FILE` 流、模式和追加语义；修正原版 `freopen` 地址查找把名字长度写成 8 的问题（实际为 7）。
+- **`dlmopen` 覆盖非 base 命名空间。** 新命名空间的 `link_map` 沿 `l_prev` 回到链头后整条链重新打补丁，`open` / `fopen` 等后续内部调用不再绕过路径层；base 命名空间继续走原有 `nr_repatch()`。
+- **`glob` / `glob64` / `nftw` 补齐真机回归。** 通配符、子目录与递归遍历均通过已接管的底层路径入口工作，并断言返回的 guest 路径不泄漏宿主路径。
+- **真机探针收口。** `runtime-probe` 新增 `execl`、34 参数 `execlp`、`execle`、`freopen` / `freopen64`、`glob` / `glob64`、`nftw` 与 `dlmopen` 新命名空间用例；测试文件改为经 adb stdin 直接写入 app 私有目录，避开 shell 所有的 `/data/local/tmp`。
+
+### 清理
+
+- 删除已过时的 `LEDGER.md`、`TODO-0.0.37.md` 与 `docs/design/defect-ledger.md`，并把文档中的现行说明指向状态页与结果页；历史证据文件保持不变。
+- 更新 `docs/ARCHITECTURE.md` 与 `docs/design/compat-layer.md`，把“未覆盖”表改成当前真实结论：直接覆盖 105/114 个路径符号，未直接 hook 的 9 个按底层入口、权限边界、仅 syscall 号和 `CAP_SYS_ADMIN` 未测分类。
+
+### 验证
+
+- 真机 `UKHMMB8PYTGECMNV`（RMX3357）运行 `tools/probe/run-coverage-probe.sh`：`--- coverage-probe: PASS`；`EXECL`、34 参数 `EXECLP`、`EXECLE`、`FREOPEN*`、`GLOB*`、`NFTW` 与 `DLMOPEN_NS ok=1 open_n=12 fopen_n=12` 全部通过。
+- `cargo fmt --all --manifest-path runtime/Cargo.toml -- --check`、`cargo check --workspace --target aarch64-unknown-linux-gnu`、`cargo test -p runtime-probe`（3/3）通过。
+- `tools/ci/check-loader-repro.sh` 双发行版通过；`tools/dev/hook-coverage.sh` 输出 `need=105+9 hooks=229`。
+- `tools/ci/check-shell.sh`（160 个脚本）、`test-runtime-boundary.sh`、`test-guest-installer-assets.sh`、`check-fork-safety.sh`、`audit-runtime-package.sh`、`audit-preload-exports.sh` 与 429 个 Markdown 链接检查全部通过。
+
 ## [0.0.46] - 2026-12-21
 
 这一版修复身份查询缓存的一个 PID 复用漏洞：`PEER_CACHE` 原来只按 PID 做键，PID 被回收复用后可能直接返回旧进程的 `uid/gid`，绕过 0.0.44 已加入的 `starttime` 校验。它不是 `NR_PERF_CACHE` 的三层路径缓存。
@@ -352,7 +376,7 @@ PLE110 上的复测是 2026-12-06 在全新容器做的，只改 `NR_PERF_CACHE`
 - H61 标准 VA-API 视频 1080p 停摆：720p 通，1080p / High profile 12–25 帧后卡住。
 - H62 VA 资产未进 dist 与 App assets：`husk_drv_video.so`、`libgstvaapi.so`、`vainfo`，随 H61 同批处理。
 - H63 Wayland(WD) 呈现链，**高通与天玑最终都走它**，X11 只作过渡；高通端已交付，天玑端移交 0.0.39；
-  方案、代码级证据与待办见 `LEDGER.md` §22。
+  方案、代码级证据与待办见 0.0.37 相关真机记录。
 
 ### 高通（Adreno / KGSL）链路（2026-11-28）
 
@@ -2177,3 +2201,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.44]: https://github.com/xishanp/Husk/releases/tag/v0.0.44
 [0.0.45]: https://github.com/xishanp/Husk/releases/tag/v0.0.45
 [0.0.46]: https://github.com/xishanp/Husk/releases/tag/v0.0.46
+[0.0.47]: https://github.com/xishanp/Husk/releases/tag/v0.0.47

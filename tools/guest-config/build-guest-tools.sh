@@ -78,6 +78,13 @@ FLAGS="-C linker=$NDK/bin/clang \
 for pkg in usermgr ldconfig husk-rd husk-su husk-symlinks husk-window-wait gl-probe ipc-probe gpu-probe location-probe audio-setup audio-probe audio-relay audio-capture-probe runtime-probe wallpaper-scale; do
   RUSTFLAGS="$FLAGS" cargo build --release -p "$pkg" --target aarch64-unknown-linux-gnu
 done
+# C fixture for the dlmopen non-base-namespace probe: it calls open()/fopen()
+# through the PLT, so it only reaches the guest file after nr_repatch_handle()
+# has rewritten the GOT slots inside the namespace it was loaded into.
+"$NDK/bin/clang" --target=aarch64-linux-gnu --sysroot="$SYSROOT" \
+    -B"$GCCLIB/" -L"$GCCLIB" -shared -fPIC -O2 \
+    -o target/aarch64-unknown-linux-gnu/release/dlmopen-fixture.so \
+    ../tools/probe/dlmopen-fixture.c
 for b in husk-usermgr husk-ldconfig husk-rd husk-su husk-symlinks husk-window-wait gl-probe ipc-probe gpu-probe location-probe audio-setup audio-relay audio-capture audio-probe audio-capture-probe runtime-probe wallpaper-scale; do
   printf '%s  ' "$b"
   "$NDK/bin/llvm-readelf" -h "target/aarch64-unknown-linux-gnu/release/$b" | awk -F: '/Entry point/{print "entry" $2}'
@@ -98,4 +105,5 @@ ls -l target/aarch64-unknown-linux-gnu/release/husk-usermgr \
       target/aarch64-unknown-linux-gnu/release/audio-probe \
       target/aarch64-unknown-linux-gnu/release/audio-capture-probe \
       target/aarch64-unknown-linux-gnu/release/runtime-probe \
+      target/aarch64-unknown-linux-gnu/release/dlmopen-fixture.so \
       target/aarch64-unknown-linux-gnu/release/wallpaper-scale

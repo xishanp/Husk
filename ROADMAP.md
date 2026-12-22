@@ -45,6 +45,11 @@ GOALS 为准，并改这份文件。
 0.0.40 没有重跑整套门禁 A（0.0.39 树的 38/38 仍是最新一次完整结果），验收口径见
 [`docs/RESULTS.md`](docs/RESULTS.md) §0.3。
 
+## 0.0.47（2026-12-22）
+
+- **路径兼容层剩余入口收口**：`execl` / `execlp` / `execle` 改为 Rust 原生 C 变参，取消固定参数窗口；`freopen` / `freopen64` 保留 glibc `FILE` 语义；`glob` / `glob64` / `nftw` 补齐通配符与递归遍历回归；`dlmopen` 对非 base 命名空间的整条 `link_map` 链重新打补丁。
+- **真机验证**：RMX3357 上 `coverage-probe` 整轮 PASS，包含 34 参数 `execlp`、`execle`、`freopen*`、`glob*`、`nftw` 与 `DLMOPEN_NS`。
+
 ## 0.0.46（2026-12-21）
 
 - **身份查询缓存补上 PID 复用校验**：`PEER_CACHE` 从只按 PID 改为按 `pid + starttime` 命中；无法校验 `starttime` 不进入缓存，环境变量回退路径写缓存前再次复核。它不涉及 `NR_PERF_CACHE` 的三层路径加速。
@@ -91,7 +96,7 @@ GOALS 为准，并改这份文件。
    `apt`。
 3. ~~**两条 SoC 线路都改走 Wayland(WD) 呈现**~~ **已交付**：Anland 式 dmabuf 链（消费者在
    Android 侧拥有 buffer，合成器直接往里画，daemon 只搬 fd）在高通 Adreno 825 与天玑 Mali-G77
-   两台参考机上都跑通，合成器在 HuskWD，X11 只作过渡。详见 `LEDGER.md` §22。
+   两台参考机上都跑通，合成器在 HuskWD，X11 只作过渡。
 4. **静态二进制**：拦不住，看到的是 Android 路径；需要链接层答案或显式白名单。
 5. **第二个发行版**：loader 是版本断言的，换树要重新验证，不是加分支。
 6. **编解码零拷贝**：H.264 走平台解码器已验证；HEVC / VP9 / AV1 与相机缓冲还在拷贝。

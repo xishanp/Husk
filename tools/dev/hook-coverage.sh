@@ -12,6 +12,9 @@ CRATE=${1:-$ROOT/runtime/crates/path-shim/src}
 SYMS="$ROOT/tools/dev/path-symbols.txt"
 [ -f "$SYMS" ] || { echo "missing $SYMS" >&2; exit 2; }
 
+# Native C-variadic functions (`execl`, `execlp`, `execle`) use the same
+# `pub unsafe extern "C" fn name(...)` spelling as every other hook, so the
+# source scan covers them directly.
 grep -ho 'pub unsafe extern "C" fn [a-zA-Z0-9_]*' "$CRATE"/*.rs 2>/dev/null \
   | awk '{print $6}' | sort -u > /tmp/husk-hooks.txt
 grep -v '^#' "$SYMS" | grep -v '^$' | sort -u > /tmp/husk-need.txt
