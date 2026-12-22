@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-22（CST）· 对应 `0.0.48`（IPC 热路径优化，真机 ipc-probe 三组通过）
+最后核验：2026-12-22（CST）· 对应 `0.0.49`（退役 blanket ENOSYS，修复 SIGSYS 200 次硬上限）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页

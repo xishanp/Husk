@@ -82,7 +82,7 @@ pub fn spy(loader: &str, libdir: &str, rootfs: &str) {
     let env_s: Vec<CString> = [
         format!("NR_ROOTFS={rootfs}"),
         "GLIBC_TUNABLES=glibc.pthread.rseq=0".to_string(),
-        "NR_SIGSYS=enosys".to_string(),
+        "NR_SIGSYS=table".to_string(),
         "NR_DEBUG=1".to_string(),
         format!("NR_LD={loader}"),
         format!("NR_SIGSYS_LOG={rootfs}/../sigsys.log"),

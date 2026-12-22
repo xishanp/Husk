@@ -348,7 +348,7 @@ impl Term {
             "USER=root".to_string(),
             format!("NR_SESSION_ID={session_id}"),
             // diagnostics for the seccomp policy of the ROM under test
-            "NR_SIGSYS=enosys".to_string(),
+            "NR_SIGSYS=table".to_string(),
             format!("NR_LD={loader}"),
             format!("NR_SIGSYS_LOG={rootfs}/../sigsys.log"),
         ];

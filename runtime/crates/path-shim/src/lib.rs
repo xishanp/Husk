@@ -546,12 +546,13 @@ unsafe fn set_errno_ptr(e: CInt, p: *mut CChar) -> *mut CChar {
 // before libc can see an errno, so glibc's documented "EPERM/ENOSYS -> fall
 // back" paths never run. We install a SIGSYS handler with SA_SIGINFO, which
 // hands us si_syscall, and can then either
-//   (default)         -> per-syscall table: syscalls whose *documented* fallback
+//   (default/table)   -> per-syscall table: syscalls whose *documented* fallback
 //                        is an error return get -ENOSYS and the process lives;
-//                        anything else still dies with 159 (honest: we do not
-//                        pretend an unknown call succeeded)
+//                        anything else keeps the kernel's fatal semantics (159)
 //   NR_SIGSYS=log     -> record the number and die with the same 159
-//   NR_SIGSYS=enosys  -> every trapped syscall returns -ENOSYS (experiment only)
+// The old blanket `enosys` experiment was retired: OEM seccomp policies differ,
+// so pretending every trapped syscall is "unsupported" can silently break an
+// app. Unknown/stale values deliberately fall back to the safe per-syscall table.
 // This is per-syscall, not ptrace: cost is zero unless the trap fires.
 // ---------------------------------------------------------------------------
 const SYS_RT_SIGACTION: usize = 134;
@@ -656,7 +657,6 @@ fn sigsys_answer(nr: i32) -> Option<i64> {
 }
 
 static SIGSYS_MODE: AtomicU8 = AtomicU8::new(0);
-static SIGSYS_HITS: AtomicU8 = AtomicU8::new(0);
 
 unsafe fn write_all(fd: CInt, mut s: &[u8]) {
     while !s.is_empty() {
@@ -673,9 +673,10 @@ unsafe fn sigsys_mode() -> u8 {
     if m != 0 {
         return m;
     }
-    // 3 == the per-syscall table (default), 1 == log-only, 2 == everything ENOSYS.
+    // 3 == the per-syscall table (default), 1 == log-only.
+    // Do not revive the retired blanket-ENOSYS mode: a stale environment variable
+    // from an old launcher/script must not weaken seccomp handling again.
     let v = match env_lookup(b"NR_SIGSYS") {
-        Some(b"enosys") => 2u8,
         Some(b"log") => 1u8,
         _ => 3u8,
     };
@@ -886,11 +887,6 @@ unsafe fn putnum(buf: &mut [u8], pos: &mut usize, v: i64) {
 
 extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
     unsafe {
-        let hits = SIGSYS_HITS.fetch_add(1, Ordering::Relaxed);
-        if hits > 200 {
-            record(b"sigsys|too many traps, giving up\n");
-            syscall4(SYS_EXIT_GROUP, 128 + SIGSYS_NUM, 0, 0, 0);
-        }
         if info.is_null() || uc.is_null() {
             record(b"sigsys|missing signal context\n");
             syscall4(SYS_EXIT_GROUP, 128 + SIGSYS_NUM, 0, 0, 0);
@@ -1019,16 +1015,10 @@ extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
             return;
         }
 
-        // mode 2 answers everything with ENOSYS (experiment); the default mode
-        // answers only the syscalls in sigsys_answer(), which is the set whose
-        // documented fallback is an error return.
-        let answer = if mode == 2 {
-            Some(-38i64)
-        } else if mode == 3 {
-            sigsys_answer(nr)
-        } else {
-            None
-        };
+        // Default/table mode answers only the syscalls in sigsys_answer(), whose
+        // documented fallback is an error return. Log-only mode preserves the
+        // kernel's fatal SIGSYS semantics for diagnosis.
+        let answer = if mode == 3 { sigsys_answer(nr) } else { None };
         if let Some(v) = answer {
             if pc_off == 0 {
                 // cannot locate the frame: never spin on the same syscall

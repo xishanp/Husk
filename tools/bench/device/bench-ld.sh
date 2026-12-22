@@ -10,7 +10,7 @@ exec $LD --library-path "$LP" usr/bin/env -i \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   LANG=C.UTF-8 TERM=xterm-256color \
   NR_ROOTFS=$R NR_LD=$LD NR_LIBRARY_PATH="$LP" \
-  NR_SIGSYS=enosys GLIBC_TUNABLES=glibc.pthread.rseq=0 \
+  NR_SIGSYS=table GLIBC_TUNABLES=glibc.pthread.rseq=0 \
   /usr/bin/python3 -c '
 import os, time
 os.chdir("/etc")

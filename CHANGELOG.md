@@ -7,6 +7,26 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.49] - 2026-12-22
+
+这一版修复 Android 厂商 seccomp 策略差异触发 Firefox 白屏、退出或子进程异常的问题。loader 退役会把所有 TRAP 调用伪装成 `ENOSYS` 的实验性 `NR_SIGSYS=enosys` 模式，默认走按 syscall 安全表；旧脚本或旧环境变量残留 `NR_SIGSYS=enosys` 也会自动回落到安全表。另移除单进程 SIGSYS 超过 200 次就主动杀进程的硬闸。本次不修改 Firefox profile、`user.js` 或 rootfs 镜像。
+
+### 修复
+
+- **退役 `NR_SIGSYS=enosys` 一刀切模式。** loader 只保留按表回答（默认）与 `log` 诊断，未知或遗留值一律走安全表。不同 Android 版本和厂商的 app seccomp 策略不同，把任意 TRAP 调用伪装成 `ENOSYS` 会静默破坏调用方；按表模式只为文档化回退路径返回 `ENOSYS`，未知调用保持内核原语义。
+- **移除 SIGSYS 200 次硬上限。** 同一进程累计超过 200 次 trap 不再主动 `exit_group(159)`；已处理帧会继续返回并前进 PC，无法定位帧或未知调用的保护仍在，不会形成死循环。
+- **仓库内启动/诊断入口统一使用安全表。** `app-rs` 终端与 trace、KDE bring-up 和 loader benchmark 不再显式设置 `enosys`。
+
+### 验证
+
+- 主机：`make check` 整套通过（`cargo fmt --check`、aarch64 `cargo check --workspace`、clippy、可运行的主机单测、160 个 shell 脚本、文档链接与仓库合约门禁）；`make preloads` 导出契约通过；`app-rs` 的 `aarch64-linux-android` release 构建通过。
+- Loader：`tools/ci/check-loader-repro.sh` 双版本通过：Ubuntu 24.04 `680edda5427ee884bcd28343702716889174f8f65b3f73c8d2fcd50478482689`（1,529,344 B），Ubuntu 26.04 `fea11dfb3fc668763151a22be4991e4bca1af904b13f63ec0da68bab1577a999`（1,529,408 B）。
+- 真机 RMX3357（`UKHMMB8PYTGECMNV`）：覆盖安装 0.0.49 后确认容器内 `version=0.0.49`、`NR_SIGSYS=table`，loader 哈希与新构建一致；更新后的 `sigsys-check.sh` 用 `svc #0` 在默认值和遗留 `NR_SIGSYS=enosys` 下对 `set_robust_list` / `rseq` 均得到 `-ENOSYS (-38)` 且进程存活，`NR_SIGSYS=log` 仍按诊断语义退出 `159`，日志为 `mode=3`，无 `too many traps, giving up`；用户复测确认 Firefox 正常启动。
+
+### 边界
+
+- 安全表只回答文档化回退语义为 `ENOSYS` 的调用；未知的 TRAP 调用仍保持内核的致命语义，不放宽 Android seccomp，也不模拟被禁止的系统调用。
+
 ## [0.0.48] - 2026-12-22
 
 这一版优化 IPC 兼容层热路径。POSIX mqueue、SysV semaphore 与 SysV message queue 的普通操作改用各自队列/信号量集合的锁和共享状态，不再每调用触碰全局 IPC 锁、重写文本元数据或扫描目录；同时补齐常用阻塞、超时、通知和回收语义。没有使用 IPC 的程序不增加额外路径开销；使用 IPC 时仍保留必要的用户态系统调用与同步成本，不等同于内核原生实现。
@@ -2224,3 +2244,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.46]: https://github.com/xishanp/Husk/releases/tag/v0.0.46
 [0.0.47]: https://github.com/xishanp/Husk/releases/tag/v0.0.47
 [0.0.48]: https://github.com/xishanp/Husk/releases/tag/v0.0.48
+[0.0.49]: https://github.com/xishanp/Husk/releases/tag/v0.0.49

@@ -46,11 +46,11 @@ if [ -f "\$R/etc/ld.so.husk-path" ]; then
     esac
   done < "\$R/etc/ld.so.husk-path"
 fi
-export NR_ROOTFS=\$R NR_LD=\$R/husk/libld.so NR_LIBRARY_PATH=\$LIBS NR_SIGSYS=enosys NR_PERF_CACHE=0 GLIBC_TUNABLES=glibc.pthread.rseq=0
+export NR_ROOTFS=\$R NR_LD=\$R/husk/libld.so NR_LIBRARY_PATH=\$LIBS NR_SIGSYS=table NR_PERF_CACHE=0 GLIBC_TUNABLES=glibc.pthread.rseq=0
 run() {
   ./husk/libld.so --library-path "\$NR_LIBRARY_PATH" \\
     usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM=dumb LANG=C.UTF-8 \\
-    NR_ROOTFS=\$R NR_LD=\$R/husk/libld.so NR_LIBRARY_PATH=\$NR_LIBRARY_PATH NR_SIGSYS=enosys NR_PERF_CACHE=0 GLIBC_TUNABLES=glibc.pthread.rseq=0 \\
+    NR_ROOTFS=\$R NR_LD=\$R/husk/libld.so NR_LIBRARY_PATH=\$NR_LIBRARY_PATH NR_SIGSYS=table NR_PERF_CACHE=0 GLIBC_TUNABLES=glibc.pthread.rseq=0 \\
     /bin/sh -c "\$1"
 }
 echo "== version =="
