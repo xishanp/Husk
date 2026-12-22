@@ -38,7 +38,9 @@ if [ -z "${NDK:-}" ]; then
         NDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}/ndk/29.0.14206865/toolchains/llvm/prebuilt/$ndk_host
     fi
 fi
-SYSROOT=${SYSROOT:-/tmp/nr-toolchain/root}
+# Makefile exposes the sysroot as GUEST_SYSROOT; direct callers historically used
+# SYSROOT. Honor both so a clean-tree dist never falls back to a missing path.
+SYSROOT=${SYSROOT:-${GUEST_SYSROOT:-/tmp/nr-toolchain/root}}
 # Accept both spellings: build-embedded-loader.sh wants <prebuilt>/bin because it
 # calls $NDK/clang, this script wants <prebuilt> because it calls $NDK/bin/clang.
 case "$NDK" in */bin) NDK=${NDK%/bin} ;; esac
