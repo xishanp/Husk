@@ -1,14 +1,18 @@
 #!/bin/bash
 # Does the in-loader SIGSYS handler work as a fallback?
 #
-# Android's app seccomp policy answers a few *optional* syscalls with
-# SECCOMP_RET_TRAP. This ROM's policy at least covers set_robust_list(99) and
-# rseq(293) (evidence/14: glibc's own startup calls them and dies without the
-# build-time nop). A direct call proves both modes without relying on glibc:
+# Android's app seccomp policy uses SECCOMP_RET_TRAP on this ROM.  Direct raw
+# `svc #0` calls prove both modes without relying on glibc:
 #
-#   NR_SIGSYS=log    -> the process must die with 128+31 = 159, nothing else
-#   NR_SIGSYS=table  -> known optional calls return -ENOSYS (-38) and the process lives
-#   (the retired `enosys` value is deliberately ignored and also selects table mode)
+#   NR_SIGSYS=log    -> every trap dies with 128+31 = 159, for diagnosis
+#   NR_SIGSYS=table  -> documented optional fallbacks return -ENOSYS (-38);
+#                       unknown seccomp-denied syscalls return -EPERM (-1) and
+#                       the process lives (normalising RET_TRAP to RET_ERRNO)
+#   (the retired `enosys` value is deliberately ignored and selects table mode)
+#
+# RMX3357 traps set_robust_list/rseq and old credential calls such as
+# setfsuid/setfsgid/setgroups. The first pair exercises the ENOSYS table; the
+# credential calls exercise the universal EPERM fallback in the final 0.0.49 update.
 #
 # Note: getrandom(2) is NOT trapped here (measured: it returns 8 bytes), which
 # corrects a claim in evidence/16 - the temp-name code uses auxv AT_RANDOM
@@ -35,18 +39,21 @@ static long raw_svc(long nr) {
     return x0;
 }
 
-static int probe(const char *name, long nr) {
+static int probe(const char *name, long nr, long want) {
     long r = raw_svc(nr);
     printf("%-16s nr=%ld -> %ld %s\n", name, nr, r,
-           r == -ENOSYS ? "=ENOSYS (safe table answer)" : "(unexpected)");
+           r == want ? "=expected" : "(unexpected)");
     fflush(stdout);
-    return r == -ENOSYS ? 0 : 1;
+    return r == want ? 0 : 1;
 }
 int main(void) {
     int rc = 0;
-    rc |= probe("set_robust_list", SYS_set_robust_list);
-    rc |= probe("rseq", SYS_rseq);
-    printf("survived both\n");
+    rc |= probe("set_robust_list", 99, -ENOSYS);
+    rc |= probe("rseq", 293, -ENOSYS);
+    rc |= probe("setfsuid", 151, -EPERM);
+    rc |= probe("setfsgid", 152, -EPERM);
+    rc |= probe("setgroups", 159, -EPERM);
+    printf("survived all\n");
     return rc;
 }
 C

@@ -9,23 +9,31 @@
 
 ## [0.0.49] - 2026-12-22
 
-这一版修复 Android 厂商 seccomp 策略差异触发 Firefox 白屏、退出或子进程异常的问题。loader 退役会把所有 TRAP 调用伪装成 `ENOSYS` 的实验性 `NR_SIGSYS=enosys` 模式，默认走按 syscall 安全表；旧脚本或旧环境变量残留 `NR_SIGSYS=enosys` 也会自动回落到安全表。另移除单进程 SIGSYS 超过 200 次就主动杀进程的硬闸。本次不修改 Firefox profile、`user.js` 或 rootfs 镜像。
+这一版修复 Android 厂商 seccomp 策略差异触发 Firefox 白屏、退出或子进程异常的问题。loader 退役会把所有 TRAP 调用伪装成 `ENOSYS` 的实验性 `NR_SIGSYS=enosys` 模式；默认 `table` 模式只对文档化“未实现则回退”的接口返回 `ENOSYS`，其余未知 TRAP 统一返回 `EPERM` 并跳过原 syscall，既避免按 ROM 维护不断增长的白名单，也避免进程被 `SIGSYS(31)` 杀掉（退出码 `159`）。旧环境变量残留无法重新开启旧模式；同时移除单进程 SIGSYS 超过 200 次硬闸。本次不修改 Firefox profile、`user.js` 或 rootfs 镜像。
 
 ### 修复
 
-- **退役 `NR_SIGSYS=enosys` 一刀切模式。** loader 只保留按表回答（默认）与 `log` 诊断，未知或遗留值一律走安全表。不同 Android 版本和厂商的 app seccomp 策略不同，把任意 TRAP 调用伪装成 `ENOSYS` 会静默破坏调用方；按表模式只为文档化回退路径返回 `ENOSYS`，未知调用保持内核原语义。
+- **退役 `NR_SIGSYS=enosys` 一刀切模式。** loader 只保留默认按表回答与 `log` 诊断，未知或遗留值一律走默认模式。不同 Android 版本和厂商的 app seccomp 策略不同，把任意 TRAP 调用伪装成 `ENOSYS` 会静默破坏调用方；默认模式只对文档化回退接口返回 `ENOSYS`。
+- **未知 seccomp TRAP 统一收敛为 `EPERM`。** RMX3357 的全量探针一次抓到 20 多个 `SECCOMP_RET_TRAP` 旧号，涵盖凭证、keyring、时钟、模块和 NUMA 调用，不只 `setfsuid(151)` / `setfsgid(152)`。继续按 ROM 补号码会连续漏项。默认模式现在只在固定可选接口表中返回 `ENOSYS`，表外 TRAP 返回 `EPERM` 并跳过原 syscall；被禁调用不会执行，不放宽 Android seccomp，只把“未知 TRAP 直接杀进程”归一为其他 ROM 已有的“拒绝并返回错误”语义。`NR_SIGSYS=log` 仍保留致命 SIGSYS 诊断语义。
 - **移除 SIGSYS 200 次硬上限。** 同一进程累计超过 200 次 trap 不再主动 `exit_group(159)`；已处理帧会继续返回并前进 PC，无法定位帧或未知调用的保护仍在，不会形成死循环。
-- **仓库内启动/诊断入口统一使用安全表。** `app-rs` 终端与 trace、KDE bring-up 和 loader benchmark 不再显式设置 `enosys`。
+- **仓库内启动/诊断入口统一使用默认模式。** `app-rs` 终端与 trace、KDE bring-up 和 loader benchmark 不再显式设置 `enosys`。
 
 ### 验证
 
 - 主机：`make check` 整套通过（`cargo fmt --check`、aarch64 `cargo check --workspace`、clippy、可运行的主机单测、160 个 shell 脚本、文档链接与仓库合约门禁）；`make preloads` 导出契约通过；`app-rs` 的 `aarch64-linux-android` release 构建通过。
-- Loader：`tools/ci/check-loader-repro.sh` 双版本通过：Ubuntu 24.04 `680edda5427ee884bcd28343702716889174f8f65b3f73c8d2fcd50478482689`（1,529,344 B），Ubuntu 26.04 `fea11dfb3fc668763151a22be4991e4bca1af904b13f63ec0da68bab1577a999`（1,529,408 B）。
-- 真机 RMX3357（`UKHMMB8PYTGECMNV`）：覆盖安装 0.0.49 后确认容器内 `version=0.0.49`、`NR_SIGSYS=table`，loader 哈希与新构建一致；更新后的 `sigsys-check.sh` 用 `svc #0` 在默认值和遗留 `NR_SIGSYS=enosys` 下对 `set_robust_list` / `rseq` 均得到 `-ENOSYS (-38)` 且进程存活，`NR_SIGSYS=log` 仍按诊断语义退出 `159`，日志为 `mode=3`，无 `too many traps, giving up`；用户复测确认 Firefox 正常启动。
+- Loader：`tools/ci/check-loader-repro.sh` 双版本通过：Ubuntu 24.04 `5e83f0701343314072cbe0832c8ba3941c1fbccdc2bb8945f2f2f5f7d71cfae2`（1,529,344 B），Ubuntu 26.04 `2aecdb1ce978d0c350529eeaa6164497a41dabfc5a7840133160c0d8357de7b7`（1,529,408 B）。
+- 真机 RMX3357（`UKHMMB8PYTGECMNV`）：确认 App 实际加载 `version=0.0.49`、`assets=husk-runtime-0.0.49-20261222-sigsys-eperm`、`loader_sha256=5e83f070…`、`NR_SIGSYS=table`。原始 `svc #0` 探针中 `set_robust_list(99)` / `rseq(293)` 返回 `-ENOSYS (-38)`，`setfsuid(151)` / `setfsgid(152)` / `setgroups(159)` 返回 `-1 EPERM` 且进程存活；遗留 `NR_SIGSYS=enosys` 同样通过；全量 TRAP 复查中所有原先退出 `159` 的子进程均存活；`NR_SIGSYS=log` 仍按诊断语义退出 `159`。PTY 下 `bash --noprofile --norc -i`、`bash -l` 与普通 `bash` 均 `rc=0`，Firefox 161.0 正常启动。
 
 ### 边界
 
-- 安全表只回答文档化回退语义为 `ENOSYS` 的调用；未知的 TRAP 调用仍保持内核的致命语义，不放宽 Android seccomp，也不模拟被禁止的系统调用。
+- 默认模式只对文档化回退接口返回 `ENOSYS`，对其余被 TRAP 的 syscall 返回 `EPERM`；loader 不会执行被 Android seccomp 禁止的调用，也不模拟这些调用。`NR_SIGSYS=log` 保留致命 SIGSYS 供诊断。
+- 本次补充仍归入 `0.0.49`，不另起新版本；`0.0.50` 保留给完整 Guest PID 1 工作。
+
+### 同日补充收口
+
+- 首次发布的 `0.0.49` 在真机交互式 bash 中暴露 `setfsuid(151)` 仍退出 `159`：原因不是单机漏列一个号，而是“未知 TRAP 保持致命语义”本身无法跨 ROM 收口。最终实现改为“固定可选接口 `ENOSYS` + 其余未知 TRAP `EPERM`”，不再增加机型黑名单。
+- `tools/device-tests/sigsys-check.sh` 追加覆盖：旧接口 `99` / `293` 必须返回 `-ENOSYS`，凭证类 `151` / `152` / `159` 必须返回 `-EPERM` 并存活；同时在默认值、遗留 `NR_SIGSYS=enosys` 和 `NR_SIGSYS=log` 三种环境逐项复验。
+- 正式 APK 重新打包覆盖安装（`versionCode=207`、`versionName=Myth-Apollo`），APK 内 `libld.so` 与上述最终 loader 哈希一致；本次 Husk 仓库提交只包含运行时修复与文档；PID 1 半成品和 LinuxHub 工作区里既有的未提交改动均未纳入这次运行时提交。
 
 ## [0.0.48] - 2026-12-22
 

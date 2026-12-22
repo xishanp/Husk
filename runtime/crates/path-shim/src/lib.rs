@@ -603,56 +603,61 @@ struct KSigaction {
     mask: u64,
 }
 
-/// What a trapped syscall should return, or `None` if we must not answer it.
+/// What a trapped syscall should return.
 ///
-/// Only syscalls whose *documented* failure mode is "not implemented, use the
-/// older path" belong here: returning ENOSYS there is exactly what the kernel
-/// would have said on a device without the syscall, so glibc/musl/Go take the
-/// fallback they already ship. Anything absent from this table keeps the
-/// kernel's fatal semantics - a wrong guess here would silently change program
-/// behaviour, which is worse than a visible crash.
+/// Android devices do not share one seccomp action: some return EPERM for a
+/// blocked syscall, while others use SECCOMP_RET_TRAP and deliver SIGSYS.
+/// Unknown traps are therefore normalised to `-EPERM`. The syscall is never
+/// executed, so this preserves the sandbox denial while matching the policy
+/// class that would have returned an errno instead of killing the process.
+/// Relying on an exhaustive per-ROM trap list is not viable: RMX3357 alone
+/// traps credential, keyring, clock, module and NUMA calls that do not appear
+/// in the old optional-feature table, including setfsuid/setfsgid (151/152).
 ///
-/// aarch64 numbering (asm-generic/unistd.h); all of these are post-4.19 kernel
-/// additions, which is why the app seccomp policy of a 4.19 device traps them.
-fn sigsys_answer(nr: i32) -> Option<i64> {
-    const ENOSYS: i64 = 38;
-    let hit = match nr {
-        99 => true,                    // set_robust_list (glibc ignores the failure)
-        264 => true,                   // name_to_handle_at (GLib probes and falls back)
-        283 => true,                   // membarrier
-        291 => true,                   // statx (glibc falls back to fstat)
-        293 => true,                   // rseq (glibc disables it and continues)
-        424 => true,                   // pidfd_send_signal
-        425 | 426 | 427 => true,       // io_uring_setup / _enter / _register
-        428 | 429 => true,             // open_tree / move_mount
-        430 | 431 | 432 | 433 => true, // fsopen / fsconfig / fsmount / fspick
-        434 => true,                   // pidfd_open
-        435 => true,                   // clone3  <- glibc/pthread fall back to clone
-        436 => true,                   // close_range
-        437 => true,                   // openat2
-        438 => true,                   // pidfd_getfd
-        439 => true,                   // faccessat2
-        440 => true,                   // process_madvise
-        441 => true,                   // epoll_pwait2
-        442 => true,                   // mount_setattr
-        444 | 445 | 446 => true,       // landlock_create_ruleset / add_rule / restrict_self
-        447 => true,                   // memfd_secret
-        448 => true,                   // process_mrelease
-        449 => true,                   // futex_waitv
-        450 => true,                   // set_mempolicy_home_node
-        451 => true,                   // cachestat
-        452 => true,                   // fchmodat2 (glibc falls back to fchmodat)
-        453 => true,                   // map_shadow_stack
-        454 | 455 | 456 => true,       // futex_wake / futex_wait / futex_requeue
-        457 | 458 => true,             // statmount / listmount
-        459 | 460 | 461 => true,       // lsm_get_self_attr / lsm_set_self_attr / lsm_list_modules
-        462 => true,                   // mseal
-        _ => false,
-    };
-    if hit {
-        Some(-ENOSYS)
-    } else {
-        None
+/// The explicit ENOSYS entries are different: those calls have a documented
+/// "not implemented, use the older path" fallback and must not look like a
+/// permission failure. Only `NR_SIGSYS=log` preserves fatal SIGSYS semantics
+/// for diagnosis; default/table mode answers both classes above.
+///
+/// aarch64 numbering (asm-generic/unistd.h).
+fn sigsys_answer(nr: i32) -> i64 {
+    const ENOSYS: i64 = -38;
+    const EPERM: i64 = -1;
+    match nr {
+        99 => ENOSYS,                    // set_robust_list (glibc ignores the failure)
+        264 => ENOSYS,                   // name_to_handle_at (GLib probes and falls back)
+        283 => ENOSYS,                   // membarrier
+        291 => ENOSYS,                   // statx (glibc falls back to fstat)
+        293 => ENOSYS,                   // rseq (glibc disables it and continues)
+        424 => ENOSYS,                   // pidfd_send_signal
+        425 | 426 | 427 => ENOSYS,       // io_uring_setup / _enter / _register
+        428 | 429 => ENOSYS,             // open_tree / move_mount
+        430 | 431 | 432 | 433 => ENOSYS, // fsopen / fsconfig / fsmount / fspick
+        434 => ENOSYS,                   // pidfd_open
+        435 => ENOSYS,                   // clone3  <- glibc/pthread fall back to clone
+        436 => ENOSYS,                   // close_range
+        437 => ENOSYS,                   // openat2
+        438 => ENOSYS,                   // pidfd_getfd
+        439 => ENOSYS,                   // faccessat2
+        440 => ENOSYS,                   // process_madvise
+        441 => ENOSYS,                   // epoll_pwait2
+        442 => ENOSYS,                   // mount_setattr
+        444 | 445 | 446 => ENOSYS,       // landlock_create_ruleset / add_rule / restrict_self
+        447 => ENOSYS,                   // memfd_secret
+        448 => ENOSYS,                   // process_mrelease
+        449 => ENOSYS,                   // futex_waitv
+        450 => ENOSYS,                   // set_mempolicy_home_node
+        451 => ENOSYS,                   // cachestat
+        452 => ENOSYS,                   // fchmodat2 (glibc falls back to fchmodat)
+        453 => ENOSYS,                   // map_shadow_stack
+        454 | 455 | 456 => ENOSYS,       // futex_wake / futex_wait / futex_requeue
+        457 | 458 => ENOSYS,             // statmount / listmount
+        459 | 460 | 461 => ENOSYS,       // lsm_get_self_attr / lsm_set_self_attr / lsm_list_modules
+        462 => ENOSYS,                   // mseal
+        // Old syscalls blocked by a vendor seccomp filter are permission
+        // failures. Returning ENOSYS here would falsely claim the kernel has
+        // no such syscall and trigger the wrong application fallback.
+        _ => EPERM,
     }
 }
 
@@ -990,8 +995,10 @@ extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
             462 => b"|mseal",
             444 => b"|landlock",
             442 => b"|mount_setattr",
-            137 => b"|set_robust_list",
             99 => b"|set_robust_list",
+            100 => b"|get_robust_list",
+            151 => b"|setfsuid",
+            152 => b"|setfsgid",
             _ => b"",
         };
         put(&mut buf, &mut k, name);
@@ -1015,10 +1022,14 @@ extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
             return;
         }
 
-        // Default/table mode answers only the syscalls in sigsys_answer(), whose
-        // documented fallback is an error return. Log-only mode preserves the
-        // kernel's fatal SIGSYS semantics for diagnosis.
-        let answer = if mode == 3 { sigsys_answer(nr) } else { None };
+        // Default/table mode returns ENOSYS for documented optional-feature
+        // fallbacks and EPERM for every other seccomp-denied syscall. Log-only
+        // mode preserves the kernel's fatal SIGSYS semantics for diagnosis.
+        let answer = if mode == 3 {
+            Some(sigsys_answer(nr))
+        } else {
+            None
+        };
         if let Some(v) = answer {
             if pc_off == 0 {
                 // cannot locate the frame: never spin on the same syscall
@@ -1026,7 +1037,7 @@ extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
                 syscall4(SYS_EXIT_GROUP, 128 + SIGSYS_NUM, 0, 0, 0);
             }
             // Step over the `svc 0` with x0 already holding the answer, so the
-            // caller sees a normal -1/ENOSYS return and runs its fallback.
+            // caller sees a normal -ENOSYS or -EPERM return and continues.
             let pc_now = core::ptr::read_unaligned(uc.add(pc_off) as *const u64);
             core::ptr::write_unaligned(uc.add(pc_off - SC_PC_TO_REGS0) as *mut u64, v as u64);
             core::ptr::write_unaligned(uc.add(pc_off) as *mut u64, pc_now.wrapping_add(4));

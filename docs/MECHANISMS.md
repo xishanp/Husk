@@ -173,7 +173,7 @@ mkdirat(AT_FDCWD, "/home",             0777) = -1 EROFS      ← Android 的 / �
 | `NR_FORCE_SOFTWARE_GPU` | — | 强制软件渲染 | — |
 | `NR_FAKE_UID` / `NR_FAKE_GID` / `NR_FAKE_ROOT` | 1001/1001/— | 身份与"假 root" | `NR_FAKE_ROOT=0` 关掉 |
 | `NR_FORK_DOFORK` | 开 | fork 语义 | `=0` 回退 |
-| `NR_SIGSYS` / `NR_SIGSYS_LOG` | `table`（默认） / rootfs `tmp/` | 未接管 syscall 的行为与日志 | 现网走按表安全回答；`log` 仅用于诊断，旧的 `enosys` 一刀切模式已退役 |
+| `NR_SIGSYS` / `NR_SIGSYS_LOG` | `table`（默认） / rootfs `tmp/` | seccomp TRAP 的应答与日志 | 文档化回退接口返回 `ENOSYS`，其余未知 TRAP 返回 `EPERM` 并跳过原 syscall（不执行被禁调用）；`log` 保留致命诊断，旧的 `enosys` 一刀切模式已退役 |
 | `NR_NETIF` / `NR_NL_OFF` | — / — | `/proc/net/*` 接口表、关 netlink | — |
 | `NR_DRM_SHIM_OFF` | — | 关 DRM 节点 shim | — |
 | `NR_V4L2_AUDIT` | — | V4L2 审计日志 | — |
