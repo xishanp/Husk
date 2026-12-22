@@ -1,11 +1,10 @@
 # 后续工作备忘
 
-记录方向与结论，供后续排期时直接取用。**每一条都还没开始，状态标在标题后。**
-当前主线仍是运行时本体与产品壳；本文件里的事项一律排在产品壳之后。
+记录方向、结论与剩余边界，供后续排期时直接取用。**本文保留早期规划，也记录后来已经落地的能力；当前状态以 STATUS.md / RESULTS.md 为准。**
 
 ---
 
-## 1. GPU 加速桥（未开始，可行度高，工作量大）
+## 1. GPU / 显示桥（主线已落地；保留架构与后续边界）
 
 ### 1.1 三层可达性
 
@@ -80,7 +79,7 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
 
 ---
 
-## 2. 音频桥（最小闭环、持续路径与 10 分钟长稳已通，同步未完成）
+## 2. 音频桥（最小闭环、持续路径、10 分钟长稳与 AV 同步已通；低延迟仍待做）
 
 - 设备节点 `/dev/snd/*` 标签 `audio_device`，`untrusted_app` 被拒，**不可能直驱 DAC**；
 - 通路：guest 的 PulseAudio/PipeWire → PCM 经 fd 传递 → bionic 侧 AAudio → Android 混音 → 厂商 HAL；
@@ -92,7 +91,7 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
   xrun，不能写成 xrun-free；
 - 当前 48 kHz stereo、一个 burst（1026 frames）的 queue-depth latency 为 avg 104.680 ms /
   max 106.667 ms；厂商拒绝 low-latency 模式并返回 `perf=NONE`。目标 20–50 ms 仍未达到；
-- GStreamer/桌面播放器、AV 同步仍是待办；Rust `audio-setup` 已完成两次幂等回归；
+- AV 同步已通过：端到端约 107 ms、无累积漂移（HuskWD evidence 386）；GStreamer/桌面播放器的更多编解码器覆盖与 xrun-free 仍是后续项；Rust `audio-setup` 已完成两次幂等回归；
 - **不需要 per-SoC 代码**，AAudio 已吸收差异；
 - 相对工作量约为图形桥的三分之一；可与图形桥共用 fd 传递基础。
 
@@ -119,12 +118,12 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
 
 ---
 
-## 5. 待验证的技术前提（阻塞后续设计）
+## 5. 技术前提与验证状态
 
 | 项 | 影响 | 状态 |
 |---|---|---|
 | `open("/dev/ptmx")` 在 `untrusted_app` 是否可用 | 决定产品壳是 PTY 终端还是管道协议（后者失去 `vim`/`htop`） | **已测：可用**（evidence 31） |
 | `/dev/dri/renderD128` 能否打开 | 决定图形走 dmabuf 共享还是更绕的路 | **已测：拒绝**；`/dev/mali0` 可开（evidence 31） |
 | `/dev/fastrpc-cdsp` 访问权 | 决定 NPU 是否只剩 NNAPI | 本机该节点不存在（高通平台） |
-| 16K 页内核 | 未实测（不是不支持） | 见 design/page-size.md |
-| 多设备一致性 | 决定能否宣称"任意 aarch64 设备" | 仅一台验证 |
+| 16K / 64K 页内核 | 未实测（不是不支持） | 见 design/page-size.md |
+| 多设备一致性 | 决定能否宣称"任意 aarch64 设备" | 两条 GPU 链参考机和多个天玑用户实机已验证；不等于所有机型 |

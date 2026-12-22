@@ -168,9 +168,9 @@ Husk 是**用户层运行时**（和容器同一层），不是桌面。所以�
 | G2 | 仍未强制验证真实 LMK；看门狗的 EOF 和 marker 清理已用独立 lease 测试，但 LMK 选择哪一层进程仍是 UNKNOWN | D2b | 用真实内存压力/系统 LMK 复测 |
 | G3 | `onLowMemory` / `onSaveInstanceState` / `onStop` / `onContentRectChanged` 已实现，但**无法用 adb 触发**（NativeActivity 不转发 onTrimMemory，`am send-trim-memory` 到不了 onLowMemory） | 内存压力下的降级动作只经过编译，未上机 | 真实内存压力测试，或用 `setprop` + 大分配在测试构建里强制调用 |
 | G4 | ~~`escalate` 用 `kill(-pid, 0)` 判活，pgid 复用无防御~~ | 已关闭：`Term::start_ticks` 记录 `/proc/<pid>/stat` field 22，`group_alive` 先核对起点再发信号 | 已完成 |
-| G5 | 没有 fd/线程泄漏的长时统计 | 长时间使用后可能累积 | 在 `session:` 日志里加 fd 计数（`/proc/self/fd`） |
+| G5 | fd 计数已加入 `session:` 日志（`/proc/self/fd`）；长时间、全场景的重建/线程泄漏矩阵仍未收口 | 可观察但尚未证明所有重建路径零增长 | 继续用 fd/线程采样跑多轮退出重启、旋转和界面切换 |
 | G6 | 大输出量下的 PTY 背压未测 | C2 只测了"空闲后台"，没测"输出狂刷时切后台" | soak 增加 `yes` 类高频输出阶段 |
-| G7 | 10 分钟长稳尚未在本版代码上跑完 | A1/A2/C2 的合并验收 | 本轮已启动（`files/rootfs/tmp/soak2.sh`，每 30s `sync`），跑完写 evidence 32 |
+| G7 | 当前本版全链路 10 分钟长稳未重新合并验收 | 历史 evidence 32 有 600 秒 fork/exec soak，evidence 169 有 30 分钟空载桌面；两者不能替代本版 A1/A2/C2 合并回归 | 在当前发行包上重跑 10 分钟负载 + 30 分钟空载并写新证据 |
 
 ---
 

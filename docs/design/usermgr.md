@@ -24,7 +24,7 @@ shadow 的 `lckpwdf()` 用"把 `/etc/passwd` 硬链接到锁名，然后要求 `
 | 来源 | 版本 | 拿走了什么 | 为什么不采用/怎么用 |
 |---|---|---|---|
 | shadow（上游，Ubuntu 24.04 的 1:4.13） | 本体 | 文件格式（`passwd`/`shadow`/`group`/`gshadow` 字段语义）、`login.defs` 键、退出码、`!` 锁定约定、`chpasswd`/`passwd` 的选项面 | **行为规格**来源；不抄代码 |
-| `lxc/lxc` | 无（只读设计） | "假 root"下 uid 映射的语义边界：`getuid()==0` 不等于 `CAP_SETUID` | 我们已有的 fake-root 就是这种语义；`su` 仍不可用，如实记平台限制 |
+| `lxc/lxc` | 无（只读设计） | "假 root"下 uid 映射的语义边界：`getuid()==0` 不等于 `CAP_SETUID` | 我们已有的 fake-root 就是这种语义；标准 `su` 的 PAM/内核切换当时不可用，后续由 `husk-su` 提供 guest fake identity 切换，但仍没有真实提权能力 |
 | `containers/youki` `f330e83` | 2026-11-23 | 其 rootfs/进程代码验证了一点：容器里 `/etc/passwd` 是**镜像内容**，运行时没有账号工具 | 说明"装包建账号"这条必须由运行时自己解决，youki 不提供 |
 | Debian `adduser`（3.137，`/usr/sbin/adduser`） | 设备上的实际文件 | 它先选 UID/GID，再 exec `groupadd`/`useradd`；因此只要修好这两个，perl 版也能用 | 不重写 adduser（它是策略脚本，不是底层） |
 
@@ -46,7 +46,7 @@ shadow 的 `lckpwdf()` 用"把 `/etc/passwd` 硬链接到锁名，然后要求 `
 
 - 不改 `/etc/subuid`、`/etc/subgid`（本环境没有 uid 映射）。
 - 不实现 `useradd -K`（sysconfig 覆盖）的完整语义，只接受并忽略，避免 postinst 因未知参数失败。
-- `su`/`passwd` 切换用户仍然不可用：没有 `CAP_SETUID`，与容器里"非特权用户"的边界一致，如实记录（不是本工具的问题）。
+- 标准 `su`/`passwd` 的内核/PAM 提权语义仍不支持：没有 `CAP_SETUID`。后续独立的 `husk-su` 已按 fake uid/gid 接管 `su`/`sudo`/`runuser` 的 guest 账号切换；它不是真实 setuid，不能跨出 app 沙箱权限边界。
 - 家目录所有者不做 `chown`：fake root 下 `chown` 是空操作，文件本来就在 app uid 下。
 
 ## 4. 验收（evidence 111）

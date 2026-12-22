@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-13（0.0.41 之后）
+> 最后更新：2026-12-22（0.0.48 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -10,7 +10,7 @@
 
 | 层 | 是什么 | 位置 |
 |---|---|---|
-| **加载器 / 运行时**（本仓库） | `libld.so`：GOT 槽位 + syscall 入口拦截、路径翻译、exec 策略、GPU 环境注入 | `runtime/crates/path-shim/`（`lib.rs` 19,840 行、`boot.rs`、`execpolicy.rs` 843 行、`gpuenv.rs`、`plan.rs`、`rootcache.rs`），出厂物 `dist/husk-arm64.tar.gz` |
+| **加载器 / 运行时**（本仓库） | `libld.so`：GOT 槽位 + syscall 入口拦截、路径翻译、exec 策略、GPU 环境注入 | `runtime/crates/path-shim/`（`lib.rs` 23,004 行、`boot.rs`、`execpolicy.rs` 966 行、`gpuenv.rs`、`plan.rs`、`rootcache.rs`），出厂物 `dist/husk-arm64.tar.gz` |
 | **应用壳**（LinuxHub 2.0，另一个仓库） | 初始化、覆盖安装、会话启动、诊断通道、键盘/无障碍、桌面 UI | `Documents/Codex/2026-08-10/linuxhub/LinuxHub-2.0` |
 | **应用仓库**（独立） | Electron 系（VSCode / Claude Desktop / Chromium）离线包与"更多应用" | 不在本仓库 |
 
@@ -26,7 +26,7 @@
 | 4 | 加载器参数跨 `env -i` 传播 | 开 | `lib.rs` 10931+ | 子进程被清空环境也不会掉 `NR_LD`/`NR_LIBRARY_PATH`，不再 SIGSYS(159) |
 | 5 | `/sdcard` 词法折叠 | 开 | `lib.rs` `2087` | 树内 `..` 就地回退放行、折出界仍拒；`mkdir -p`/`cd ..`/`realpath` 恢复正常 |
 | 6 | 路径缓存三层 + 挂载表按戳刷新 | 分阶段 | `lib.rs` 6565+、`mnt_stamp_stat()` | 位掩码 `NR_PERF_CACHE`：1=cwd、2=fd→路径、4=父目录；挂载表看 `statx` 的 mtime+size 戳，戳变才重读（次数节流只剩兜底与对照实验） |
-| 7 | `stat` 父目录快路 | **仅 `lstat`** | `lib.rs` 5890 | 命中即一条 `fstatat`；2026-12-05 起只对 `AT_SYMLINK_NOFOLLOW` 开（`os.stat()` 走不到） |
+| 7 | `stat` 父目录快路 | 开（`NR_PERF_CACHE` bit 4） | `lib.rs` 6757/6908 | `lstat` 直接返回；`stat` 先做 `AT_SYMLINK_NOFOLLOW` 探测，非软链直接命中，最终段是软链才回退完整解析 |
 | 8 | GPU 环境注入 | 开 | `gpuenv.rs`、`plan.rs` | 按**节点**判 GPU 家族（Mali/Adreno/DRM/软件），注入 ICD/Zink/GLES；不按机型名硬编码 |
 | 9 | `/proc` 与合成文件 | 开 | `lib.rs` `virt_open()` 等 | `/proc/version`、`/proc/net/*`（`NR_NETIF`）、netlink（`NR_NL_OFF`）按需合成或拒绝 |
 | 10 | `ld.so.cache` 重写 | 开 | `rootcache.rs` | 把 guest 的 `ld.so.cache` 交给 glibc，条目路径改写成宿主真实路径 |
@@ -94,7 +94,7 @@
 - 验证（2026-12-06 真机）：`mkdir -p …/fold2/sub` 真建出；`cd ..` 两级；`stat …/sub/..` 成功；
   `realpath` 正常；`mkdir -p /sdcard/../../system/hack2` → 权限不够（安全性质未破）。
 
-### 2.6 路径缓存三层（FACT，含一个未结案）
+### 2.6 路径缓存三层（FACT）
 
 - 位掩码（`lib.rs` 6565–6567）：`1`=cwd、`2`=fd→路径、`4`=父目录 fd；`7` 全开。
   `NR_NOCACHE=1` 优先级最高，一律清零。
@@ -106,11 +106,12 @@
   次数节流，`NR_MNT_EVERY` 默认 **0**）。为什么不再按次数：`NR_PERF_CACHE=7` 时「每 32 次解析
   重读一次整份表」在合成器里每帧都撞上，真机实测开缓存 p50 20.8 µs / max 1.47 ms、关缓存
   p50 28.0 µs / max 0.85 ms——开缓存反而出现周期性尖峰（总账 §117）。
-- **当前缺口（UNKNOWN，LEDGER §50）**：`stat` 的父目录快路要求 `AT_SYMLINK_NOFOLLOW`，
-  所以 `os.stat()`（follow）永远逐段走 `readlinkat + openat`；实测 cache=7 时 `stat` 17.58 µs
-  对 `lstat` 8.37 µs。2026-12-03 记的 3.77 µs（5.1×）在出厂 loader 上**未复现**，同机实测 1.76×。
+- **`stat` follow 快路已收口**：父目录缓存先用 `AT_SYMLINK_NOFOLLOW` 的 `newfstatat` 探测，非软链直接返回，
+  最后一段是软链才回退完整解析；`lstat` 走同一条结果快路。`stat` × 20,000 在两条参考机上实测
+  23.63→13.39 µs（RMX3357）和 22.73→15.67 µs（PLE110）；12-03 的 5.1× 在同一出厂 loader 上未复现，
+  不能当作全局承诺。
 
-### 2.7 GPU / DRM（FACT 部分，GPU 硬解仍是 UNKNOWN）
+### 2.7 GPU / DRM（FACT；VA-API 720p 已通，1080p/High 仍 FAIL）
 
 - `plan.rs`：按**节点**（`/dev/kgsl-3d0`、`/dev/mali0`、DRM 节点）判家族，理由写进日志，
   没适配器的家族明确降级到软件，不按机型名硬编码。
@@ -118,7 +119,8 @@
   是 bisect 开关；`NR_FORCE_SOFTWARE_GPU` 强制软渲。
 - DRM 节点 shim：`is_drm_node()` + `drm_node_stat()` 让 `stat` 说"这是字符设备"（否则应用认为没 GPU）；
   `NR_DRM_SHIM_OFF` 可关。
-- **没做完**：VA-API 硬解 `vainfo` 仍 SIGSEGV；Chromium 仍 `--disable-gpu`。别在材料里写"硬解已通"。
+- **视频边界**：`husk_drv_video.so`、`libgstvaapi.so`、`libva_node_shim.so` 已随包，`vaapih264dec` 720p Constrained Baseline 已真机通过；
+  1080p 与 High profile 在 12–25 帧后停摆，仍是 FAIL，`vainfo` 仍可能 SIGSEGV；Chromium 仍按 `--disable-gpu` 走。不要把“720p 可解”扩写成“硬解全通”。
 
 ### 2.8 `/proc` 与合成文件（FACT）
 
@@ -129,7 +131,7 @@
 - Chromium 的两处 `/proc` 事故已经修：`/proc/<pid>/status` 曾被错开成 O_RDWR memfd；
   `openat(proc_fd,"self/fd/")` 曾被 dirfd 逃逸防护误拒（LEDGER §47）。
 
-### 2.9 静态 ELF：真实路径视图（FACT 定位，修复待真机验收）
+### 2.9 静态 ELF：真实路径视图（FACT，已实现并回归）
 
 静态程序不加载 `libld.so`，GOT 槽位和 libc 折返一条都碰不到，**路径原样进内核**。这不是某个应用
 的毛病，`busybox-static`、部分 Go/Rust 单文件 CLI 都一样。
@@ -151,6 +153,7 @@ mkdirat(AT_FDCWD, "/home",             0777) = -1 EROFS      ← Android 的 / �
 - 处理：`ExecEnv::prepare(envp, static_target)` 把 `HOME` / `CODEX_HOME` / `XDG_CONFIG_HOME` /
   `XDG_DATA_HOME` / `XDG_CACHE_HOME` / `XDG_STATE_HOME` / `TMPDIR` / `PWD` 这几个**绝对 guest 路径**
   加上 `$NR_ROOTFS` 前缀（已经是真实路径的不重复加）。动态程序的 envp 一个字节不动。
+  0.0.40 起该路径已在 Chromium/Electron 真机回归（evidence 395/396）。
 - 账：`static-elf|real-paths|<path>` 写进 `tmp/nr-execpolicy.log`；`NR_EXEC_POLICY_OFF=1` 整层可关。
 - **边界**：静态程序硬编码 `/usr/lib/xxx` 这类绝对路径时这条救不了；Android 侧直接 exec、
   完全没经过加载器的进程也不在覆盖范围内。
@@ -192,12 +195,12 @@ mkdirat(AT_FDCWD, "/home",             0777) = -1 EROFS      ← Android 的 / �
 | 项 | 状态 | 账本 |
 |---|---|---|
 | 5× 缓存提速 | **未复现**：同机出厂 loader 23.63 → 13.39 µs（1.76×）；12-03 的 3.77 µs 来自 `59773c63`（1,328,640 B，未出厂） | §49 §50 |
-| `stat` 父目录快路 | 只对 `lstat` 开；`os.stat()` 逐段走，≈16 条 syscall/次 | §50 |
-| 门禁 A | 38/38 是 0.0.39 树；0.0.40 未重跑整套 | §0.2 §0.3 |
-| GPU 硬解 / VA-API | `vainfo` SIGSEGV，Chromium 走 `--disable-gpu` | LIMITATIONS |
+| `stat` 父目录快路 | 已收口：`lstat` 直接命中；`stat` 先按 nofollow 探测，非软链直接命中，软链回退完整解析；两机 `stat × 20,000` 实测见 `BENCHMARKS.md` | §49 §50 |
+| 门禁 A | 0.0.39 树 `PASS=38 FAIL=0 SKIP=0`；0.0.48 无树侧新变更，沿用该基线 | 358 |
+| GPU 硬解 / VA-API | 标准 VA-API 720p Constrained Baseline 通过；1080p / High profile FAIL；`vainfo` 可能 SIGSEGV，Chromium 走 `--disable-gpu` | LIMITATIONS、367 |
 | Chromium 长尾 | 真实网络网页、登录态、多标签、renderer 长稳、输入法/剪贴板/文件选择器 | §47 |
 | 远程桌面 | 双鼠标、鼠标移出卡死、小窗花屏（LinuxHub/HuskWD 侧） | §43 §45 |
-| 静态 ELF 规则 | 代码已写、loader 编译通过（`a1219915…`），**新包真机未验** | §51 |
+| 静态 ELF 规则 | 0.0.40 已在 Chromium/Electron 真机回归（evidence 395/396）；静态 ELF 仍不能获得完整路径隔离 | §51 |
 
 ## 6. 真机验证通道（RMX3357）
 

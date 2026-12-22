@@ -9,8 +9,8 @@
 
 | 层 | 位置 | 拦得住 | 拦不住 | 每进程成本 |
 |---|---|---|---|---|
-| L1 符号改写 | `boot.rs` 第 2 步，改每个对象每个符号的 GOT/PLT 槽 | 程序与各 DSO 通过 PLT 的调用——绝大多数 | 静态 ELF、程序自己发的 raw syscall、libc 内部直接 `bl` | 启动时一次（187 个导入 × 对象数），之后为 0 |
-| L2 libc 体内跳板 | 构建期在 libc 里挖槽位（[libc-interpose.md](libc-interpose.md)） | libc 内部直接调用：NSS、locale、`/etc/*`、apt/dpkg 状态文件 | — | 设计完成、**未实施**（见 §3） |
+| L1 符号改写 | `boot.rs` 第 2 步，改每个对象每个符号的 GOT/PLT 槽 | 程序与各 DSO 通过 PLT 的调用——绝大多数 | 静态 ELF、程序自己发的 raw syscall、libc 内部直接 `bl` | 启动时一次（当前 224 个介入名 × 对象数），之后为 0 |
+| L2 libc 体内跳板 | 构建期在 libc 里挖槽位（[libc-interpose.md](libc-interpose.md)） | libc 内部直接调用：NSS、locale、`/etc/*`、apt/dpkg 状态文件 | 少数未导出/被拒绝的入口 | 构建期槽位已实施；运行时 `NR_BODY_PATCH` 仍关闭（见 §3） |
 | L3 内核直通 | 无 | 其余全部系统调用原样到内核 | — | 0 |
 
 `unshare --user` 在本机直接 `EINVAL`、`CapEff` 全 0（`CapBnd` 只有 `CAP_SETUID`/`CAP_SETGID` 两位），
@@ -72,18 +72,16 @@ link map 里跳过自身地址取）、`execveat`（折成一次 `execve`）。
 不是吞吐。所以「文件大的活」几乎一样快，「小文件多、路径调用密」的活差 4–7 倍。
 这也是为什么 `apt-get update` 只有 1.1×（时间花在解压和校验，不花在路径上）。
 
-## 3 · 还没闭合的四件事
+## 3 · 边界与剩余项
 
-1. **L2 体内跳板未实施**。libc 自己读 `/etc/passwd`、`/usr/lib/locale` 这类是直接
-   `bl`，没有 GOT 槽可改。方案与硬约束写在 [libc-interpose.md](libc-interpose.md)：
-   本机 4.19 上 `mprotect` 回 `r-x` 被拒（execmod），所以只能在**构建期**做，
-   运行时改代码页这条路是死的。现状：`NR_BODY_PATCH=1` 在本机上 `sig=11` 崩，
-   默认关闭——也就是说**这一层现在是 0 覆盖**，不是"部分覆盖"。
+1. **L2 体内槽位已实施；运行时改代码页仍关闭**。libc 自己读 `/etc/passwd`、`/usr/lib/locale`
+   这类直接 `bl` 由构建期槽位页覆盖（`tools/loader/libc-nop.so.6`、`tools/loader/libc-interpose.txt`）；
+   少数未导出/被拒绝的入口固定列在 `libc-interpose.expected`。本机 4.19 上 `mprotect` 回 `r-x`
+   被拒（execmod），所以 `NR_BODY_PATCH=1` 保持关闭，不能把“运行时改文本”当作可行替代。
 2. ~~两个真缺口：`dlmopen`、`execveat`~~ —— 0.0.13 已收（evidence 219），非 base
    命名空间的 repatch 也已补齐。现在没有已知的符号层真缺口：剩余 9 个中 4 个经底层
    入口实测通，3 个是权限边界，1 个不是 libc 符号，1 个受 `CAP_SYS_ADMIN` 限制未测。
-3. **并发**：`lib.rs` 里 `static mut` 67 处、`Atomic` 21 处。已经给 `/proc/self/exe`
-   的发布通道加了 seqlock（evidence 217），其余共享状态还没逐个过。
+3. **并发**：当前 `lib.rs` 静态扫描到 85 个 `static mut` 声明、84 个静态 `Atomic` 声明（`Atomic*::new` 构造 90 处）。`/proc/self/exe` 发布通道已有 seqlock（evidence 217），但其余共享状态还没有逐个完成并发审计，状态仍是 **UNKNOWN**，不能把计数当成已通过。
 4. **普查负载偏窄**：`coverage-sweep` 现在跑的是 4 条命令行负载（`ls`/`find`/`python3`/`apt`），
    GUI 侧（Nautilus、Shell、浏览器）还没纳入。
 

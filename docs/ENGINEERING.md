@@ -36,12 +36,12 @@
 
 | 改动 | 工具 | 结果 |
 |---|---|---|
-| 追加一个可读可执行的 `PT_LOAD`，容纳 shim | `nr-tools embed` | 203,968 B → 673,280 B（+469,312） |
+| 追加一个可读可执行的 `PT_LOAD`，容纳 shim | `nr-tools embed` | 203,968 B → 1,529,344 B（+1,325,376） |
 | `_dl_init` 挂接钩子（176 B，无重定位） | `init-hook.S` + `nr-tools embed` | 位于同一 `PT_LOAD` |
 | 两处 `svc` → `nop` | `nr-tools scan-syscalls patch` | 字节级替换，无位移 |
 
-嵌入段布局（2026-11-24 实测的 `embed` 输出）：文件偏移 `0x40000`、虚拟地址 `0x90000`；
-shim 跨度 `0x60000`；钩子地址 983,040；服务表地址 987,136；介入符号 167，外部符号 50。
+当前 `nr-tools embed` 输出（2026-12-22 实测）：文件偏移 `0x40000`、虚拟地址 `0x90000`；
+`shim_span=1245184`；钩子地址 `1835008`；服务表地址 `1839104`；`interposed=224`、`externs=81`。
 
 `scan-syscalls` 不携带偏移表：它读取镜像的 `.gnu.version_d` 校验 C 运行库版本，
 按指令模式定位调用点，并断言后继指令只写返回值寄存器、不读取它。
@@ -49,17 +49,18 @@ shim 跨度 `0x60000`；钩子地址 983,040；服务表地址 987,136；介入�
 
 ## 4. 符号介入的范围
 
-`nr-tools embed` 报告的介入符号数是 167（`interposed`），其中约 45 个是 POSIX 入口；其余来自以下三类：
+`nr-tools embed` 当前报告的介入符号数是 224（`interposed`），其中最初约 45 个是 POSIX 路径入口；其余还来自以下类别：
 
 - C 运行库的内部别名（`__open64_nocancel`、`__gen_tempname` 内部调用等），不经过程序链接表；
 - 标准 I/O 入口（`fopen`、`creat`）与路径规范化（`realpath`、`canonicalize_file_name`）；
-- 强制源码审计（`_FORTIFY_SOURCE=3`）生成的 `__*_chk` 与 64 位孪生函数。
+- 强制源码审计（`_FORTIFY_SOURCE=3`）生成的 `__*_chk` 与 64 位孪生函数；
+- exec/fork、会话/进程视图、IPC、网络和硬件桥入口。
 
-每一项的触发用例记录在 `design/evidence/16`。
+早期用例记录在 `design/evidence/16`，当前门禁由 `tools/ci/audit-preload-exports.sh` 与 `tools/dev/hook-coverage.sh` 覆盖。
 
 ## 5. 构建工具
 
-三个工具，均为 Rust、零外部依赖：
+四个 `nr-tools` 子命令，均为 Rust、零外部依赖：
 
 | 工具 | 作用 | 校验方式 |
 |---|---|---|
@@ -68,7 +69,7 @@ shim 跨度 `0x60000`；钩子地址 983,040；服务表地址 987,136；介入�
 | `nr-tools rootfs` | 在主机上生成 guest rootfs（包集 → 目录 → 打补丁的 libc → tar），并可用同一镜像的 `ld.so` 产出配套 loader | 产物可结构校验：253 个 `usr/bin`、usr-merge 链接、`dpkg` 状态库 61 项、libc 两处 `nop` |
 | `nr-tools provision` | 供应 gcc / make 工具链 | 阶段目录逐文件比对，2,866 项内容差异为零 |
 
-三个工具都是唯一实现。迁移期间的 Python / sh 参考实现在逐字节对拍通过后已从工作树删除
+这四个子命令都是唯一实现。迁移期间的 Python / sh 参考实现在逐字节对拍通过后已从工作树删除
 （`git show 665ec31^:tools/loader/nr-embed.py` 可取回），构建路径上不存在第二种实现。
 
 ## 6. 产物指纹
@@ -76,15 +77,16 @@ shim 跨度 `0x60000`；钩子地址 983,040；服务表地址 987,136；介入�
 | 文件 | 是什么 | sha256 |
 |---|---|---|
 | `tools/loader/ld-noble2404-ld.so` | 输入：Ubuntu 24.04 原始 loader，**入库** | `124e3f166bdc0be365eaa6dc59e415b876b0841a40463edd1b0e084b518bb7cd` |
-| `ld-embedded.so` / `jniLibs/libld.so` | 产出：成品动态链接器 | `67f543b9df61d832f6f7b8fb752f37f775300a96d9a690095932e1cb9fa1db5d` |
-| `libc-nop.so.6` | 产出：guest 用（HUSK-SLOT-1 槽位页 + clone3→ENOSYS），输入固定为 `libc6 2.39-0ubuntu8.12`，需要 `LIBC=` 才生成 | `16d5ba2120c1a92c0c9cba62dd8ec244d29d5d30a733d4ac530be4fb1b92933f` |
-| `libpath_shim.so` | 产出：嵌入前的路径层 | `a1ecb420c0f7784c9750f5c413f1796cfcc402fcf6ccb612911a5dee50f109b0` |
+| `ld-embedded.so` / `jniLibs/libld.so` | 产出：成品动态链接器 | `732956509e54f0518ec441d711e3435a991801f4a54879d70d8c99d433531bde` |
+| `libc-nop.so.6` | 产出：guest 用（HUSK-SLOT-1 槽位页 + clone3→ENOSYS），输入固定为 `libc6 2.39-0ubuntu8.12`，需要 `LIBC=` 才生成 | `a09bae8aee81834d74c229ce8419b3ebac0b62094661730179cc13ea6c2fbf00` |
+| `libpath_shim.so` | 产出：嵌入前的路径层 | `d0a0f551af247fe725396a80ca530de244d6b8009be9b45369e508f901776c17` |
 
 四行里只有 `ld-noble2404-ld.so` 是入库文件；另外三个都是本地构建产物（`.gitignore` 挡着）。
 `ld-embedded.so` 的哈希是 `path-shim` 及其嵌入的 `drm-shim` 源码的函数：改一行路径层或
 DRM 模拟代码它就会变，所以这一行
 只对当前主干有意义，发布审计以 tag 里 `dist/SHA256SUMS` 的记录为准。clean tree 构建
 `libc-nop.so.6` 时必须用固定的 glibc 2.39 stock 输入，结果应与上表哈希一致。
+
 
 ## 7. 环境
 

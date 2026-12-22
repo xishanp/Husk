@@ -40,14 +40,14 @@ L1  loader    改过的 guest ld.so（承载一切，运行时不再有第二个
                · 必要调用点 NOP（构建期定位，运行期零成本）
                · `bl _dl_init` 上挂一个 208 字节的钩子：mprotect 自己的可写窗口 → 调 nr_boot
 L2  path shim 同一份 Rust no_std 代码，构建期嵌进 loader 的一个额外 R|E PT_LOAD
-               · 自举：自己补 R_AARCH64_RELATIVE 的载入基址，自己解析 12 个 import
-               · 然后遍历所有对象的 .rela.dyn/.rela.plt，把 76 个名字的 GOT 槽改成我们的函数
+               · 自举：自己补 R_AARCH64_RELATIVE 的载入基址，自己解析当前 81 个 import
+               · 然后遍历所有对象的 .rela.dyn/.rela.plt，把介入名对应的 GOT/PLT 槽改成我们的函数
                  —— 这就是 LD_PRELOAD 的符号介入效果，手工做一次，构造函数之前完成
-               · 76 而不是 45：libc 自己的代码大量走私有别名（`__open64_nocancel`、
-                 `__gen_tempname` 内部 open），GOT 补丁看不见，所以还补了 stdio 入口
-                 （`fopen/creat`）、`realpath/canonicalize_file_name`、`dlopen`、
-                 `posix_spawn/eaccess`、以及 `_FORTIFY_SOURCE=3` 产生的 `__*_chk`/`*64` 孪生
-                 （每条都由具体程序触发，测试脚本在 `tools/device-tests/`）
+               · 不是只有最初的 45 个 POSIX 路径入口：libc 私有别名（`__open64_nocancel`、
+                 `__gen_tempname` 内部 open）、stdio 入口（`fopen/creat`）、`realpath/canonicalize_file_name`、
+                 `dlopen`、`posix_spawn/eaccess`、`_FORTIFY_SOURCE=3` 的 `__*_chk`/`*64` 孪生都有覆盖；
+                 后续又补入 exec/fork、IPC、网络和硬件桥入口。具体数量由 `nr-tools embed` 报告，
+                 当前为 `interposed=224` / `externs=81`（2026-12-22）
                · 绝对/相对 guest 路径 → rootfd 下解析（符号链接感知、.. 截断）
                · execve 认出动态解释器后改走同一个 loader（子进程天然带 shim）
 L3  产品壳     进程启动、环境变量、PTY、会话（后续）
@@ -58,12 +58,12 @@ L3  产品壳     进程启动、环境变量、PTY、会话（后续）
 | 项目 | 现状 | 目标 |
 |---|---|---|
 | 系统调用 | **0 额外开销**（不拦截，程序自己的 `svc` 直接进内核） | 0 |
-| 路径类 libc 调用（open/stat/rename…） | 每走一个路径组件付一次用户态解析（量级 1~2us/组件）；**本机尚未复测** | 按 (父 fd, 名字) 缓存后稳定在 1~2us |
+| 路径类 libc 调用（open/stat/rename…） | 未缓存组件仍需用户态解析；两机 `stat × 20,000` 实测 23.63→13.39 µs（RMX3357）与 22.73→15.67 µs（PLE110） | 用可失效的 (父 fd, 名字) 缓存降低重复路径成本，不承诺所有负载 |
 | 进程创建 exec | 与原生同量级（结构性结论：不拦截、不 ptrace） | 保持 |
 | 启动 | 一次 `rt_sigaction` + 2 处静态 `nop` | 不变 |
 | 内存 | 0 额外拷贝（rootfs 直接 mmap，页缓存与原生一致） | 0 |
 
-> 路径开销的具体数字要以本机实测为准，**目前 UNKNOWN**，测出来再写进这里和 `RESULTS.md`。
+> 上述是当前两台参考机的样本，不是所有负载/机型的保证；12-03 记录的 5.1× 在同机出厂 loader 上未复现，详见 [`../BENCHMARKS.md`](../BENCHMARKS.md)。
 
 ## 4. 明确不做（防止又滑回去）
 
@@ -71,7 +71,7 @@ L3  产品壳     进程启动、环境变量、PTY、会话（后续）
   （`runtime/crates/capability-probe` 里出现 `ptrace`/`unshare`/`mount` 是**诊断探针**：它只回答"这台机器允许什么"，
   用来写基线报告，运行时路径里一行都没有；APK 里的 `libprobe.so` 也不参与任何容器工作。）
 - 不做图形/硬件的软件加速层（virgl、llvmpipe、软件解码）。硬件能不能用是 **SELinux 域权限**问题，不是运行时问题；本方案不参与、也不阻断。
-- 不为了覆盖率去逐个 patch libc 调用点；libc 内部绕过 PLT 的调用（NSS、`realpath`）留给 loader 内解析 + 少量 `__*_chk` 入口解决。
+- 不改运行时 libc 代码页；构建期 `nr-tools libc-interpose` 用槽位页接管 libc 内部直接 `bl` 的入口（当前 `tools/loader/libc-interpose.txt` 111 个符号入口），运行时 `NR_BODY_PATCH=1` 仍关闭。
 
 ## 5. 验收（硬标准）
 
@@ -86,6 +86,6 @@ L3  产品壳     进程启动、环境变量、PTY、会话（后续）
 
 ## 6. 剩余工作（按顺序）
 
-1. 复测本机的路径开销与 exec 成本，写进 §3 与 `RESULTS.md`。
-2. `libc-interpose.md` 里的槽位方案（apt/dpkg/locale 现在还读宿主文件）。
-3. 桌面帧出屏：ScreenCast → PipeWire → dma-buf → AHB → SurfaceControl。
+1. 扩大路径与 exec 成本样本到更多负载和机型；当前只有两台参考机的 `stat × 20,000`，5.1× 未复现，短进程启动仍比原生慢。
+2. 继续维护构建期 `libc-interpose` 槽位表的未导出/拒绝项与更多内部调用覆盖；运行时改代码页方案保持关闭。
+3. 桌面帧出屏已由 HuskWD 的 WD 路径实现并真机通过；剩余是 GStreamer/Chromium 全矩阵、16K/64K 页真机与更多厂商策略。

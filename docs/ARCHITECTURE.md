@@ -15,8 +15,8 @@ guest loader  ← 这是我们唯一改过的文件（ld.so）
   ├─ 静态 nop 掉的 2 个 svc 调用点（set_robust_list / rseq）
   ├─ _dl_init 钩子（init-hook.S）：
   │     mprotect 自己的可写窗口 → 调 nr_boot()
-  ├─ nr_boot()（Rust）：自举重定位 → 解析 12 个 import →
-  │     遍历每个对象的 .rela.dyn/.rela.plt，把 76 个名字的 GOT 槽改成本地实现
+  ├─ nr_boot()（Rust）：自举重定位 → 解析当前 81 个 import →
+  │     遍历每个对象的 .rela.dyn/.rela.plt，把当前介入名对应的 GOT/PLT 槽改成本地实现
   ├─ 构造函数、main
   ▼
 内核  ← 只在这里执行 syscall。我们一条都不拦。
@@ -45,7 +45,7 @@ SIGSYS 由 shim 在 `nr_boot()` 里自己装 handler 回答（evidence 159）。
 
 | 改动 | 谁做 | 产物 |
 |---|---|---|
-| 追加一个 `R\|E` 的 `PT_LOAD`，把 shim 放进去 | `nr-tools embed` | `ld.so` 203,968 B → 290,816 B |
+| 追加一个 `R\|E` 的 `PT_LOAD`，把 shim 放进去 | `nr-tools embed` | `ld.so` 203,968 B → 1,529,344 B |
 | `_dl_init` 上挂钩子（176 B，无重定位） | `init-hook.S` + `nr-tools embed` | 同一 `PT_LOAD` 内 |
 | 2 处 `svc` → `nop` | `nr-tools scan-syscalls patch` | 字节级改写 |
 
@@ -90,16 +90,17 @@ open("/etc/os-release")
 按 ELF 特征与 `--type=` 判幂等，主进程补 `--no-sandbox` / `--ozone-platform=wayland`，
 `--type=` 子进程不重复补。策略因此不在壳脚本里，也就不存在「外壳被绕过 → 参数丢失」的入口。
 
-## 5. 76 个介入名，为什么不是 45
+## 5. 当前介入名为什么不止最初的 45 个
 
-libc 自己的代码大量走私有别名：`__open64_nocancel`、`__gen_tempname` 内部的 `open` 等，
-GOT 补丁看不见。所以除 POSIX 入口外还补了：
+`nr-tools embed` 在 2026-12-22 的当前树上报告 `interposed=224`、`externs=81`。
+早期文档里的 76/45 是旧树计数，不是当前数字。除 POSIX 路径入口外，还包括：
 
+- libc 私有别名（`__open64_nocancel`、`__gen_tempname` 内部的 `open` 等）
 - stdio 入口 `fopen` / `creat`
 - `realpath` / `canonicalize_file_name`
-- `dlopen`
-- `posix_spawn` / `eaccess`
+- `dlopen`、exec/fork、会话/进程视图入口
 - `_FORTIFY_SOURCE=3` 生成的 `__*_chk` 与 `*64` 孪生
+- IPC、网络和硬件桥入口
 
 每条都能指到触发它的具体程序（`docs/design/evidence/16`）。
 

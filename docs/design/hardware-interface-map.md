@@ -22,10 +22,10 @@ Husk 的目标不是给某个 Linux 应用单独开洞，而是把 Android 宿�
 | 相机 | 中转 | V4L2 `/dev/videoN` facade | Camera2 NDK / `AImageReader` | 2026-11-27 复验：A-hw 14/0，前后摄各 3 帧 1280×720 NV12；fixture 的 V4L2/GStreamer 两档通过；crop/selection 与 monotonic PTS 已验；DMABUF、通用 controls、非整帧裁剪未支持 |
 | 音频输出 | 中转 | PulseAudio | Rust relay → AAudio | 真实 PCM 输出已验证 |
 | 音频采集 | 中转 | PulseAudio source | Rust relay → AAudio | 196,608 PCM bytes、peak=285 已验证 |
-| 视频解码 | 中转 | VA-API | Rust VA driver → MediaCodec | H.264 1080p30 600 秒，dropped=0 |
+| 视频解码 | 中转 | VA-API | Rust VA driver → MediaCodec | 标准 VA-API 720p Constrained Baseline 通过；1080p / High profile 12–25 帧后停摆 FAIL；H.264 1080p30 600 秒是早期直接 MediaCodec/AHB 路径证据，不是当前 VA-API 结论 |
 | 传感器 | 中转 | IIO sysfs 影子树 | NDK `ASensorManager_*` | 加速度、磁力、陀螺仪、环境光、距离五类可读；`iio-sensor-proxy` 的 `net.hadess.SensorProxy`、三项 Claim 与 `monitor-sensor` 已在参考机通过（evidence 322） |
 | 显示 | 应用侧中转 | AHB / dma-buf | `SurfaceControl` | 3-buffer ring 与 `SYNC_FD` 10,000 帧；仅代表应用侧接管段 |
-| 输入 | 窗口层 | 宿主 window/X11 事件 | Android 输入事件 | bridge 已实现；端到端依赖宿主窗口系统 |
+| 输入 | 中转（窗口层） | Android MotionEvent/KeyEvent → `input.sock` evdev 流 | `husk-rd` → `org.gnome.Mutter.RemoteDesktop` | bridge 已实现；WD 桌面输入与剪贴板已实机通过（evidence 98、HuskWD 378–380） |
 | 定位 | 中转（仅 last-known） | gpsd JSON over Unix socket | `LocationManager.getLastKnownLocation()` | `/run/husk/gps.sock` 已提供 `VERSION`/`DEVICES`/`WATCH`/`POLL`/`TPV`；`/run/gpsd.sock` 在未被占用时指向它；撤权后清空 FIX 并返回 mode=1；持续定位、后台定位、GNSS 原始测量 UNVERIFIED |
 | USB | 权限或厂商限制 | libusb（候选） | `UsbManager` + Intent | 首次授权需要广播接收器；需要最小 Java 垫片 |
 | 蓝牙 | 权限或厂商限制 | BlueZ（候选） | `BluetoothAdapter` | Android 12+ 权限与回调模型需要 Java 垫片 |
@@ -122,18 +122,20 @@ glxgears 607 / 997 / 940 FPS
 
 ## 4. 显示与输入
 
-显示链需要分成两段：
+正式桌面呈现走 Wayland/WD，不再继续 X11：
 
 ```text
-guest 渲染 / X client -> 宿主 X server    # 可能发生回读与 SHM 拷贝
-X 合成结果 -> AHB/dma-buf -> SurfaceControl # 已实现的应用侧零拷贝段
+guest 应用 -> mutter（HuskWD Wayland 后端）-> Android Surface dmabuf -> SurfaceControl
 ```
 
-当前发行资产不包含 X server。GNOME/X11 桌面启动属于宿主 App 集成，不能把其他 App 或旧
-PRoot 树的 socket 算进 Husk。证据见 evidence 312。
+合成器留在 guest 内，输出直接写进 Android 侧 dmabuf，全程无回读；高通 Adreno 825 与天玑
+Mali-G77 两条参考机都已真机通过（HuskWD evidence 376、378–380）。X11 是需要宿主 X server
+的历史/过渡路径，宿主 DRI3 不可用，不再是当前呈现方案（evidence 370/371）。
 
-输入走窗口层：Android MotionEvent/KeyEvent 进入 App，再注入宿主窗口系统。它不是一个可直接
-直开的 `/dev/input` 设备路径。
+输入走窗口层：`app-rs` 把 Android MotionEvent/KeyEvent 编成 evdev 流，经
+`<rootfs>/run/husk/input.sock` 交给 `husk-rd`，再通过 `org.gnome.Mutter.RemoteDesktop` 注入
+mutter；它不是直接打开 `/dev/input`。端到端输入/剪贴板已在 WD 桌面通过（evidence 98、
+HuskWD 378–380）。
 
 ## 5. 定位、USB、蓝牙、NFC、指纹
 

@@ -83,4 +83,4 @@ oneshot  once         /usr/bin/true
 - B：`after=` + `ready=path:` 的启动顺序、两个依赖服务进入 `running`、`log_max` 触发 `.log.1`。
 - C：`ready_timeout` 杀未就绪服务、`restart_limit` 停止循环重启、失败状态落盘、`health=path:` 消失触发不健康、最终 pidfile 清理和零僵尸。
 
-本轮 0.0.45 主机门禁（fmt、静态构建、脚本语法、边界/安装器/包审计）通过；真机测试矩阵需在 ADB 可见且授权后运行，执行结果应另写 `docs/design/evidence/` 记录。没有真机输出时，不得把它写成“真机通过”。
+0.0.45 主机门禁（fmt、静态构建、脚本语法、边界/安装器/包审计）已通过；当前 ADB 已恢复，但 `12-supervisor.sh` 的 21 项真机矩阵尚未执行。执行结果应另写 `docs/design/evidence/` 记录；没有真机输出时，不得把它写成“真机通过”。

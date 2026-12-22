@@ -25,15 +25,17 @@ GStreamer 插件、PAM/NSS module、GTK 的 immodule —— 全是插件式组�
 
 ## 3 采用的实现
 
-`boot.rs` 新增 `nr_repatch()`：
+`boot.rs` 新增 `nr_repatch()`（base namespace）与 `nr_repatch_handle()`
+（`dlmopen` 返回的命名空间 handle）：
 
-1. 从 `MAIN_MAP` 重新走一遍 link map（glibc 把新对象**追加**到同一条链上，
-   所以从链头出发一定看得见它们），上限 4096 个对象；
+1. base namespace 从 `MAIN_MAP` 重新走一遍 link map（glibc 把新对象**追加**到同一条链上）；
+   非 base namespace 从 `dlmopen` 返回的 `link_map` 沿 `l_prev` 回到该命名空间链头，再遍历整条链；
 2. 只对**没见过**的对象跑 `patch_object()`（按 load bias 记在 1024 项的表里），
-   已 patch 过的跳过 —— 一次 dlopen 的代价是「扫一遍链 + 只 patch 新对象」；
-3. 重入保护（`REPATCH_LOCK`），返回码与 `nr_boot` 一致（70 = 链被截断）。
+   已 patch 过的跳过 —— 一次加载的代价是「扫一遍链 + 只 patch 新对象」；
+3. 重入保护（`REPATCH_LOCK`），链上限 4096 个对象，返回码与 `nr_boot` 一致（70 = 链被截断）。
 
-`lib.rs` 的 `dlopen()` 三个返回点都改成 `loaded(dlmopen(...))`：非空句柄才 repatch。
+`lib.rs` 的 `dlopen()` 返回点走 `loaded()`，`dlmopen()` 返回点先按命名空间分派：
+base 调 `nr_repatch()`，非 base 调 `nr_repatch_handle()`；非空句柄才 repatch。
 
 **为什么这样比 preload 好**：状态只有一份（还是 loader 里那份），不依赖
 `LD_PRELOAD` 穿过 exec/spawn/system，也不需要给每个入口打补丁。
@@ -46,8 +48,9 @@ GStreamer 插件、PAM/NSS module、GTK 的 immodule —— 全是插件式组�
   给审计器准备的挂钩，不拦 syscall，也不改 selinux 域）。
 - **libc 内部直接调用**（`__open_nocancel` 这类同编译单元里的 `bl`）仍然无 GOT 槽可改，
   继续由 `libc-interpose.md` 的构建期槽位方案解决；两者互补，不替代。
-- **`dlmopen` 到其它 namespace**：本仓只处理 `LM_ID_BASE`；不拦 `dlmopen` 本身，
-  第三方 namespace 里的对象不在这次 repatch 的范围（本机没有这种用法）。
+- **`dlmopen` 的非 base namespace**：入口已接管，加载后沿返回 handle 所属命名空间的 `link_map`
+  整链 repatch（真机 `coverage-probe` 断言 `DLMOPEN_NS ok=1 open_n=12 fopen_n=12`）；
+  没有对第三方库内部构造函数的提前执行做承诺。
 - patch 是**改写 GOT 槽**，对 `RTLD_DEEPBIND` 加载的对象无效（它把 libc 的符号
   绑在自己作用域里）。没观察到本机有这种用法。
 

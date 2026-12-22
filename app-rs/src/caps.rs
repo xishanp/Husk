@@ -90,7 +90,7 @@ fn husk_state(class: &str) -> (&'static str, &'static str) {
         ),
         "video-decode" => (
             "degraded",
-            "app bridge 1080p30 600 s dropped=0 (evidence 80); VA system path compiled, not device-verified",
+            "app bridge 1080p30 600 s dropped=0 (evidence 80); VA system path 720p Constrained Baseline verified, 1080p/High profile stalls after 12-25 frames (evidence 367)",
         ),
         "video-encode" => (
             "ready",

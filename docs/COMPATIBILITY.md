@@ -7,9 +7,10 @@
 两条 GPU 链各一台真机：天玑 RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191，
 高通 OPPO PLE110 / SM8735 / Adreno 825 / Android 16 / kernel 6.6.118。见 `docs/STATUS.md`。
 
-最终树现状（2026-11-27）：`TREE_INTEGRITY PASS=23 FAIL=0`、Gate A `PASS=34 FAIL=0 SKIP=1`、
-A-hw `PASS=14 FAIL=0`、GPU 默认值 `PASS=9 FAIL=0`。离线树没有 apt index，因此 apt 解析项
-按 SKIP 记录。证据见 evidence 308–310、323。
+当前主线最终树基线（0.0.37/0.0.39 树，0.0.48 继续沿用）：`TREE_INTEGRITY PASS=14 FAIL=0`、
+Gate A `PASS=38 FAIL=0 SKIP=0`、A-hw `PASS=15 FAIL=0`（授权侧 debug 变体）、GPU 默认值
+`PASS=9 FAIL=0`、GPU 并发 ×300 s `PASS=19 FAIL=0`。离线树没有 apt index，在线安装需先
+`apt-get update`。证据见 evidence 358、367、383；当前逐项状态以 [`STATUS.md`](STATUS.md) 为准。
 
 ## shell、工具链、语言运行时
 
@@ -49,7 +50,7 @@ A-hw `PASS=14 FAIL=0`、GPU 默认值 `PASS=9 FAIL=0`。离线树没有 apt inde
 | Adreno 825 GMEM 补丁 | 已启用：`CHIP_PATCHES` 只对 `adreno825` 加 `TU_DEBUG=sysmem` | 376、`docs/design/gpu-chip-patches.md` |
 | 高通 GL 吞吐 | glxgears 328×366、vblank off：607 / 997 / 940 FPS | 371 |
 | 高通壁纸/GL 客户端画面正确性 | 壁纸块状错色消失；GNOME 不再退出 139 | 371 |
-| 高通桌面窗口内容上屏 | **不可用**：宿主 X server 取不到 DRM 渲染节点，`DRI3 error: Could not get DRI3 device`，mutter 无法合成客户窗口；属宿主侧阻塞 | 371 §4 |
+| 高通桌面窗口内容上屏（X11 过渡路径） | **不可用**：宿主 X server 取不到 DRM 渲染节点，`DRI3 error: Could not get DRI3 device`；正式 WD 路径已通过（见上一行），X11 仅保留为历史/过渡边界 | 371 §4、376 |
 | GPU 并发与长稳（无 X） | 4 路并发 × 300 s（Rust 门禁）：每路约 570–572 fps，fd 不变、RSS +244 kB、GL 错误 0；固定管线（即时模式 + 光照）320 fps | evidence 292、329 |
 | GPU 桌面上屏路径 | 正式形态是 WD：合成器在 guest 内、输出直送 Surface 的 dmabuf，零回读；在独立仓库 HuskWD，同一份后端按设备节点选链，两条参考机都真机跑通。**Husk 运行资产本身不带 X server**，X11 窗口路径（需宿主 X server、DRI3 不可用、非零拷贝）只作过渡 | evidence 165、278、312、376 + HuskWD 378–380 |
 
@@ -60,9 +61,10 @@ A-hw `PASS=14 FAIL=0`、GPU 默认值 `PASS=9 FAIL=0`。离线树没有 apt inde
 
 ## 浏览器
 
-不可用，原因明确：随附 rootfs 来自离线包索引，其中没有浏览器包
-（`epiphany-browser` / `firefox` 均 `Unable to locate package`；`xterm`、
-`gnome-terminal`、`nautilus` 等则在索引内）。要装浏览器需要换一份完整镜像源，不在本版范围。
+当前主线完整桌面树已做过浏览器验证：Firefox 161 的 H.264 / VP9 视频可出画（HuskWD 384、Linuxhub 388）；
+Chromium 150 在 `--no-sandbox` 下 headless 5/5 通过，并能打开真实窗口、执行本地 JS/中文页面，
+Chromium / Electron 系需 `--disable-gpu`（0.0.40 证据 395/396）。基础离线 rootfs 本身不保证带
+浏览器包；没有浏览器包的镜像仍不能凭运行时自动变出浏览器。
 
 ## 不在支持范围
 
@@ -74,6 +76,5 @@ Termux 不是交付形态（`LIMITATIONS.md` §3）。
 last-known，不冒充持续 GNSS）；USB / 蓝牙仍卡在 `hasCode=false` 下缺少回调垫片；NFC 与指纹
 不需要。被宿主挡住的能力贴的是原始错误串，不用「未做」代替分类。
 
-guest 内的 VA-API 全链已通到 `vaapih264dec` 出真实帧（evidence 81–87），但只有解码方向。
-窗口呈现仍不是零拷贝（DRI3 未通，宿主 X server 在本机应用域没有可用 render node）。
-桌面合成器由 HuskWD 提供、由应用侧集成；Husk 运行资产不携带 X server，X11 只是过渡路径。见 `LIMITATIONS.md` §3、§5。
+guest 内的 VA-API 资产已随包，720p Constrained Baseline 可解码；1080p 与 High profile 在 12–25 帧后停摆，仍是 FAIL（`367-video-va-ab-20261128`），`vainfo` 也仍可能 SIGSEGV。窗口呈现的正式路径是 WD 零回读（两条参考机均通过），X11 路径受宿主 DRI3 限制，只是过渡。
+桌面合成器由 HuskWD 提供、由应用侧集成；Husk 运行资产不携带 X server。见 `LIMITATIONS.md` §3、§5。

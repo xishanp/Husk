@@ -93,17 +93,18 @@ instead of producing a subtly broken loader.
 ## What runs at startup (`nr_boot`, in `crates/path-shim/src/boot.rs`)
 
 1. add the load bias to our own `R_AARCH64_RELATIVE` slots;
-2. resolve our 12 imports by walking the `link_map` chain with a built-in
-   GNU-hash lookup (calling IFUNC resolvers, exactly as the loader does);
+2. resolve the shim's current external imports (`externs=81` on the 2026-12-22
+   build) by walking the `link_map` chain with a built-in GNU-hash lookup
+   (calling IFUNC resolvers, exactly as the loader does);
 3. for every object in the chain, walk `.rela.dyn`/`.rela.plt` and rewrite the
-   GOT slot of each of our 45 names. Read-only RELRO pages are mprotected
-   writable for the write. This *is* LD_PRELOAD's symbol interposition, done
-   once, by hand, before constructors.
+   GOT slot of each current interposed name (`interposed=224` on that build).
+   Read-only RELRO pages are mprotected writable for the write. This *is*
+   LD_PRELOAD's symbol interposition, done once, by hand, before constructors.
 
 `boot.rs` references no external symbol except the imports resolved in step 2.
 
 Diagnostics: `NR_BOOT_DEBUG=1` makes the loader print, per process,
-`nr-boot: imports=0xc objects=0x5 slots=0x10` to fd 2. Building the hook with
+`nr-boot: imports=0x51 objects=0x5 slots=0x10` to fd 2 (the import count follows the current extern table). Building the hook with
 `-DNR_FAULT=1` installs a fault reporter that dumps `si_addr` and the saved
 register frame — this ROM writes no tombstone for these child processes, so a
 fault is otherwise invisible.

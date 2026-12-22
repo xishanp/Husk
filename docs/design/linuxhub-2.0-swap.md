@@ -1,5 +1,6 @@
 # 用 Husk 替换 LinuxHub 2.0 的 proot 运行时
 
+> 历史快照（2026-11-23）：记录当时的 2.0 swap 设计。`su` 的 PAM 路径当时不可用，后续已由独立 Rust `husk-su` 接管 `su`/`sudo`/`runuser` 调用；它仍不是 `CAP_SETUID` 提权。
 > 目的：2.0 现在每个会话都是一条 `libproot.so …` 命令行。换掉它要回答两个问题：
 > ① 那串参数里哪些是 **proot 自己缺能力**（换掉就该删），哪些是 **真实需求**（必须留住）；
 > ② 换过去以后，哪些东西靠的是 proot 独有的假象，Husk 必须自己提供。
@@ -49,7 +50,7 @@ prootCommand(...) = libproot.so --link2symlink -0 -r <rootfs>
 2. **程序路径必须相对。** loader 只接受 `usr/bin/bash`，不接受 `/usr/bin/bash`。
    经 `env` / `su` 起的进程用绝对路径没问题（那时是普通 exec），但**我们自己**调 loader 时要用相对路径。
 
-## 4. 已知缺口：`su` 现在不能用（不是 proot 造成的）
+## 4. 当时的已知缺口：`su` 不能用（不是 proot 造成的；后续由 `husk-su` 接管）
 
 | 事实 | 证据 |
 |---|---|

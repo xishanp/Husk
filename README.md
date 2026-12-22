@@ -224,7 +224,7 @@ evidence 为准。
 | GPU | **直连** | 高通：`/dev/kgsl-3d0` + 源码构建 Turnip；天玑：`/dev/mali0` + PanVK | 高通 Adreno 825（在发的那条线）：`zink Vulkan 1.4(Adreno (TM) 825 (MESA_TURNIP))`、GL 4.6 / GLES 3.2、glxgears 607–997 FPS、壁纸块状错色消失，桌面经 WD 上屏，真机验收动效流畅、应用秒开。天玑 Mali-G77：枚举、compute、离屏 graphics、EGL/GL、2400×1080 读回、4×300 s 并发长稳全过，桌面经 WD 上屏（2400×1080，60.69 fps，连续 30 min） |
 | 相机 | **中转** | V4L2 `/dev/videoN` facade | Camera2 前后摄、V4L2/GStreamer fixture、read/readv/mmap/拍照/录像数据链通过；桌面预览已收紧到 720p 上限、AE 30fps、6 缓冲、只取最新帧，实测 28.93 fps，观感未复测 |
 | 音频 | **中转** | PulseAudio → Rust relay → AAudio | 输出和采集得到真实 PCM；`/dev/snd` 在应用域不能直开 |
-| 视频解码 | **中转** | VA-API → bridge → MediaCodec | 播放已可用：1080p60 经 libav 软解连播三遍不黑屏、无残影（HuskWD 证据 381）；VA-API 硬解路径（`husk_drv_video.so`）与 `vainfo` 仍未跑通，默认走软解 |
+| 视频解码 | **中转** | VA-API → bridge → MediaCodec | libav 软解 1080p60 连播三遍不黑屏、无残影（HuskWD 381）；标准 VA-API 720p Constrained Baseline 通过，1080p/High profile 12–25 帧后停摆仍是 FAIL，`vainfo` 可能 SIGSEGV；默认走已验证的软解路径 |
 | 传感器 | **中转** | IIO sysfs 影子树 ← Android NDK sensor | 加速度、磁力、陀螺仪、环境光、距离五类可读，三套 IIO 视图一致 |
 | 定位 | **中转（仅 last-known）** | gpsd JSON over Unix socket | `VERSION` / `DEVICES` / `WATCH` / `POLL` / `TPV` 已通，实测 `mode=3`；持续定位和 GNSS 原始测量未实现 |
 | 显示 | **应用侧中转** | `AHardwareBuffer` → dma-buf → `SurfaceControl` | 应用侧接管段为零拷贝；WD 链路（HuskWD）把合成器输出直接送进 Surface 的 dmabuf，全程无回读；只有 X11 过渡路径还有回读与 SHM 拷贝 |
@@ -418,8 +418,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
   `AHardwareBuffer → SurfaceControl` 为零拷贝，但窗口内容进入 X server 要回读与拷贝，
   且 DRI3 在应用域没有可用 render node。
 - **相机预览观感未定。** 0.0.39 把预览钉到 720p、AE 30fps、6 缓冲、只取最新帧，实测 28.93 fps；观感与高通端复测还没做。
-- **VA-API 硬解没走通，播放走软解。** 1080p60 的观看体验已经可用（HuskWD 证据 381/383），
-  但那条链是 libav 软解；`husk_drv_video.so` 与 `vainfo` 仍未跑通（`vainfo` 在真机 SIGSEGV）。
+- **VA-API 是部分通过，完整硬解矩阵未通。** 标准 VA-API 的 720p Constrained Baseline 已通过；1080p 与 High profile 在 12–25 帧后停摆，`vainfo` 可能在真机 SIGSEGV（evidence 367）。1080p60 播放可用仍指 libav 软解链（HuskWD 381/383），不能写成 VA-API 全通。
 - **Adreno 桌面只有 WD 这条路能上屏。** 驱动链（KGSL → Turnip → Zink）在 Adreno 825 真机跑通，
   GL 4.6 / GLES 3.2、glxgears 607–997 FPS；桌面本身走 WD（合成器在 guest 内、输出直送 Surface
   的 dmabuf）已跑起来，真机验收动效流畅、应用秒开。**X11 那条路仍不通**：宿主 X server 拿不到
@@ -457,8 +456,8 @@ musl，是另一套装载和符号问题；换 rootfs 必须重新验证。
 **能在 Termux 里跑吗？** 不能，也不支持。Termux 的目录、依赖和应用私有路径模型不满足 Husk
 的运行契约。
 
-**为什么 README 里还有没勾的项？** 因为 VA-API 硬解、相机预览观感、LibreOffice 画布 GPU 加速
-这几项确实还没到位。把没做到的写成做到了，只会让发布结果失真。
+**为什么 README 里还有没勾的项？** 因为标准 VA-API 的 1080p/High profile、相机预览观感、LibreOffice 画布 GPU 加速
+这几项确实还没到位；标准 VA-API 的 720p Constrained Baseline 已通过，但不能扩写成完整硬解矩阵。把没做到的写成做到了，只会让发布结果失真。
 
 ## 文档
 

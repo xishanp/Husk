@@ -16,7 +16,7 @@
 |---|---|---|---|
 | GPU | `open("/dev/mali0")` + kbase UAPI，PanVK 后端 | 本机唯一可直开的 GPU 节点，Mesa 有 kbase 后端 | 可用（compute / 离屏 / Zink surfaceless） |
 | 显示 | dma-buf → `AHardwareBuffer` → `SurfaceControl` | 渲染面必须由 consumer 持有，才能零拷贝上屏 | 可用（3-buffer ring + 真实 SYNC_FD，10,000 帧） |
-| 视频解码 | VA-API（`vaGetDisplayDRM` / `vaCreateSurfaces`），后端接 MediaCodec | 播放器与 GStreamer 只认 VA-API | 可用（H.264 1080p30 600 秒） |
+| 视频解码 | VA-API（`vaGetDisplayDRM` / `vaCreateSurfaces`），后端接 MediaCodec | 播放器与 GStreamer 只认 VA-API | 部分可用：VA-API 720p Constrained Baseline 通过；1080p / High profile 在 12–25 帧后停摆仍是 FAIL；早期直接 MediaCodec/AHB 链有 H.264 1080p30 600 秒记录，不等同于 VA-API 结论 |
 | 视频编码 | VA-API encode，后端接 MediaCodec 编码器 | 同上 | 中转：编码器已确认存在；VA-API encode 后端协议尚未接入 |
 | 音频输出 | `module-pipe-sink`（guest PulseAudio 契约） | 桌面与播放器统一走 PulseAudio | 可用（610 秒） |
 | 音频输入 | `module-pipe-source` + 按需开关 | 同上；只有真录音时才开 Android 麦克风 | 可用（声学回环） |

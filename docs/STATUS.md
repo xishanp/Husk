@@ -70,7 +70,7 @@ socket”两件事上，不是硬件坏了：
 | POSIX / SysV IPC | 已验证（0.0.48） | mqueue 与 SysV message queue 使用每队列锁和 mmap 共享状态，semaphore 使用每组锁和 `.husk-live`；`mq_notify`、timed I/O、`SEM_UNDO`、满队列阻塞、`IPC_SET` 与 dirty 自愈真机通过；`ipc-probe` 为 `mq 23/0`、`shm 13/0`、`sem-msg 39/0` |
 | apt / dpkg | 已验证 | dpkg 记录完整；离线树没有 apt index，在线安装需先 `apt-get update` |
 | 用户与组管理 | 已验证 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
-| 会话服务监督 | 主机门禁通过；真机待补 | `husk-init` 支持依赖/就绪/健康探针、进程组回收、重启配额、日志轮转、单实例锁和状态快照；本轮 ADB 不可见，`12-supervisor.sh` 未在设备上执行 |
+| 会话服务监督 | 主机门禁通过；真机矩阵待补 | `husk-init` 支持依赖/就绪/健康探针、进程组回收、重启配额、日志轮转、单实例锁和状态快照；当前 ADB 已恢复，但 `12-supervisor.sh` 的 21 项矩阵尚未在设备上执行（evidence 399） |
 | 中文默认值 | 已验证 | 未显式设置 locale 时默认 `zh_CN.UTF-8`；显式英文值保留 |
 | GPU 默认值 | 已验证 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 设置；天玑 universal 新驱动默认，只有权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES` |
 | 桌面会话（WD） | 两芯片已验证 | GNOME 46 + mutter 以 WD 后端在两条参考机上跑桌面：Adreno 825 2362×1080、动效在 GPU 上；Mali-G77 2400×1080、60.69 fps、连续 30 分钟、Xwayland 与输入/剪贴板正常（HuskWD evidence 378–380）。见 §5.2b |
@@ -92,7 +92,7 @@ socket”两件事上，不是硬件坏了：
 | 传感器 | 中转 | IIO sysfs 影子树 ← `ASensorManager_*` | 加速度、磁力、陀螺仪、环境光、距离五类可读；`iio-sensor-proxy` 已发布 `net.hadess.SensorProxy`，三项 Claim 与 `monitor-sensor` 真机通过（evidence 322） |
 | 定位 | 中转（仅 last-known） | gpsd JSON → `/run/husk/gps.sock` ← `LocationManager.getLastKnownLocation()` | `VERSION` / `DEVICES` / `WATCH` / `POLL` / `TPV` 真机通过；撤权后缓存 FIX 清空且只回 `mode=1`；持续定位、后台定位、GNSS 原始测量 UNVERIFIED（evidence 323） |
 | 显示 | 应用侧中转 | AHB → dma-buf → SurfaceControl | 3-buffer ring 与真实 `SYNC_FD` 跑到 10,000 帧；只覆盖应用侧接管段 |
-| 输入 | 窗口层 | Android 输入 → 宿主 window/X11 | bridge 已实现；端到端依赖宿主窗口系统 |
+| 输入 | 窗口层 | Android MotionEvent/KeyEvent → `input.sock` evdev 流 → mutter `RemoteDesktop` | bridge 已实现；WD 桌面输入/剪贴板已实机通过（evidence 98、HuskWD 378–380） |
 | USB / 蓝牙 | 权限或厂商限制 | 宿主侧权限与回调 | 当前只支持明确的功能子集，完整链路未验收 |
 | NFC / 指纹 | 不需要 | 无标准 POSIX 等价接口 | 不应为 Linux 用户态伪造 |
 

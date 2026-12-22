@@ -1,6 +1,6 @@
 # Husk Backend Interface（HBI）可行性与边界
 
-> 状态：设计定案，未实现。  
+> 状态：设计目标已定；VA-API 视频驱动已实现并随包，完整 HBI 统一接口尚未全部落地。
 > 结论：**可行度高，但不能做成“一个 ioctl 适配所有 SoC”**。正确形态是：
 > 上层继续使用成熟的 VA-API / Vulkan / EGL / Wayland / X11 / PulseAudio；
 > Husk 内部只定义一套统一的 Rust 后端接口，芯片差异收敛到很薄的 adapter。
@@ -104,14 +104,13 @@ AHB / dma-buf
 
 1. 先定义 HBI 的 `Buffer`、`Fence`、`DisplayTarget`、`VideoSession` 四个对象。
 2. 把现有 SurfaceControl/PanVK buffer 路径迁移到 `Buffer`/`Fence`。
-3. 实现 `husk` VA-API driver，让 `vainfo` 枚举 H.264/HEVC profile。
+3. `husk` VA-API driver 已实现并随包；720p Constrained Baseline 已通过，1080p / High profile 仍是 FAIL（`367-video-va-ab-20261128`）。
 4. 让 GStreamer `vah264dec/vah265dec` 通过 HBI 调用 `c2.mtk.*`。
 5. 让 Chromium 使用同一 VA-API 后端；用真实 H.264/HEVC 文件验证。
-6. 最后再接 GNOME/Totem、显示 WSI 和 AAudio 时钟，补 AV 同步。
+6. 最后再把这条链接到 GNOME/Totem、显示 WSI 和 AAudio 时钟；AV 同步已在 HuskWD 实测约 107 ms、无累积漂移（evidence 386），后续重点是低延迟、更多播放器和编解码器覆盖。
 
-## 8. 当前能力事实（2026-11-23）
+## 8. 当前能力事实（2026-12-22）
 
-- 2.0 资产里有 `google-chrome-stable_..._arm64.deb`、`totem_..._arm64.deb`，不需要重造浏览器或播放器。
-- 当前已解开的 `rootfs-full` 有 GStreamer 运行库，但缺少 `gst-launch-1.0`/`gst-inspect-1.0`、VA-API 插件和 Chrome 可执行文件。
-- 已准备官方 Ubuntu 24.04 的 `gstreamer1.0-tools`、`gstreamer1.0-vaapi`、`vainfo` 包，下一步是装入 Husk 私有 rootfs 并验证加载。
-- 还没有 `husk` VA-API driver；这是视频统一入口当前最关键的缺口（UNKNOWN 未验证）。
+- `husk_drv_video.so`、`libva_node_shim.so`、`libgstvaapi.so` 和 `vainfo` 已由安装器放入 guest；`install-husk.sh` 会校验并安装这些资产。
+- 标准 VA-API 路径的 720p Constrained Baseline 已真机通过；1080p 与 High profile 在 12–25 帧后停摆，仍是 FAIL（`367-video-va-ab-20261128`）。`vainfo` 仍可能在真机 SIGSEGV。
+- 当前实现是视频可用的第一层，不是完整 HBI：`Buffer`/`Fence`/`DisplayTarget`/`VideoSession` 的统一对象模型尚未完全取代现有 MediaCodec、Vulkan、Wayland 路径。

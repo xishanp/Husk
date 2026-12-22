@@ -97,15 +97,16 @@ GOALS 为准，并改这份文件。
 
 ## 下一步（按挡不挡用户排，不按好玩程度排）
 
-1. **CI 接上**：workflow 已写好，推送 token 还差 `workflow` 权限；接上后徽章才有真状态。
-2. **独立安装走通**：不装 APK，只用 tarball + `install-husk.sh` + `./husk run` 起 `bash`、跑
-   `apt`。
-3. ~~**两条 SoC 线路都改走 Wayland(WD) 呈现**~~ **已交付**：Anland 式 dmabuf 链（消费者在
+> 原列的两项已经交付：CI 已接入 `.github/workflows/ci.yml`（11 项检查在 `main` 全绿）；独立安装
+> 已用 tarball + `install-husk.sh` + `./husk run` 跑通 `bash` 与 `apt`（evidence 130、172）。
+> 以下只列仍未收口项。
+
+1. ~~**两条 SoC 线路都改走 Wayland(WD) 呈现**~~ **已交付**：Anland 式 dmabuf 链（消费者在
    Android 侧拥有 buffer，合成器直接往里画，daemon 只搬 fd）在高通 Adreno 825 与天玑 Mali-G77
    两台参考机上都跑通，合成器在 HuskWD，X11 只作过渡。
-4. **静态二进制**：拦不住，看到的是 Android 路径；需要链接层答案或显式白名单。
-5. **第二个发行版**：loader 是版本断言的，换树要重新验证，不是加分支。
-6. **编解码零拷贝**：H.264 走平台解码器已验证；HEVC / VP9 / AV1 与相机缓冲还在拷贝。
+2. **静态二进制**：不加载我们的 loader；0.0.40 起只看得到有限的环境路径视图，不能获得完整路径隔离，需要链接层答案或显式白名单。
+3. **第二个发行版**：loader 是版本断言的，换树要重新验证，不是加分支。
+4. **编解码零拷贝**：H.264 走平台解码器已验证；HEVC / VP9 / AV1 与相机缓冲还在拷贝。
 
 ## 不做
 

@@ -23,7 +23,7 @@
   <!-- loader -->
   <rect class="box" x="30" y="170" width="900" height="250" rx="10"/>
   <text x="50" y="198" class="hd">guest loader（唯一被改过的文件）</text>
-  <text x="640" y="198" class="tag">203,968 B → 290,816 B</text>
+  <text x="640" y="198" class="tag">203,968 B → 1,529,344 B</text>
 
   <rect class="box" x="50" y="212" width="260" height="88" fill="#fffdf5" stroke="#e8d9a8"/>
   <text x="66" y="236" class="lbl" font-weight="600">构建期改写</text>
@@ -33,7 +33,7 @@
   <rect class="box" x="330" y="212" width="280" height="88" fill="#fffdf5" stroke="#e8d9a8"/>
   <text x="346" y="236" class="lbl" font-weight="600">init-hook.S → nr_boot()</text>
   <text x="346" y="258" class="mono">_dl_init 钩子（176 B）</text>
-  <text x="346" y="278" class="mono">自举重定位 · 改 76 个 GOT 槽</text>
+  <text x="346" y="278" class="mono">自举重定位 · 改 224 个介入槽</text>
 
   <rect class="box" x="630" y="212" width="280" height="88" fill="#f3fbf6" stroke="#bfe3cd"/>
   <text x="646" y="236" class="lbl" font-weight="600">path shim（Rust）</text>

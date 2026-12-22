@@ -148,8 +148,7 @@ curl -s -o /dev/null -w '%{http_code} %{content_type}\n' -X POST https://<host>/
 
 **原因**：guest 跑的是**发行版原版 glibc**，fork 时调 `set_robust_list`/`clone3`，被 Android seccomp 杀。
 
-**怎么修**：确认在用的是打过补丁的 libc（`LIBC_PATCHED_SHA256` 前 12 位 `49a8d4150510`），
-看 `ensureInstalled` 日志里 `tree=` 和 `want=` 是否一致。
+**怎么修**：确认在用的是打过补丁的 libc，看 `ensureInstalled` 日志里 `tree=` 和 `want=` 是否一致。当前仓库按锁定的 glibc 2.39-0ubuntu8.12 stock 重建得到 `a09bae8aee81…`。
 
 ---
 

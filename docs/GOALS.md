@@ -189,12 +189,10 @@ fork/exec 不经翻译层；I/O 直落内核）、**代价**（生态成熟度�
 - [x] `docs/BENCHMARKS.md` 有总表 / 机制 / 代价三段，数字可复现 —— evidence 168/169
 - [x] `docs/RUNNING.md` 在干净环境（不装 APK）走通 —— evidence 130，产物重验 172
 - [ ] C1 文件清单齐全；C2 README 十七节齐全；C3 徽章全部为真徽章 —— C3 还差 CI 徽章
-      （它依赖下面那条 CI）
+      （CI 工作流本身已接入；徽章是剩余项）
 - [x] LICENSE 已换成 OSI 认可许可证，`NOTICE` 就位
-- [ ] CI 在 GitHub 上真实跑绿一次（fmt / clippy / build / test / docs 链接）——
-      **卡在 token 权限**：推送 `.github/workflows/ci.yml` 被拒
-      （`without 'workflow' scope`）。六个作业的命令本机逐条跑过、全绿；解开只需
-      `gh auth refresh -h github.com -s workflow` 后再推一次
+- [x] CI 已接入 GitHub 并真实跑绿 —— `.github/workflows/ci.yml` 的 11 项检查在 `main` 全绿
+      （fmt / check / clippy / test / loader / preloads / android / scripts / docs / brand / libc）
 - [x] 仓库无第三方代码、无密钥、无真实用户数据、无内部路径与私有仓库名 ——
       2026-11-24 扫过：无 `gh[po]_`/私钥、无 `/Users/...`（4 个构建脚本里写死的 NDK 路径已改成
       从 `ANDROID_NDK_HOME`/`ANDROID_HOME` 解析）、无 vendored 第三方源、只出现本项目自己的

@@ -1,5 +1,7 @@
 # Producer / acquire fence：现状、可行桥和真正待办
 
+> 历史快照（2026-11-23）：记录当时的 PanVK → SurfaceControl ring 验证与未完项；后续 WD/WSI、桌面和窗口生命周期状态见 [`docs/STATUS.md`](../STATUS.md)。
+
 > 状态：**PanVK → SurfaceControl ring + 持久资源池 + 10 分钟长稳已通过
 > （evidence 58 / 59，2026-11-23）**。FristOneRR PanVK 的
 > `vkGetFenceFdKHR(SYNC_FD)` 返回真实 `mali-mali.timeline*` sync_file；3-slot
@@ -7,8 +9,8 @@
 > 7,106 帧导出时仍 pending，completion/回读 10,000/10,000，eventfd fallback 为 0，
 > app transaction 10,000/10,000，app/guest fd 与 RSS 无累积增长。
 >
-> 尚未完成的是 `VK_KHR_swapchain` / Wayland / X11 WSI、窗口生命周期，以及
-> SurfaceFlinger 内部等待行为的 trace。eventfd 仍只保留为 fallback，不得写成 `SYNC_FD`。
+> 本快照当时仍未完成的是 `VK_KHR_swapchain` / Wayland / X11 WSI、窗口生命周期和
+> SurfaceFlinger 内部等待 trace；后续正式显示路径由 HuskWD 的 WD 路线完成并真机通过（见 [`docs/STATUS.md`](../STATUS.md)）。eventfd 仍只保留为 fallback，不得写成 `SYNC_FD`。
 
 ## 1. 旧失败的真实原因（FACT）
 

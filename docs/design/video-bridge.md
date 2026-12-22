@@ -2,10 +2,12 @@
 
 > Status: v1 data plane **PASS on device** (evidence 69). A guest rooted at the
 > private `rootfs-full` tree demuxes H.264, sends access units through the memfd
-> ring, and the app produces AHardwareBuffers with `c2.mtk.avc.decoder`. This
-> document remains the source of truth for the guest-to-app compressed-frame data
-> plane. It intentionally does **not** claim that dma-buf return,
-> GStreamer/Chromium integration, display, or AV sync are done.
+> ring, and the app produces AHardwareBuffers with `c2.mtk.avc.decoder`. Standard
+> VA-API later reached 720p Constrained Baseline PASS (evidence 367), and HuskWD
+> AV sync reached about 107 ms with no accumulated drift (evidence 386). This
+> document remains the source of truth for the compressed-frame data plane; it
+> intentionally does **not** claim full GStreamer/Chromium coverage, 1080p/High
+> profile, HEVC/VP9/AV1, reconnect races or dropped-frame accounting.
 
 ## Prior art read before implementation
 
@@ -47,9 +49,10 @@ the control/wakeup channel. Compressed bytes never travel through the socket.
 All control messages are UTF-8 lines terminated by `\n`.
 
 1. Guest connects to the control socket under
-   `rootfs-full/tmp/husk-video/bridge.sock`. The current test harness passes the
-   private physical path because `connect(2)` path translation is not yet part of
-   the shim; rootfs isolation itself remains enabled.
+   `rootfs-full/tmp/husk-video/bridge.sock`. Since evidence 70, the shim translates
+   pathname `AF_UNIX` addresses passed to `connect(2)` into a rootfs-bound
+   `/proc/self/fd/<parent>/<name>` address; abstract and unnamed sockets pass through.
+   Earlier test harnesses used the private physical path before this translation existed.
 2. Guest sends `OPEN mime=video/avc width=<n> height=<n> codec=<name> csd0=<hex> csd1=<hex>`.
 3. App replies `OPEN_READY ...`, then sends exactly one `SCM_RIGHTS` message carrying the memfd.
 4. Guest maps the memfd. The socket is used only for sequence notifications and replies.
@@ -79,12 +82,9 @@ the prior input bytes.
 The ring is a `memfd_create(MFD_CLOEXEC)` mapping. Only the descriptor is transferred; no path
 under app-private data is exposed through the guest path shim.
 
-## v1 scope and explicit unknowns
+## Current coverage and explicit boundaries
 
-- v1 accepts one video track, H.264/AVC only, and requires the exact MTK Codec2 decoder name.
-- v1 proves guest demux + transport + hardware decode + AHB production on the
-  attached device (14 repeated app-side sessions; evidence 69).
-- v1 does not yet import the returned AHB fd through kbase `MEM_IMPORT`.
-- v1 does not yet prove HEVC, VP9, AV1, GStreamer VA-API, Chromium, audio/video sync,
-  reconnect races, 10-minute playback, or dropped-frame accounting.
+- The bridge accepts one video track; the verified hardware path is H.264/AVC through the exact MTK Codec2 decoder name.
+- The guest demux + transport + hardware decode + AHB production path was verified on the attached device (14 repeated app-side sessions; evidence 69); standard VA-API playback later reached 720p Constrained Baseline (evidence 367), and AV sync reached about 107 ms with no accumulated drift (HuskWD evidence 386).
+- HEVC / VP9 / AV1, reconnect races, dropped-frame accounting, and the full GStreamer/Chromium playback matrix are still not proven by this bridge. 1080p / High profile VA-API remains FAIL (12–25 frames then stall).
 - The MP4 reader is a proof input, not the final general-purpose guest demuxer.

@@ -61,13 +61,12 @@
    以及**元数据写**（`chmod/fchmodat`、`chown/fchownat/lchown`、`utimensat/utimes/lutimes`、
    xattr）——它们都走 `ro_refuse_at()`，只读挂载上返回 `EROFS`（`lib.rs` 里的
    `chmod_target` / `chown_target` / `utimens_target` 开头即判定）。
-   仍有的缺口：fd 形式的 `fchmod/fchown`（没有路径可判）与 `renameat2(RENAME_EXCHANGE)`
-   的两端判定，**没有端到端复验**。2026-11-24 想在目标机上补测时，
-   `mount -o remount,ro` 被内核拒绝（`mount point not mounted or bad option`），只读 bind
-   没能建立，因此这条仍记为 UNKNOWN，需要一个专门的只读挂载夹具。
-6. `mount -o remount,ro,bind <target>`（util-linux 先查 mountinfo 的那条路径）目前 rc=32；
+   `renameat2(RENAME_EXCHANGE)` 的两端只读判定已由 `pathop2()` 的 `ro_a/ro_b` 检查覆盖；仍缺一条
+   专门的 RENAME_EXCHANGE 真机回归。fd 形式的 `fchmod/fchown` 仍没有路径判定，继续是明确边界；
+   只读 bind 夹具本身已由 evidence 338 的 `mount-audit`（PASS=21、FAIL=0）建立并通过。
+5. `mount -o remount,ro,bind <target>`（util-linux 先查 mountinfo 的那条路径）目前 rc=32；
    单次形式 `mount -o bind,ro <src> <tgt>` 正常。合成的 mountinfo 字段还不完整。
-5. 没有传播语义，挂载不会被"继承"到子命名空间（我们本来也没有子命名空间）。
+6. 没有传播语义，挂载不会被"继承"到子命名空间（我们本来也没有子命名空间）。
 
 ## 6. 验收（evidence 112 / 113）
 
@@ -80,6 +79,10 @@
 2026-11-23 追加（evidence 113，`tools/device-tests/05-mount-audit.sh`，`PASS=11 FAIL=0`）：
 只读对目录描述符同样生效、卸载后存储目录被删除、2080 字节最坏表完整往返、
 等长两跳链可达、并发解析 + 挂载抖动零错误、xattr 走固定 inode、`ln -L` 可用。
+
+2026-11-27 与最终 loader 复验（evidence 338，`runtime-probe mount-audit`，`PASS=21 FAIL=0`）：
+只读 bind 已建立，`openat`/目录改树/元数据写入均返回 `EROFS`；因此旧的“只读挂载夹具未建立”
+不再是当前状态。
 
 ## 7. 共享存储：一个"透传名字"，不是挂载（evidence 145）
 

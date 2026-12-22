@@ -183,8 +183,9 @@ Husk 是一个 Android 用户态 Linux 运行时：让完整 glibc 发行版以�
 evidence 80 已完成其中 H.264 的 10 分钟门禁：真实 `c2.mtk.avc.decoder` 输入/输出各
 18,000 帧、`dropped=0`，app 提交/完成/上屏 18,000/18,000/18,000，`present_fail=0`，
 实际耗时 600.097 秒。测试源是 `testsrc2` 合成彩条，不是产品视频；它只用于可重复的像素、
-平面和时序校验。当前还不能写成视频完成：HEVC/VP9/AV1、VA-API/GStreamer/Chromium、
-AV 同步和硬软解 CPU 对比仍未做。
+平面和时序校验。后续标准 VA-API 720p Constrained Baseline 已通过（evidence 367），HuskWD 的 AV
+同步约 107 ms、无累积漂移（evidence 386）；但 HEVC/VP9/AV1、1080p/High profile、完整
+GStreamer/Chromium 矩阵和硬软解 CPU 对比仍未闭合，不能把 720p 写成完整视频支持。
 
 ### 音频
 
@@ -208,7 +209,7 @@ AV 同步和硬软解 CPU 对比仍未做。
 - 本机 FACT：请求 `AAUDIO_PERFORMANCE_MODE_LOW_LATENCY=12` 会被 vendor policy 拒绝，平台返回
   `perf=10 (NONE)`；当前 queue-depth latency avg 125.784 ms、max 128.000 ms、1 xrun。不能写成
   低延迟完成。
-- 当前未完成：GStreamer/桌面播放器、AV 同步、低延迟目标、xrun-free。Rust 化 provisioning
+- 本快照的后续状态：GStreamer/桌面播放器的更多编解码器覆盖、低延迟目标、xrun-free 仍未完成；AV 同步已由 HuskWD evidence 386 验证约 107 ms、无累积漂移。Rust 化 provisioning
   已完成：`audio-setup` 在最终 loader 上连续运行两次均 PASS，修复了 guest 根 `/` 时
   `/dev/shm` passthrough 到宿主造成的 `EACCES`，现在物理 `dev/shm` 和 state 使用 `NR_ROOTFS`。
 - 调试中发现并修复：PulseAudio 关闭继承 fd 会杀掉低位 root fd，导致后续绝对路径 `ENOENT`。
@@ -287,9 +288,10 @@ eglinfo 报 Mali-G77；音频出声并有延迟数字；H.264/HEVC 硬解、AV �
    converter 改成三个固定 slot 的持久对象，逐帧写回 app 分配的 RGBA8 AHB 并经
    SurfaceControl 实际显示：150/150 帧、三个 slot 各 50/50、app 150/150 PRESENT，
    截图确认彩条显示，3 次 import、147 次 reuse，会话后 fd/线程回到基线。它仍是 CPU
-   I420→YV12 拷贝，不是 decoder→GPU 零拷贝。下一步做 decoder→GPU 零拷贝、guest WSI、
-   VA-API/GStreamer/Chromium、AV 同步和 10 分钟实时播放门禁，视频仍不能跳过 MediaCodec
-   硬解验收。
+   I420→YV12 拷贝，不是 decoder→GPU 零拷贝。当时下一步列的是 decoder→GPU 零拷贝、guest WSI、
+   VA-API/GStreamer/Chromium、AV 同步和 10 分钟实时播放门禁。后续 evidence 367 已有标准 VA-API
+   720p Constrained Baseline 通过、1080p/High profile 仍 FAIL；evidence 386 已验证 AV 同步约 107 ms、
+   无累积漂移；但 HEVC/VP9/AV1、完整 GStreamer/Chromium 矩阵和硬软解 CPU 对比仍未闭合。
 6. 先以显式 `NR_LD=$(cat files/libdir)/libld.so` 跑回归；`files/gexec2.sh` 默认的
    `files/libld39.so` 是旧 loader，不能用来验证当前 App。
 7. 最后做 2.0 proot 替换与补丁清除。

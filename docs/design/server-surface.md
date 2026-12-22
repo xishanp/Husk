@@ -2,7 +2,8 @@
 
 > 参考设备：RMX3357（Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页 / `untrusted_app`，无 root、无 Shizuku）。
 > 测量入口：`tools/device-tests/run-server-parity.sh`，2026-11-27 真机复跑。
-> 当前结果：**77 PASS / 5 PARTIAL / 7 FAIL / 1 UNKNOWN，共 90 项**。
+> 当前结果（2026-11-27 的 `server-parity` 快照）：**77 PASS / 5 PARTIAL / 7 FAIL / 1 UNKNOWN，共 90 项**。
+> 加载器读取 guest `ld.so.cache` 已在 evidence 389 单独通过；`server-parity` 的独立 reader 夹具仍缺失，所以本表保留 1 项 UNKNOWN。
 > 编排依赖：Shell；libc 与内核接口检查：Rust `runtime-probe server-parity`。guest 内 Python 和 awk 依赖均为 **0**。
 
 ## 1. 对照口径
@@ -28,7 +29,7 @@
 | hardlink 重复执行 | 上一轮残留 `/var/tmp/hl/b` 会让下一轮 `link(2)` 假失败 | 每轮先清理测试目录 | 连续两轮结果稳定为 PARTIAL，`nlink=1` |
 | mount 重复执行 | bind/tmpfs 测试目录可能残留旧文件 | 每轮先清理测试目录，再挂载/卸载 | bind、tmpfs、ro bind 连续通过 |
 | PTY 静态检查 | 没有活动终端时把 `/dev/pts/0` 不存在误报为 FAIL | 改查 `/dev/pts` 目录，并保留 `openpty` 实际调用 | `/dev/pts` 与 `ipc pty` 均 PASS |
-| ld.so.cache | 辅助件缺失时被算成运行时 FAIL | 缺少独立 reader 或 cache 时明确记 UNKNOWN | 本轮为 UNKNOWN，不冒充通过或失败 |
+| ld.so.cache | 辅助件缺失时被算成运行时 FAIL | 缺少独立 reader 或 cache 时明确记 UNKNOWN；加载器自身读取 guest cache 另由 evidence 389 验证 | 该轮为 UNKNOWN，不冒充通过或失败 |
 
 ## 3. 当前矩阵
 
@@ -56,7 +57,7 @@ FAIL（7）：
 | `svc syslog` | 没有接收端，发送失败 | 同上 |
 | `svc syslog_libc` | `syslog(3)` 无可连接 socket | 同上 |
 
-UNKNOWN（1）：`ld.so.cache`。当前测试树没有 `/usr/sbin/ldconfig.real.glbc` 和 `/etc/ld.so.cache`，无法独立验证，不能写成 PASS。
+UNKNOWN（1）：`ld.so.cache`。该轮测试树没有 `/usr/sbin/ldconfig.real.glbc` 和 `/etc/ld.so.cache`，无法用独立 reader 验证，不能写成 PASS；加载器读取 guest cache 的单独结果见 evidence 389。
 
 ## 4. 边界判断
 

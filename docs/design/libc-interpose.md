@@ -1,6 +1,6 @@
 # libc 内部调用的 interpose：构建期槽位方案
 
-> 状态：设计已定，未实现。触发原因见 [evidence 29](evidence/29-nss-identity-20261122.md)。
+> 状态：构建期槽位方案已实现（`nr-tools libc-interpose`，写入 `tools/loader/libc-nop.so.6`）；运行时 `NR_BODY_PATCH=1` 仍关闭。触发原因见 [evidence 29](evidence/29-nss-identity-20261122.md)。
 
 ## 问题
 
@@ -102,8 +102,10 @@ readlink readlinkat fopen fopen64 opendir creat creat64 realpath
 canonicalize_file_name mkstemp mkstemps mkostemp mkostemps mkdtemp
 getxattr lgetxattr statfs`
 
-**不接管**：`exec*`、`fork`、`posix_spawn*`、信号函数（`sigaction`/`signal`/`kill`）、
-`dlopen`、内存函数。这些一旦被 libc 内部重定向，语义和安全边界都会变。
+**本槽位表不接管**：`exec*`、`fork`、`posix_spawn*`、信号函数（`sigaction`/`signal`/`kill`）、
+`dlopen`、内存函数。它们改由函数边界/GOT 入口或保持原语义；运行时直接改代码页的 `NR_BODY_PATCH` 仍关闭。
+
+此外，0.0.47 起 `execl` / `execlp` / `execle` 使用原生 C 变参导出，`freopen*`、`glob*`、`nftw` 和 `dlmopen` 的非 base 命名空间 repatch 已由独立入口回归；这些不属于本文件的 libc 槽位表。
 
 ## 与 NSS interpose 的关系
 

@@ -1,8 +1,9 @@
 # Audio bridge
 
 Status: **AAudio minimum + continuous PulseAudio→AAudio playback PASS, including a 10-minute
-soak** (2026-11-23, evidence 60 / 62 / 63). AV sync and the final latency target are **not
-complete**.
+soak** (2026-11-23, evidence 60 / 62 / 63). AV synchronization later passed at about
+107 ms end-to-end with no accumulated drift (HuskWD evidence 386). The final low-latency
+target, xrun-free operation and full GStreamer/desktop-player coverage remain **not complete**.
 
 ## 1. Why a bridge exists
 
@@ -137,9 +138,9 @@ xrun, so this is not an xrun-free claim.
 - Fact: standard guest playback through `paplay` now reaches AAudio through the long-lived session.
 - Fact: the ten-minute continuous run passed on the final loader with the standard guest `paplay`;
   both the player and relay exited 0. One final xrun was reported.
-- Not complete: GStreamer and desktop-player validation; only `paplay` is proven.
-- Not complete: xrun-free operation and AV synchronization with video.
-- Not complete: low latency. `perf=10` is a vendor-policy fallback even after buffer sizing.
+- Not complete: GStreamer and desktop-player compatibility beyond `paplay`; the proven standard player remains `paplay`.
+- Fact: AV synchronization with video later reached about 107 ms end-to-end with no accumulated drift (HuskWD evidence 386); the residual ~90 ms is the audio-HAL floor.
+- Not complete: xrun-free operation and the low-latency target. `perf=10` is a vendor-policy fallback even after buffer sizing.
 - Provisioning is implemented in Rust by `audio-setup`: it copies the PulseAudio helper/module
   libraries, creates `tmp/husk-pulse/runtime` and the physical rootfs `dev/shm`, writes
   `minimal.pa`, and can create the guest-side `enabled` marker. The command was run twice on the
@@ -163,6 +164,7 @@ guest-side `enabled` marker exists.
 
 ## 7. Next implementation gate
 
-The next gate is GStreamer/desktop-player compatibility and the same measurements while the video
-path is active, including AV sync. If the vendor policy continues to refuse low-latency mode, the
-final evidence must record that platform limitation instead of claiming a latency target was met.
+The next gate is GStreamer/desktop-player compatibility, xrun-free operation and low-latency
+measurement while the video path is active; reproducible AV sync itself has passed evidence 386.
+If the vendor policy continues to refuse low-latency mode, the final evidence must record that
+platform limitation instead of claiming a latency target was met.
