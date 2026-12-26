@@ -66,17 +66,45 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1
 
 ---
 
-### 1.4 CC Switch 切换供应商后报「无法加载配置」/ `os error 2`
+### 1.4 CC Switch 切换供应商后 Codex 无法加载（`reason=config` / `os error 2`）
 
-**原因**：CC Switch 每次切换供应商都会**重写** `~/.codex/config.toml`，把 `model_catalog_json`
-写回一个 `$HOME/...` 的 guest 绝对路径；而 codex 是**静态程序**，路径不翻译，于是打不开。
+**你会看到**：CC Switch 切完供应商后 Codex 窗口打不开或一直加载不出来。日志
+`~/.local/state/codex/logs/<日期>/*.log` 里出现：
 
-**怎么修**（二选一，长期用第二个）：
-1. 一次性：把那一行改成 rootfs 前缀的真路径（`$NR_ROOTFS/home/<user>/.codex/…`）；
-2. 一劳永逸：在 CC Switch 里编辑该供应商，把「模型目录 / model catalog」一栏**清空**，
-   让 codex 回落内置目录（官方号就是这么跑的）。
+```text
+Desktop startup policy read failed attempt=1 phase=policy-read reason=config retrying=false
+```
 
-**确认**：`codex login status` 能正常输出（`Not logged in` 也算配置加载成功）。
+同时 `~/.codex/config.toml` 被 CC Switch 写入了 guest 绝对路径：
+
+```toml
+model_catalog_json = "/home/doro/.codex/cc-switch-model-catalog.json"
+```
+
+**原因**：CC Switch 每次切换供应商都会重写 `~/.codex/config.toml`，把 `model_catalog_json`
+写成 guest 的 `$HOME/...` 路径。Codex 本体 `/usr/lib/chatgpt/resources/codex` 是**静态 ELF**
+（`ET_EXEC`，无 `PT_INTERP`、无 dynamic section），`openat` 走 raw syscall，不加载 Husk loader，
+也不经过 GOT/PLT 的 path-shim；因此 `/home/doro/...` 按 Android 宿主根解析，而宿主根没有 `/home`，
+`openat` 返回 ENOENT，Codex 读配置失败。**Husk 0.0.50 的 `dlclose` repatch 修复只作用于动态对象
+重载，覆盖不到这个静态 ELF，不是 0.0.50 回归。**
+
+**怎么修**（配置侧修，不在运行时加拦截）：
+
+1. **当前机器立刻恢复**：编辑 `~/.codex/config.toml`，删除 `model_catalog_json` 这一行，或改成
+   Android 命名空间可直接读取的 rootfs 真实绝对路径（LinuxHub 当前环境为
+   `/data/user/0/com.linuxhub.myth/files/linux/distributions/ubuntu-24.04/rootfs/home/doro/.codex/cc-switch-model-catalog.json`）。
+   不要写 `/home/doro/...`，静态 ELF 不会展开 `$NR_ROOTFS` 或 `$HOME`。
+2. **防止切换后复发**：在 CC Switch 的 Codex 供应商配置里清空「模型目录 / `modelCatalog`」，
+   让切换供应商时不再生成 `model_catalog_json`，Codex 回落内置模型目录。只要 CC Switch 里还保留
+   这份模型目录，下次切换供应商就会再次覆盖 `config.toml`。
+3. **不要为它上 ptrace/seccomp**：为静态 ELF 补 syscall 级路径翻译会拖慢所有路径调用，和当前性能
+   方向相反，已明确不采用；这是配置生成方（CC Switch）与静态目标路径约定的边界问题。
+
+**确认**：
+- 切换一次供应商后，`grep '^model_catalog_json' ~/.codex/config.toml` 为空（或指向可读的真实路径）；
+- 重启 Codex，日志中不再出现 `Desktop startup policy read failed`，并出现
+  `Codex CLI initialized` / `initialize_handshake_result ... outcome=success`；
+- `codex login status` 能正常输出（`Not logged in` 也算配置加载成功）。
 
 ---
 

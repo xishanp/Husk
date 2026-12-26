@@ -6360,6 +6360,14 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
             if n < PATH_MAX && flags & O_WRITEISH != 0 && path_is_ro(path) {
                 return set_errno(30);
             }
+            // 跟随式 open("/proc/<pid>/exe") 必须打开 guest 程序文件，不是 loader；
+            // O_NOFOLLOW 打开链接本身时仍交给内核。
+            if flags & O_NOFOLLOW == 0 && n < PATH_MAX && is_own_exe_link(&gp[..n]) {
+                if let Some(m) = own_exe_redirect(&mut gp) {
+                    gp[m] = 0;
+                    return openat_inner(AT_FDCWD, gp.as_ptr() as *const CChar, flags, mode);
+                }
+            }
             // DRM 假节点：先于 passthrough 判断，否则 /dev/* 会直接落到宿主上 ENOENT
             if verbose_on() && n >= 4 && &gp[..4] == b"/dev".as_ref() {
                 dbg(&[b"nrshim open ", &gp[..n], b"\n"]);
@@ -6875,6 +6883,14 @@ unsafe fn stat_like_inner(path: *const CChar, st: *mut u8, flags: CInt) -> CInt 
         {
             return 0;
         }
+        // `/proc/<pid>/exe` 跟随链接时必须落到 guest 程序，不能是 loader；
+        // lstat（AT_SYMLINK_NOFOLLOW）仍走内核，保持 S_IFLNK。
+        if flags & AT_SYMLINK_NOFOLLOW == 0 && n < PATH_MAX && is_own_exe_link(&gp[..n]) {
+            if let Some(m) = own_exe_redirect(&mut gp) {
+                gp[m] = 0;
+                return stat_like_inner(gp.as_ptr() as *const CChar, st, flags);
+            }
+        }
         // The namespace's synthesized files are real regular files to callers.
         // `open()` already gets a memfd from virt_open(); `stat()` must agree or
         // oosplash rejects a perfectly readable /proc/version as "not mounted"
@@ -7225,6 +7241,12 @@ unsafe fn access_inner(path: *const CChar, mode: CInt) -> CInt {
         }
         if let Some(_vn) = video_index(&gp[..n]) {
             return 0;
+        }
+        if n < PATH_MAX && is_own_exe_link(&gp[..n]) {
+            if let Some(m) = own_exe_redirect(&mut gp) {
+                gp[m] = 0;
+                return access_inner(gp.as_ptr() as *const CChar, mode);
+            }
         }
         let mut sysbuf = [0u8; PATH_MAX];
         if let Some(sn) = iio_sys_host(&gp[..n], &mut sysbuf) {
@@ -10490,6 +10512,117 @@ unsafe fn proc_magic_link(path: &[u8]) -> Option<u8> {
     }
 }
 
+/// 是否为本进程自己的 procfs exe magic link：
+/// `/proc/self/exe`、`/proc/thread-self/exe`、`/proc/<本进程 pid>/exe`，
+/// 以及带 `task/<tid>` 的等价形式（`self`/`thread-self`/本线程 tid）。
+/// 只认末尾恰好是 `exe` 的写法，避免把 `/proc/self/exe/foo` 当成链接本身。
+unsafe fn is_own_exe_link(path: &[u8]) -> bool {
+    const PFX: &[u8] = b"/proc/";
+    if path.len() < PFX.len() || &path[..PFX.len()] != PFX {
+        return false;
+    }
+    let mut parts = path[PFX.len()..].split(|&c| c == b'/');
+    let who = match parts.next() {
+        Some(w) if !w.is_empty() => w,
+        _ => return false,
+    };
+    if !proc_who_is_self(who) {
+        return false;
+    }
+    let mut seg = match parts.next() {
+        Some(v) => v,
+        None => return false,
+    };
+    if seg == b"task" {
+        let tid = match parts.next() {
+            Some(v) if !v.is_empty() => v,
+            _ => return false,
+        };
+        if !proc_tid_is_self(tid) {
+            return false;
+        }
+        seg = match parts.next() {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    seg == b"exe" && parts.next().is_none()
+}
+
+/// `/proc/<who>` 里的 `who` 是否指本进程（`self` / `thread-self` / getpid()）。
+unsafe fn proc_who_is_self(who: &[u8]) -> bool {
+    if who == b"self" || who == b"thread-self" {
+        return true;
+    }
+    if who.is_empty() {
+        return false;
+    }
+    let mut v = 0u64;
+    for &c in who {
+        if !c.is_ascii_digit() {
+            return false;
+        }
+        v = v * 10 + (c - b'0') as u64;
+        if v > 1 << 22 {
+            return false;
+        }
+    }
+    v == syscall4(SYS_GETPID, 0, 0, 0, 0) as u64
+}
+
+/// `/proc/<pid>/task/<tid>` 里的 `tid` 是否指本线程（`self` / `thread-self` /
+/// gettid()）。
+unsafe fn proc_tid_is_self(tid: &[u8]) -> bool {
+    if tid == b"self" || tid == b"thread-self" {
+        return true;
+    }
+    if tid.is_empty() {
+        return false;
+    }
+    let mut v = 0u64;
+    for &c in tid {
+        if !c.is_ascii_digit() {
+            return false;
+        }
+        v = v * 10 + (c - b'0') as u64;
+        if v > 1 << 22 {
+            return false;
+        }
+    }
+    v == syscall4(SYS_GETTID, 0, 0, 0, 0) as u64
+}
+
+/// seqlock 读取 `EXE_GUEST`。读侧只在偶数序号时读、读完核一次序号，最多重试
+/// 64 次；调用方拿到不带 NUL 的长度，内容写进 `out[..n]`。
+unsafe fn exe_snapshot(out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let mut attempts = 0;
+    while attempts < 64 {
+        let s1 = EXE_SEQ.load(Ordering::Acquire);
+        if s1 & 1 == 0 {
+            let n = EXE_GUEST_LEN;
+            if n == 0 || n >= PATH_MAX {
+                return None;
+            }
+            out[..n].copy_from_slice(&EXE_GUEST[..n]);
+            if EXE_SEQ.load(Ordering::Acquire) == s1 {
+                return Some(n);
+            }
+        }
+        attempts += 1;
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// 把 `/proc/.../exe` 的 guest 程序路径写进 `gp`，返回其长度。调用方只在
+/// 「跟随链接」的路径上调用；lstat / O_NOFOLLOW 仍交给内核保持 S_IFLNK。
+unsafe fn own_exe_redirect(gp: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let mut snap = [0u8; PATH_MAX];
+    let n = exe_snapshot(&mut snap)?;
+    gp[..n].copy_from_slice(&snap[..n]);
+    Some(n)
+}
+
 unsafe fn readlink_guestify(out: *mut CChar, n: Ssize) -> Ssize {
     if n <= 0 {
         return n;
@@ -10544,43 +10677,16 @@ pub unsafe extern "C" fn readlinkat(
         *__errno_location() = 14;
         return -1;
     }
-    // `/proc/self/exe` must name the guest program, not the loader (see EXE_GUEST).
-    {
-        const WANT: &[u8] = b"/proc/self/exe";
-        let mut hit = EXE_GUEST_LEN > 0;
-        let mut i = 0usize;
-        while hit && i <= WANT.len() {
-            let c = *path.add(i) as u8;
-            if i < WANT.len() {
-                if c != WANT[i] {
-                    hit = false;
-                }
-            } else if c != 0 {
-                hit = false;
-            }
-            i += 1;
-        }
-        if hit {
-            // seqlock 读：另一个线程正在 execve 时，`EXE_GUEST` 会被改写。
-            // gnome-shell 这类多线程程序一边 spawn 子进程一边读 /proc/self/exe，
-            // 不设防就会读到"长度是新的、内容是旧的"的半截路径。
-            let mut attempts = 0;
-            while attempts < 64 {
-                let s1 = EXE_SEQ.load(Ordering::Acquire);
-                if s1 & 1 == 0 {
-                    let n = EXE_GUEST_LEN;
-                    if n == 0 {
-                        break;
-                    }
-                    let l = core::cmp::min(n, len);
-                    core::ptr::copy_nonoverlapping(EXE_GUEST.as_ptr(), out as *mut u8, l);
-                    if EXE_SEQ.load(Ordering::Acquire) == s1 {
-                        return l as Ssize;
-                    }
-                }
-                attempts += 1;
-                core::hint::spin_loop();
-            }
+    // `/proc/self/exe` 以及 `self` / `thread-self` / 本进程 pid（含 task 形式）
+    // 的 `/proc/<pid>/exe` 都必须回答 guest 程序，而不是宿主 loader。
+    // Qt（WPS）按 `getpid()` 拼出 `/proc/<pid>/exe` 去 readlink，只认字面量
+    // `/proc/self/exe` 的旧短路会漏掉它，WPS 随即按 loader 目录找 cfgs 失败。
+    if is_own_exe_link(bytes(path)) {
+        let mut snap = [0u8; PATH_MAX];
+        if let Some(n) = exe_snapshot(&mut snap) {
+            let l = core::cmp::min(n, len);
+            core::ptr::copy_nonoverlapping(snap.as_ptr(), out as *mut u8, l);
+            return l as Ssize;
         }
     }
     // `/proc/self/{cwd,root}`: answered here, never handed to the kernel as a
@@ -11166,6 +11272,12 @@ unsafe fn statx_inner(
             if flags & AT_SYMLINK_NOFOLLOW == 0 {
                 if let Some(m) = strip_real_if_symlink(&mut gp, n) {
                     n = m;
+                }
+            }
+            if flags & AT_SYMLINK_NOFOLLOW == 0 && n < PATH_MAX && is_own_exe_link(&gp[..n]) {
+                if let Some(m) = own_exe_redirect(&mut gp) {
+                    gp[m] = 0;
+                    return statx_inner(AT_FDCWD, gp.as_ptr() as *const CChar, flags, mask, buf);
                 }
             }
             let mut sbuf = [0u8; PATH_MAX];
@@ -12654,45 +12766,14 @@ unsafe fn env_has_name(envp: *const *const CChar, name: &[u8]) -> bool {
 /// 所以这里把 self-exe 换成 `EXE_GUEST`（exec 时发布的那条 guest 路径），再走
 /// 正常的路径解析流程。
 unsafe fn self_exe_exec_path(out: &mut [u8; PATH_MAX]) -> Option<usize> {
-    // 与 readlinkat 同一套 seqlock：另一个线程正在 exec 时 EXE_GUEST 会被改写。
-    let mut attempts = 0;
-    while attempts < 64 {
-        let s1 = EXE_SEQ.load(Ordering::Acquire);
-        if s1 & 1 == 0 {
-            let n = EXE_GUEST_LEN;
-            if n == 0 {
-                return None;
-            }
-            out[..n].copy_from_slice(&EXE_GUEST[..n]);
-            out[n] = 0;
-            if EXE_SEQ.load(Ordering::Acquire) == s1 {
-                return Some(n);
-            }
-        }
-        attempts += 1;
-        core::hint::spin_loop();
-    }
-    None
+    let n = exe_snapshot(out)?;
+    out[n] = 0;
+    Some(n)
 }
 
 /// `path` 是不是"本进程自己的 exe"：`/proc/self/exe` 或 `/proc/thread-self/exe`。
 unsafe fn is_self_exe_path(path: *const CChar) -> bool {
-    const WANTS: [&[u8]; 2] = [b"/proc/self/exe", b"/proc/thread-self/exe"];
-    for want in WANTS.iter() {
-        let mut hit = true;
-        let mut i = 0usize;
-        while i < want.len() {
-            if *path.add(i) as u8 != want[i] {
-                hit = false;
-                break;
-            }
-            i += 1;
-        }
-        if hit && *path.add(want.len()) as u8 == 0 {
-            return true;
-        }
-    }
-    false
+    is_own_exe_link(bytes(path))
 }
 
 #[no_mangle]
@@ -14249,6 +14330,15 @@ unsafe fn realpath_impl(path: *const CChar, out: *mut CChar, out_size: usize) ->
                 n = l;
             }
             None => return set_errno_ptr(36, core::ptr::null_mut()),
+        }
+    }
+    // `/proc/<pid>/exe` 是 procfs magic link：它指向宿主 loader，不是 guest 程序。
+    // Qt 的 canonicalFilePath()/realpath() 会把它当普通路径原样返回（pseudo_path
+    // 走 passthrough 分支），WPS 随后按 `/proc/<pid>` 找 `cfgs`/`platforms` 失败。
+    // 这里先换成 guest 程序路径，再走下面的正常规范化。
+    if n < PATH_MAX && is_own_exe_link(&gp[..n]) {
+        if let Some(m) = own_exe_redirect(&mut gp) {
+            n = m;
         }
     }
     let rfd = rootfd();

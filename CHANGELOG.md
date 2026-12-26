@@ -7,6 +7,45 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.51] - 2026-12-27
+
+这一版补齐 `/proc/<pid>/exe` 的 guest 语义。此前只有字面量 `/proc/self/exe` 在 `readlinkat`
+里回答 guest 程序路径；WPS 按 `getpid()` 拼出的 `/proc/<pid>/exe` 仍落到内核，拿到宿主
+`libld.so` 的绝对路径，随后在 loader 目录下找 `cfgs/`、`data/` 全部 `ENOENT` 并以 255
+退出。本版让本进程的 `self` / `thread-self` / 数字 pid / `task/<tid>` 形式，在
+`readlink`、`stat`/`statx`（跟随链接）、`open`（非 `O_NOFOLLOW`）、`access` 和 `execve`
+上统一回答 guest 程序。
+
+### 修复
+
+- **`/proc/<pid>/exe` 映射到 guest 程序。** 新增 `is_own_exe_link()`：识别
+  `/proc/self/exe`、`/proc/thread-self/exe`、`/proc/<getpid()>/exe` 与
+  `/proc/<pid>/task/<gettid()>/exe`；`EXE_GUEST` 的读取抽成 `exe_snapshot()`（沿用
+  seqlock），`readlinkat`、`stat_like_inner`、`statx_inner`、`openat_inner`、
+  `access_inner` 与 `execve` 共用。`lstat` 和 `O_NOFOLLOW` 仍交给内核，保持 `S_IFLNK`。
+- **`realpath()` 对 `/proc/<pid>/exe` 返回 guest 程序。** Qt 的 `canonicalFilePath()` 走
+  realpath；原来 `realpath_impl()` 把 `/proc/<pid>/exe` 当 passthrough 路径原样返回，WPS
+  因此在 `/proc/<pid>/` 下找 `cfgs` 与 `platforms` 失败。现在先换成 `EXE_GUEST` 再规范化。
+- **`execve` 的 self-exe 判定同步扩展。** `is_self_exe_path()` 改走同一判定，数字 pid
+  形式同样能 re-exec 回 guest 程序。
+
+### 验证
+
+- 主机：`tools/ci/check-loader-repro.sh` 双发行版通过：Ubuntu 24.04
+  `c57a5f2eb2379084fd21a216205c0b40088521f0dc1560d68a6e7f43876fd9e4`（1,529,344 B），
+  Ubuntu 26.04 `7eacdb0008af39c64caab8c502eea6e9c699234bc6ed76a6c6c85030a6ff0d2e`
+  （1,529,408 B）。
+- 真机 PLE110：新 loader 下 `readlink /proc/<pid>/exe` 与 `realpath /proc/<pid>/exe`
+  均指向 guest 程序（`/usr/bin/python3` → `/usr/bin/python3.12`，`stat` 大小为 7,845,048 B，
+  不再返回 1,529,344 B 的 loader）；`lstat` 保持 `S_IFLNK`。WPS `wpsoffice` 用新 loader
+  启动后不再因 `cfgs` 缺失退出 255，已找到 Qt 的 `xcb` 平台插件（测试会话无 X 显示，
+  停在 `cannot connect to display`）。
+
+### 边界
+
+- 只覆盖本进程自己的 exe 链接；其他 pid 的 `/proc/<pid>/exe`、raw syscall 与静态 ELF
+  仍沿用既有边界（不经 loader 的路径翻译）。
+
 ## [0.0.50] - 2026-12-26
 
 这一版修复 `dlclose()` 后复用 load bias 时 path-shim 漏掉 GOT 重写的问题。Mesa/zink 在重新装载
@@ -2303,4 +2342,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.47]: https://github.com/xishanp/Husk/releases/tag/v0.0.47
 [0.0.48]: https://github.com/xishanp/Husk/releases/tag/v0.0.48
 [0.0.49]: https://github.com/xishanp/Husk/releases/tag/v0.0.49
+[0.0.51]: https://github.com/xishanp/Husk/releases/tag/v0.0.51
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50

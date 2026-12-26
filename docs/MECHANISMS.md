@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-26（0.0.50 之后）
+> 最后更新：2026-12-27（0.0.51 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -42,6 +42,11 @@
   逐项写槽），所以是**进程内 interpose**，不是 ptrace/虚拟机。
 - 另有内核入口兜底：直接 `syscall(SYS_newfstatat/...)` 的程序也走同一套（`lib.rs` 9158 附近的
   raw syscall 分派表），这是 Chromium 那类不经过 libc 的程序的必需项。
+- **本进程 `/proc/<pid>/exe` 与 `/proc/self/exe` 同语义（0.0.51）**：`path-shim` 的
+  `is_own_exe_link()` 识别 `self` / `thread-self` / `getpid()` 与 `task/<gettid()>` 形式，
+  `readlinkat`、跟随式 `stat`/`statx`、`openat`、`access` 与 `execve` 统一读 `EXE_GUEST`
+  seqlock 快照。WPS 等按数字 pid 读取 exe 的程序因此拿到 `/opt/...` 的 guest 路径，而不是
+  宿主 `libld.so`；`lstat` 与 `O_NOFOLLOW` 保持内核的 `S_IFLNK` 语义。
 - **`dlopen` 后补改写 + `dlclose` 后失效缓存（0.0.50）**：`boot.rs` 的 `nr_repatch()` /
   `nr_repatch_handle()` 会重扫 link_map 给新对象补 GOT。glibc 卸载对象后会复用同一
   `l_addr`，所以成功的 `dlclose()` 通过 `nr_repatch_invalidate()` 递增 generation，下一次

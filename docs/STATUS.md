@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-26（CST）· 对应 `0.0.50`（dlclose 后失效 repatch 地址缓存，恢复 libvulkan/EGL 重载路径翻译）
+最后核验：2026-12-27（CST）· 对应 `0.0.51`（本进程 `/proc/<pid>/exe` 统一映射到 guest 程序，修复 WPS 启动找 cfgs 失败）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
