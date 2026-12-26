@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.49" src="https://img.shields.io/badge/version-0.0.49-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.50" src="https://img.shields.io/badge/version-0.0.50-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">

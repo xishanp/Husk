@@ -7,6 +7,56 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.50] - 2026-12-26
+
+这一版修复 `dlclose()` 后复用 load bias 时 path-shim 漏掉 GOT 重写的问题。Mesa/zink 在重新装载
+`libvulkan.so.1` 时，glibc 会把刚释放的同一地址分配给新映射对象；旧的 `REPATCH_SEEN` 只按
+`l_addr` 记住“已处理”，于是新对象的 GOT 仍指向宿主 libc，库内 `dlopen()` 直接按宿主路径查找
+`libvulkan_freedreno.so`，导致 `VK_ERROR_INCOMPATIBLE_DRIVER`、`egl: failed to create dri2 screen`
+和 WebKitGTK 窗口全白。本版让成功的 `dlclose()` 失效地址缓存，下一次 `dlopen()` 重新扫描并改写
+新对象；`dlmopen()` 命名空间路径同步覆盖。动态程序里的 `/home/doro/...` 等 guest 绝对路径因此
+在卸载重载后仍统一映射到 `$NR_ROOTFS`。
+
+### 修复
+
+- **`dlclose()` 后失效 repatch 地址缓存。** `nr_repatch()` / `nr_repatch_handle()` 原来只按
+  `l_addr` 判断对象是否处理过。对象卸载后 glibc 会复用同一 load bias，新映射对象的 GOT 实际
+  又回到 libc，但缓存仍命中，所有路径拦截随之失效。新增 `REPATCH_GENERATION` 与
+  `nr_repatch_invalidate()`：成功 `dlclose()` 后递增 generation，下一次 repatch 在
+  `REPATCH_LOCK` 内清空地址表并重扫整条 link_map。
+- **恢复 zink → Turnip 的 ICD 路径翻译。** `libvulkan.so.1` 重新装载后，它自己的 `dlopen()` /
+  `open()` 槽位会被重新改写到 path-shim；`freedreno_icd.aarch64.json` 及其指向的
+  `/usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so` 都重新落回 rootfs，不再出现
+  `MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)` 与
+  `MESA-EGL: warning: egl: failed to create dri2 screen`。
+- **`dlmopen()` 新命名空间使用同一失效语义。** `nr_repatch_handle()` 同样消费 generation，
+  避免非 base namespace 的对象卸载后，被复用地址上的新对象误判为已处理。
+
+### 验证
+
+- Loader：`tools/ci/check-loader-repro.sh` 双发行版通过：Ubuntu 24.04
+  `2bc1844eb6c924e6df82e3922891101cddf62a642e175a79887979044ed80248`（1,529,344 B），
+  Ubuntu 26.04 `a80bb8087131573dde8ac49538c79d74127af42ac90fe504a4186f2549b14d85`
+  （1,529,408 B）。
+- 真机 PLE110（Adreno 825 / Android 16）：同一 guest 内 `dlopen("libvulkan.so.1")` →
+  `vkCreateInstance` → 枚举物理设备 → `dlclose` 连续三轮。旧 loader 为
+  `run0 create=0 / run1 create=-9 / run2 create=-9`；新 loader 三轮均为 `create=0` 且
+  每次枚举到 1 个物理设备。
+- 真机同机重复 `eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)` → `eglInitialize` →
+  `eglTerminate` 四轮：旧 loader 只有 `iter0` 成功（`iter1..3` 报 `failed to create dri2
+  screen`）；新 loader `iter0..iter3` 全部 `init=1 (1.5)`。`eglinfo -B` 的
+  `ZINK: vkCreateInstance failed` 与 `MESA-EGL: warning: egl: failed to create dri2 screen`
+  均已消失，surfaceless/device 平台报告 `zink Vulkan 1.4(Adreno (TM) 825 (MESA_TURNIP))`。
+- 主机：`make lint`、`make version-check`、README 首屏门禁、160 个 shell 脚本语法检查与
+  `test-runtime-boundary.sh` 通过。
+
+### 边界
+
+- 静态 ELF 直接发 raw syscall，不经过 GOT/PLT，因此写死在静态程序或其配置文件内容里的
+  `/home/doro/...` 仍不受 path-shim 控制；Husk 不在常规运行路径引入 ptrace 或 seccomp
+  系统调用拦截。本版修的是动态加载对象的路径映射在 `dlclose()`/重载后的失效问题。
+- 本次只更新 loader 与文档，不重打 rootfs 镜像。
+
 ## [0.0.49] - 2026-12-22
 
 这一版修复 Android 厂商 seccomp 策略差异触发 Firefox 白屏、退出或子进程异常的问题。loader 退役会把所有 TRAP 调用伪装成 `ENOSYS` 的实验性 `NR_SIGSYS=enosys` 模式；默认 `table` 模式只对文档化“未实现则回退”的接口返回 `ENOSYS`，其余未知 TRAP 统一返回 `EPERM` 并跳过原 syscall，既避免按 ROM 维护不断增长的白名单，也避免进程被 `SIGSYS(31)` 杀掉（退出码 `159`）。旧环境变量残留无法重新开启旧模式；同时移除单进程 SIGSYS 超过 200 次硬闸。本次不修改 Firefox profile、`user.js` 或 rootfs 镜像。
@@ -2253,3 +2303,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.47]: https://github.com/xishanp/Husk/releases/tag/v0.0.47
 [0.0.48]: https://github.com/xishanp/Husk/releases/tag/v0.0.48
 [0.0.49]: https://github.com/xishanp/Husk/releases/tag/v0.0.49
+[0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50

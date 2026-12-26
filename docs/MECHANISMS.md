@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-22（0.0.49 之后）
+> 最后更新：2026-12-26（0.0.50 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -42,6 +42,12 @@
   逐项写槽），所以是**进程内 interpose**，不是 ptrace/虚拟机。
 - 另有内核入口兜底：直接 `syscall(SYS_newfstatat/...)` 的程序也走同一套（`lib.rs` 9158 附近的
   raw syscall 分派表），这是 Chromium 那类不经过 libc 的程序的必需项。
+- **`dlopen` 后补改写 + `dlclose` 后失效缓存（0.0.50）**：`boot.rs` 的 `nr_repatch()` /
+  `nr_repatch_handle()` 会重扫 link_map 给新对象补 GOT。glibc 卸载对象后会复用同一
+  `l_addr`，所以成功的 `dlclose()` 通过 `nr_repatch_invalidate()` 递增 generation，下一次
+  repatch 清空按地址记忆的表，避免把复用地址上的新映射误判成“已改写”。这修复了
+  `libvulkan.so.1` 重载后 ICC/ICD 路径回退到宿主、`ZINK: vkCreateInstance failed` 与
+  WebKitGTK `failed to create dri2 screen` 的根因。
 - 已知边界：**没有 userns**（本机内核 `unshare --user` → EINVAL），所以内核层没有拦截点，
   任何"真沙箱"都不成立（见 §5）。
 

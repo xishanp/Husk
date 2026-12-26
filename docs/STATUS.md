@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-22（CST）· 对应 `0.0.49`（退役 blanket ENOSYS、未知 SIGSYS TRAP 统一 EPERM、移除 SIGSYS 200 次硬上限）
+最后核验：2026-12-26（CST）· 对应 `0.0.50`（dlclose 后失效 repatch 地址缓存，恢复 libvulkan/EGL 重载路径翻译）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页

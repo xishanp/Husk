@@ -14541,6 +14541,12 @@ pub unsafe extern "C" fn dlclose(h: *mut u8) -> CInt {
         let f: DlcloseFn = core::mem::transmute(a);
         f(h)
     };
+    if r == 0 {
+        // The object (or one of its dependencies) may have been unmapped.
+        // Its old load bias can be reused immediately by another dlopen, so
+        // clear the repatch address cache before the next load pass.
+        crate::boot::nr_repatch_invalidate();
+    }
     if owned {
         dl_act_unlock();
     }

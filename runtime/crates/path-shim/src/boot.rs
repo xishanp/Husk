@@ -1654,6 +1654,19 @@ static mut INTERP: usize = 0;
 static mut INTERP_N: usize = 0;
 static mut REPATCH_SEEN: [u64; 1024] = [0; 1024];
 static mut REPATCH_SEEN_N: usize = 0;
+// dlclose() can unmap an object that was already recorded in REPATCH_SEEN.
+// glibc frequently reuses the freed load bias for the next dlopen(), so a
+// plain address cache makes a freshly mapped library look "already patched"
+// and every GOT slot inside it is left pointing at libc. That is the real
+// cause of the second libvulkan load losing the ICD path translation:
+//   dlopen(libvulkan) -> patched -> vkCreateInstance ok
+//   dlclose(libvulkan) -> munmap
+//   dlopen(libvulkan) at same l_addr -> seen -> unpatched -> ICD ENOENT
+// Bump a generation on successful dlclose; the next repatch pass invalidates
+// the address cache before walking the link_map. Only then is address reuse
+// distinguishable from an object that really stayed loaded.
+static REPATCH_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static mut REPATCH_SCAN_GENERATION: u64 = 0;
 // Check-then-set on a plain `static mut` let two threads into nr_repatch at the
 // same time: both walk REPATCH_SEEN/REPATCH_SEEN_N (a 1024-entry array plus a
 // counter, neither atomic) and both rewrite the same GOT slots, so a concurrent
@@ -1679,6 +1692,24 @@ unsafe fn repatch_remember(l_addr: u64) {
         REPATCH_SEEN[REPATCH_SEEN_N] = l_addr;
         REPATCH_SEEN_N += 1;
     }
+}
+
+/// Drop the per-address cache after an object was closed. Correctness does not
+/// depend on the next dlopen reusing the same address: if it does, this makes
+/// sure the freshly mapped object is patched again. Caller holds REPATCH_LOCK.
+unsafe fn repatch_prepare() {
+    let gen = REPATCH_GENERATION.load(core::sync::atomic::Ordering::Acquire);
+    if gen != REPATCH_SCAN_GENERATION {
+        REPATCH_SEEN_N = 0;
+        REPATCH_SCAN_GENERATION = gen;
+    }
+}
+
+/// Called after a successful `dlclose()`. The lock-free increment is enough:
+/// repatch_prepare() consumes it under REPATCH_LOCK on the next pass.
+#[no_mangle]
+pub unsafe extern "C" fn nr_repatch_invalidate() {
+    REPATCH_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
 /// Walk one link_map chain and patch every object not seen before.
@@ -1765,6 +1796,7 @@ pub unsafe extern "C" fn nr_repatch() -> usize {
         return 0;
     }
     REPATCH_CALLS = REPATCH_CALLS.wrapping_add(1);
+    repatch_prepare();
     let (objects, fresh, slots, failures, complete) = repatch_chain(MAIN_MAP);
     if !complete {
         // Longer than any walk we can trust: say so instead of stopping in the
@@ -1813,6 +1845,7 @@ pub unsafe extern "C" fn nr_repatch_handle(handle: usize) -> usize {
         return 0;
     }
     REPATCH_CALLS = REPATCH_CALLS.wrapping_add(1);
+    repatch_prepare();
     let mut head = handle;
     let mut back = 0usize;
     while back < 4096 {

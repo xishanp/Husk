@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.49" src="https://img.shields.io/badge/version-0.0.49-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.50" src="https://img.shields.io/badge/version-0.0.50-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.49`（2026-12-22）。这一版修复 Android 厂商 seccomp 策略差异导致的 Firefox/子进程异常：退役会把所有 TRAP 调用伪装成 `ENOSYS` 的实验性 `NR_SIGSYS=enosys` 模式；默认只对文档化“未实现则回退”的接口返回 `ENOSYS`，其余未知 TRAP 统一返回 `EPERM` 并跳过原 syscall，不再按 ROM 维护不断增长的白名单，也不会把进程打成 `SIGSYS(159)`；同时移除单进程 SIGSYS 超过 200 次主动杀进程的硬闸。0.0.48 的 IPC 热路径优化、0.0.47 的路径入口收口、0.0.46 的身份查询缓存校验和 0.0.45 的会话级服务监督器继续保留。
+仓库当前版本为 `0.0.50`（2026-12-26）。这一版修复 `dlclose()` 后 glibc 复用 load bias 导致 path-shim 缓存误判、新映射对象 GOT 未重新改写的问题：重新装载的 `libvulkan.so.1` 不再丢掉 ICD 路径翻译，Mesa/zink 的 `vkCreateInstance` / EGL `dri2 screen` 初始化恢复，WebKitGTK 应用不再全白；动态程序中的 `/home/doro/...` 等 guest 绝对路径在卸载重载后仍统一映射到 `$NR_ROOTFS`。0.0.49 的 SIGSYS 收敛、0.0.48 的 IPC 热路径优化、0.0.47 的路径入口收口、0.0.46 的身份查询缓存校验和 0.0.45 的会话级服务监督器继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 
@@ -352,8 +352,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 22:04 桌面出画（证据 397）。KDE 灰度壳（`verse` 203）继续走自己的 `f029a47b…`——
 两条线本来就各自成代，不是同一个 loader。
 
-当前现役 GNOME 壳为 LinuxHub `Myth-Apollo` 207（Husk 0.0.49），随包 loader 为 `20c8601684db…`，
-1,529,344 B，与 Husk 0.0.49 发行包同一份。
+当前宿主壳随包 loader 为 `2bc1844e…`，1,529,344 B，与 Husk 0.0.50 发行包同一份。
 
 ### 上一版（`0.0.40`，2026-12-06）
 
