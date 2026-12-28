@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-27（0.0.53 之后）
+> 最后更新：2026-12-28（0.0.54 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -43,6 +43,7 @@
 - 另有内核入口兜底：直接 `syscall(SYS_newfstatat/...)` 的程序也走同一套（`lib.rs` 9158 附近的
   raw syscall 分派表），这是 Chromium 那类不经过 libc 的程序的必需项。
 - **QQ 的 XWayland 兼容路径（0.0.53）**：`execpolicy` 只对 `/opt/QQ/qq` 注入 `--ozone-platform=x11`，其余 Chromium/Electron 应用仍默认 Wayland。
+- **WPS/CEF 的 XWayland 与 ICD 隔离（0.0.54）**：XWayland 本地 socket 存在时，只对 WPS 进程补 `GDK_BACKEND=x11`；仅 CEF 子进程（`wpsoffice Run .../libjsapibrowser.so`、`promecefpluginhost`）在 `ExecEnv::prepare` 中移除继承的 `VK_ICD_FILENAMES`/`VK_DRIVER_FILES`、跳过 `/etc/husk/gpu-env` 同名槽并写入 WPS 自带的 `addons/cef/vk_swiftshader_icd.json`；桌面、WPS 主进程与其他应用继续用设备级 PanVK。
 - **统一 `/proc` 视图（0.0.52）**：`procview.rs` 集中判定合成文件与 `/proc/<who>/{exe,cwd,root}`
   magic link；`open` / `stat` / `statx` / `readlink` / `access` / `realpath` / `chdir` / xattr /
   `statfs` / `pathconf` 全部接入。`<pid>/{exe,cwd,root}` 支持 `self` / `thread-self` / 数字 pid /

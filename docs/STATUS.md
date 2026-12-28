@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-27（CST）· 对应 `0.0.53`（QQ NT 在 Wayland 快捷登录不建窗；exec 策略仅对 `/opt/QQ/qq` 改用 `--ozone-platform=x11`，其余应用保持 Wayland）
+最后核验：2026-12-28（CST）· 对应 `0.0.54`（WPS 在 XWayland 下补 `GDK_BACKEND=x11`；仅 CEF 子进程隔离到 WPS 自带 SwiftShader ICD，WPS 主进程、桌面与其他应用保持设备级 PanVK）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页

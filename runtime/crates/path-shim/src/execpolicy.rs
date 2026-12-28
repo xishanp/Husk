@@ -117,6 +117,173 @@ const OZONE_WAYLAND: &[u8] = b"--ozone-platform=wayland";
 /// XWayland 的 x11 ozone 后端能正常建窗，快捷登录数据与流程都不变。
 const QQ_BIN: &[u8] = b"/opt/QQ/qq";
 const OZONE_X11: &[u8] = b"--ozone-platform=x11";
+
+/// WPS Office 及其内嵌 Chromium（CEF）的辅助进程。
+///
+/// 无 DRM render node 的 Wayland 会话下，WPS/CEF 需要 XWayland 才能正常建窗；
+/// CEF 的 GPU 进程在这台 Mali-G77 上也无法用设备级 PanVK 初始化，会反复报
+/// `FATAL:gpu_data_manager_impl_private.cc GPU process isn't usable`，登录页先是
+/// 白屏，超时后被 WPS 记为 -1002。这里分两层处理：WPS 进程在 XWayland 可用时
+/// 切 GDK_BACKEND=x11；仅 CEF 子进程改用 WPS 自带的 SwiftShader ICD。
+/// GNOME/桌面和其他应用仍使用 /etc/husk/gpu-env 里选定的设备级 Vulkan ICD。
+const WPS_OFFICE_PREFIX: &[u8] = b"/opt/kingsoft/wps-office/office6/";
+const CEF_HELPER: &[u8] = b"promecefpluginhost";
+
+/// 这个 guest 可执行文件是否属于 WPS / CEF。
+fn wps_prefers_x11_gdk(guest_path: &[u8]) -> bool {
+    guest_path.starts_with(WPS_OFFICE_PREFIX) || basename(guest_path) == CEF_HELPER
+}
+
+/// 解析本地 X11 display（如 `:0`、`:0.0`、`unix:0`）并返回 display 号。
+/// 远程/TCP display 不在这里处理，避免误判成 XWayland。
+fn local_display_number(display: &[u8]) -> Option<usize> {
+    let colon = display.iter().rposition(|b| *b == b':')?;
+    if colon != 0 && &display[..colon] != b"unix" {
+        return None;
+    }
+    let start = colon + 1;
+    let mut i = start;
+    let mut n = 0usize;
+    while i < display.len() {
+        let b = display[i];
+        if b >= b'0' && b <= b'9' {
+            n = n.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == start {
+        return None;
+    }
+    if i < display.len() && display[i] != b'.' {
+        return None;
+    }
+    Some(n)
+}
+
+/// XWayland 的本地 socket 是否还在。只在 socket 存在时切换 GDK 后端，
+/// 其他设备/会话没有 XWayland 时保持原样，不影响原生 Wayland 路径。
+unsafe fn x11_socket_exists(display: &[u8]) -> bool {
+    let Some(n) = local_display_number(display) else {
+        return false;
+    };
+    const PREFIX: &[u8] = b"/tmp/.X11-unix/X";
+    let mut path = [0u8; 64];
+    path[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut k = PREFIX.len();
+
+    let mut digits = [0u8; 20];
+    let mut digits_n = 0usize;
+    let mut v = n;
+    if v == 0 {
+        digits[0] = b'0';
+        digits_n = 1;
+    } else {
+        while v > 0 {
+            digits[digits_n] = b'0' + (v % 10) as u8;
+            digits_n += 1;
+            v /= 10;
+        }
+    }
+    while digits_n > 0 {
+        digits_n -= 1;
+        path[k] = digits[digits_n];
+        k += 1;
+    }
+    path_exists(&path[..k])
+}
+
+/// 给 WPS/CEF 选 X11 显示后端：只在 XWayland 确实存在时覆盖 GDK_BACKEND。
+///
+/// 返回 `Some(b"x11")` 表示 `ExecEnv::prepare` 应删掉原有 GDK_BACKEND 并追加
+/// `GDK_BACKEND=x11`。本函数不改 Vulkan ICD / PanVK 变量；CEF 子进程的 ICD
+/// 选择由 `wps_cef_icd_override` 单独处理。
+pub unsafe fn wps_gdk_backend_override(
+    guest_path: &[u8],
+    source: *const *const CChar,
+    self_env: *const *const CChar,
+) -> Option<&'static [u8]> {
+    if policy_off() || !wps_prefers_x11_gdk(guest_path) {
+        return None;
+    }
+    if let Some(v) = crate::env_lookup_list(source, b"GDK_BACKEND") {
+        if v == b"x11" {
+            return None;
+        }
+    }
+    let display = crate::env_lookup_list(source, b"DISPLAY")
+        .or_else(|| crate::env_lookup_list(self_env, b"DISPLAY"))
+        .or_else(|| crate::env_lookup(b"DISPLAY"))?;
+    if !x11_socket_exists(display) {
+        return None;
+    }
+    exec_log(&[b"inject", b"wps", b"GDK_BACKEND=x11", guest_path]);
+    Some(b"x11")
+}
+
+/// WPS 登录页/内嵌网页由 CEF 承载，CEF 的 GPU 进程在这台 Mali-G77 上不能用
+/// husk PanVK 正常初始化：会反复启动 GPU 进程并报
+/// `FATAL:gpu_data_manager_impl_private.cc GPU process isn't usable`，随后登录窗
+/// 只剩白色骨架，超时后 WPS 再写 `-1002`。
+///
+/// WPS 自带了一份 SwiftShader Vulkan ICD（只用它的 CEF 子进程，桌面和 WPS 主窗
+/// 口仍走设备原生的 husk PanVK，不受影响）。只在 CEF 进程上把
+/// `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` 指向这份 ICD。
+const WPS_CEF_ICD: &[u8] = b"/opt/kingsoft/wps-office/office6/addons/cef/vk_swiftshader_icd.json";
+const WPS_CEF_BROWSER: &[u8] = b"/opt/kingsoft/wps-office/office6/wpsoffice";
+
+/// WPS 的 CEF 浏览器进程命令行为：
+///   `wpsoffice Run /opt/.../addons/kcef/libjsapibrowser.so --server=...`
+/// 融合版 WPS 的主进程也可能叫 `wpsoffice`（带 `/prometheus` 等参数），不能
+/// 把它的 Vulkan 也换成 SwiftShader，否则 WPS 主窗口会跟着变慢。
+unsafe fn wps_is_cef_process(guest_path: &[u8], argv: *const *const CChar) -> bool {
+    if basename(guest_path) == CEF_HELPER {
+        return true;
+    }
+    if guest_path == WPS_CEF_BROWSER {
+        let Some(n) = argv_len(argv) else {
+            return false;
+        };
+        if !argv_has(argv, n, b"Run") {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < n {
+            if basename(cstr(*argv.add(i))) == b"libjsapibrowser.so" {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// 给 WPS 的 CEF 子进程选 WPS 自带 SwiftShader ICD。
+///
+/// 返回值是 `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` 的目标值；`ExecEnv::prepare`
+/// 会删掉原来的设备级值，阻止 `/etc/husk/gpu-env` 的 FILL 规则补回 husk ICD，
+/// 再把这两个变量写进去。
+pub unsafe fn wps_cef_icd_override(
+    guest_path: &[u8],
+    argv: *const *const CChar,
+) -> Option<&'static [u8]> {
+    if policy_off() || !wps_is_cef_process(guest_path, argv) {
+        return None;
+    }
+    if !path_exists(WPS_CEF_ICD) {
+        exec_log(&[b"skip", b"wps-cef", b"swiftshader-icd-missing", guest_path]);
+        return None;
+    }
+    exec_log(&[
+        b"inject",
+        b"wps-cef",
+        b"VK_ICD_FILENAMES=swiftshader",
+        guest_path,
+    ]);
+    Some(WPS_CEF_ICD)
+}
+
 const USE_GL_PREFIX: &[u8] = b"--use-gl=";
 const DISABLE_GPU: &[u8] = b"--disable-gpu";
 

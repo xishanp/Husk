@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.52" src="https://img.shields.io/badge/version-0.0.53-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.54" src="https://img.shields.io/badge/version-0.0.54-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.53`（2026-12-27）。这一版修复 QQ NT 在无 DRM render node 的 Wayland 下带 `login.enc` 时快捷登录窗口不建 `xdg_toplevel`、第二次启动没有窗口的问题：exec 策略仅对 `/opt/QQ/qq` 注入 `--ozone-platform=x11`，配合 XWayland 保留快捷登录且不删配置；其余 Chromium/Electron 应用继续走 Wayland。此前 0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
+仓库当前版本为 `0.0.54`（2026-12-28）。这一版修复 WPS Office 在无 DRM render node 的 Wayland 会话下登录页白屏、超时后报 `-1002` 的问题：WPS/CEF 在 XWayland 可用时补 `GDK_BACKEND=x11`，仅 CEF 子进程（`wpsoffice Run .../libjsapibrowser.so`、`promecefpluginhost`）把 `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` 隔离到 WPS 自带的 SwiftShader ICD；WPS 主进程、GNOME 桌面与其他应用继续走设备级 PanVK。此前 0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 
@@ -352,7 +352,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 22:04 桌面出画（证据 397）。KDE 灰度壳（`verse` 203）继续走自己的 `f029a47b…`——
 两条线本来就各自成代，不是同一个 loader。
 
-当前宿主壳随包 loader 为 `12f225fd…`，1,529,344 B，与 Husk 0.0.53 发行包同一份。
+当前宿主壳随包 loader 为 `31593a03…`，1,529,344 B，与 Husk 0.0.54 发行包同一份。
 
 ### 上一版（`0.0.40`，2026-12-06）
 

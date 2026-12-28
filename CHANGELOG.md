@@ -7,6 +7,36 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.54] - 2026-12-28
+
+这一版修复 WPS Office 在无 DRM render node 的 Wayland 会话下登录页白屏、超时后变成
+`-1002` 的问题。根因是 WPS 内嵌 CEF 的 GPU 进程用设备级 PanVK Vulkan ICD 时无法
+初始化，反复报 `FATAL:gpu_data_manager_impl_private.cc(456)] GPU process isn't usable`；
+登录窗口只剩白色骨架，关闭登录页再打开时还会沿用失败状态。
+
+### 修复
+
+- **WPS 在 XWayland 下使用 X11 显示后端。** XWayland 本地 socket 存在时，仅对
+  `/opt/kingsoft/wps-office/office6/` 与 `promecefpluginhost` 注入 `GDK_BACKEND=x11`；
+  没有 XWayland 的会话保持原样。
+- **CEF 子进程隔离 Vulkan ICD。** 仅对 `wpsoffice Run .../libjsapibrowser.so` 与
+  `promecefpluginhost`，exec 层移除继承的 `VK_ICD_FILENAMES` / `VK_DRIVER_FILES`，跳过
+  `/etc/husk/gpu-env` 对这两个槽的补入，再写入 WPS 自带的
+  `addons/cef/vk_swiftshader_icd.json`。WPS 主进程、GNOME/桌面和其他应用继续使用设备级
+  PanVK ICD；`/etc/husk/gpu-env` 不变。缺少该 ICD 文件时记录 `skip` 并放行原环境。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893 / Mali-G77），从桌面图标启动 WPS：
+  - CEF 子进程的 `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` 均指向 WPS 自带
+    `vk_swiftshader_icd.json`；WPS 主进程仍是 `husk_panvk_guest.json`。
+  - 点“立即登录”出现二维码登录页；不退出 WPS、只关闭登录页后再次点“立即登录”仍出二维码，
+    连续复开两次正常，无白屏、无 `-1002`、无 CEF GPU `FATAL`。
+  - GNOME maps 仍加载 `libvulkan_panfrost_husk.so`，未加载 SwiftShader。
+- 主机：`cargo check -p path-shim --target aarch64-unknown-linux-gnu` 通过。
+- Ubuntu 24.04 loader：`31593a03d1d4c022c28a9dd393b19eaf09b72d2717ed456afc4690aed43bea89`
+  （1,529,344 B）。
+
 ## [0.0.53] - 2026-12-27
 
 这一版修复 QQ NT 3.2.x 在 Wayland 下的二次启动问题。根因在 `/opt/QQ/qq`
@@ -2412,5 +2442,6 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.49]: https://github.com/xishanp/Husk/releases/tag/v0.0.49
 [0.0.51]: https://github.com/xishanp/Husk/releases/tag/v0.0.51
 [0.0.52]: https://github.com/xishanp/Husk/releases/tag/v0.0.52
+[0.0.54]: https://github.com/xishanp/Husk/releases/tag/v0.0.54
 [0.0.53]: https://github.com/xishanp/Husk/releases/tag/v0.0.53
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50

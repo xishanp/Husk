@@ -12476,7 +12476,12 @@ struct ExecEnv {
 }
 
 impl ExecEnv {
-    unsafe fn prepare(envp: *const *const CChar, static_target: bool) -> ExecEnv {
+    unsafe fn prepare(
+        envp: *const *const CChar,
+        static_target: bool,
+        guest_path: &[u8],
+        cef_icd: Option<&'static [u8]>,
+    ) -> ExecEnv {
         let source = if envp.is_null() {
             environ as *const *const CChar
         } else {
@@ -12571,6 +12576,17 @@ impl ExecEnv {
         if self_env.is_null() {
             self_env = envp;
         }
+        // WPS/CEF 专属显示后端规则：只在 XWayland 确实可用时覆盖 GDK_BACKEND。
+        // 显示后端覆盖本身不动 VK_ICD_FILENAMES / PAN_*；CEF 子进程的 Vulkan ICD
+        // 由下面的 cef_icd 分支单独隔离，桌面与其他进程继续用设备级 ICD。
+        let gdk_override = if static_target {
+            None
+        } else {
+            execpolicy::wps_gdk_backend_override(guest_path, source, self_env)
+        };
+        // 仅 WPS/CEF 子进程把 VK_ICD_FILENAMES / VK_DRIVER_FILES 换到 WPS 自带的
+        // SwiftShader，其他 GPU 变量不动；静态程序不加载我们的加载器，直接跳过。
+        let cef_icd = if static_target { None } else { cef_icd };
         let mut prop: [Option<&'static [u8]>; PROPAGATE.len()] = [None; PROPAGATE.len()];
         let mut prop_all_none = true;
         if !self_env.is_null() {
@@ -12590,7 +12606,13 @@ impl ExecEnv {
                 k += 1;
             }
         }
-        if slot_n == 0 && prop_all_none && sr_n == 0 && ca_n == 0 {
+        if slot_n == 0
+            && prop_all_none
+            && sr_n == 0
+            && ca_n == 0
+            && gdk_override.is_none()
+            && cef_icd.is_none()
+        {
             return no_augment;
         }
 
@@ -12599,8 +12621,12 @@ impl ExecEnv {
         while i < source_n {
             let entry = *source.add(i);
             let name = env_entry_name(entry);
+            let drop_for_override = (gdk_override.is_some() && name == b"GDK_BACKEND")
+                || (cef_icd.is_some()
+                    && (name == b"VK_ICD_FILENAMES" || name == b"VK_DRIVER_FILES"));
             match gpu_env_rule(name) {
                 Some((gpuenv::FORCE | gpuenv::HIDE, _, _)) => {}
+                _ if drop_for_override => {}
                 _ => kept_n += 1,
             }
             i += 1;
@@ -12613,11 +12639,17 @@ impl ExecEnv {
             let Some((mode, name, value)) = gpuenv::slot(i) else {
                 return no_augment;
             };
-            let append = match mode {
-                gpuenv::FORCE => true,
-                gpuenv::FILL => !(has_source && env_has_name(source, name)),
-                gpuenv::HIDE => false,
-                _ => false,
+            let append = if cef_icd.is_some()
+                && (name == b"VK_ICD_FILENAMES" || name == b"VK_DRIVER_FILES")
+            {
+                false
+            } else {
+                match mode {
+                    gpuenv::FORCE => true,
+                    gpuenv::FILL => !(has_source && env_has_name(source, name)),
+                    gpuenv::HIDE => false,
+                    _ => false,
+                }
             };
             if append {
                 append_n += 1;
@@ -12630,6 +12662,20 @@ impl ExecEnv {
                 strings_len = total;
             }
             i += 1;
+        }
+
+        if gdk_override.is_some() {
+            match strings_len.checked_add(b"GDK_BACKEND=x11".len() + 1) {
+                Some(t) => strings_len = t,
+                None => return no_augment,
+            }
+        }
+        if let Some(v) = cef_icd {
+            let need = b"VK_ICD_FILENAMES=".len() + b"VK_DRIVER_FILES=".len() + v.len() * 2 + 2;
+            match strings_len.checked_add(need) {
+                Some(t) => strings_len = t,
+                None => return no_augment,
+            }
         }
 
         let mut ca_len_n = 0usize;
@@ -12672,7 +12718,13 @@ impl ExecEnv {
             i += 1;
         }
 
-        let out_n = kept_n + append_n + prop_n + sr_n + ca_len_n;
+        let gdk_len_n = if gdk_override.is_some() {
+            1usize
+        } else {
+            0usize
+        };
+        let cef_len_n = if cef_icd.is_some() { 2usize } else { 0usize };
+        let out_n = kept_n + append_n + prop_n + sr_n + ca_len_n + gdk_len_n + cef_len_n;
         let Some(ptr_bytes) = out_n.checked_add(1).and_then(|n| n.checked_mul(8)) else {
             return no_augment;
         };
@@ -12696,8 +12748,12 @@ impl ExecEnv {
         while i < source_n {
             let entry = *source.add(i);
             let name = env_entry_name(entry);
+            let drop_for_override = (gdk_override.is_some() && name == b"GDK_BACKEND")
+                || (cef_icd.is_some()
+                    && (name == b"VK_ICD_FILENAMES" || name == b"VK_DRIVER_FILES"));
             match gpu_env_rule(name) {
                 Some((gpuenv::FORCE | gpuenv::HIDE, _, _)) => {}
+                _ if drop_for_override => {}
                 _ => {
                     if !static_name_hit(&sr_name[..sr_n], name) {
                         *ptrs.add(out_i) = entry;
@@ -12714,11 +12770,17 @@ impl ExecEnv {
                 free(ptrs as *mut u8);
                 return no_augment;
             };
-            let append = match mode {
-                gpuenv::FORCE => true,
-                gpuenv::FILL => !env_has_name(source, name),
-                gpuenv::HIDE => false,
-                _ => false,
+            let append = if cef_icd.is_some()
+                && (name == b"VK_ICD_FILENAMES" || name == b"VK_DRIVER_FILES")
+            {
+                false
+            } else {
+                match mode {
+                    gpuenv::FORCE => true,
+                    gpuenv::FILL => !env_has_name(source, name),
+                    gpuenv::HIDE => false,
+                    _ => false,
+                }
             };
             if append {
                 let p = strings.add(str_i);
@@ -12734,6 +12796,41 @@ impl ExecEnv {
                 out_i += 1;
             }
             i += 1;
+        }
+        if let Some(v) = gdk_override {
+            const PREFIX: &[u8] = b"GDK_BACKEND=";
+            let p = strings.add(str_i);
+            core::ptr::copy_nonoverlapping(PREFIX.as_ptr(), p, PREFIX.len());
+            str_i += PREFIX.len();
+            core::ptr::copy_nonoverlapping(v.as_ptr(), strings.add(str_i), v.len());
+            str_i += v.len();
+            *strings.add(str_i) = 0;
+            str_i += 1;
+            *ptrs.add(out_i) = p as *const CChar;
+            out_i += 1;
+        }
+        if let Some(v) = cef_icd {
+            const ICD_PREFIX: &[u8] = b"VK_ICD_FILENAMES=";
+            let p = strings.add(str_i);
+            core::ptr::copy_nonoverlapping(ICD_PREFIX.as_ptr(), p, ICD_PREFIX.len());
+            str_i += ICD_PREFIX.len();
+            core::ptr::copy_nonoverlapping(v.as_ptr(), strings.add(str_i), v.len());
+            str_i += v.len();
+            *strings.add(str_i) = 0;
+            str_i += 1;
+            *ptrs.add(out_i) = p as *const CChar;
+            out_i += 1;
+
+            const DRIVER_PREFIX: &[u8] = b"VK_DRIVER_FILES=";
+            let p = strings.add(str_i);
+            core::ptr::copy_nonoverlapping(DRIVER_PREFIX.as_ptr(), p, DRIVER_PREFIX.len());
+            str_i += DRIVER_PREFIX.len();
+            core::ptr::copy_nonoverlapping(v.as_ptr(), strings.add(str_i), v.len());
+            str_i += v.len();
+            *strings.add(str_i) = 0;
+            str_i += 1;
+            *ptrs.add(out_i) = p as *const CChar;
+            out_i += 1;
         }
         i = 0;
         while i < PROPAGATE.len() {
@@ -12912,7 +13009,12 @@ pub unsafe extern "C" fn execve(
     if static_target {
         execpolicy::log_static(&gp[..n]);
     }
-    let augmented_env = ExecEnv::prepare(envp, static_target);
+    let cef_icd = if static_target {
+        None
+    } else {
+        execpolicy::wps_cef_icd_override(&gp[..n], argv)
+    };
+    let augmented_env = ExecEnv::prepare(envp, static_target, &gp[..n], cef_icd);
     let envp = augmented_env.as_ptr(envp);
     if n < PATH_MAX {
         exe_publish(&gp[..n]);
