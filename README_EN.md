@@ -9,11 +9,11 @@
   <strong>Near-native speed without root — run a real glibc Linux userland directly as an ordinary Android app.</strong><br>
   Not an emulator, VM, PRoot, or <code>ptrace</code> tracer; path handling stays entirely in-process.<br>
   <strong>Built-in session service supervisor</strong>: dependency ordering, readiness / health probes, automatic restart with backoff, log rotation and graceful shutdown.<br>
-  Shipping <strong>GNOME 46 / Ubuntu 24.04</strong>; KDE Plasma 6 is in canary testing. Broadest Dimensity Mali GPU support in the ecosystem: drivers cover arch v6–v14, with v9–v13 verified on real devices.
+  Shipping <strong>GNOME 46 / Ubuntu 24.04</strong>; KDE Plasma 6 is in canary testing. Broadest Dimensity Mali GPU support in the ecosystem: drivers cover arch v6–v14, with v9–v14 confirmed by real-device tests or user feedback; v6/v7 Helio remains untested.
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.54" src="https://img.shields.io/badge/version-0.0.54-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.55" src="https://img.shields.io/badge/version-0.0.55-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -49,7 +49,7 @@ kernel.
 PRoot rewrites every path-related syscall through a tracer. Husk rewrites the GOT once at load
 time. The difference grows with path and syscall density and disappears for large sequential I/O.
 
-The reference environment is Ubuntu 24.04, glibc 2.39, arm64 Android 13, and Mali-G77. Broadest Dimensity Mali GPU support in the ecosystem: built-in universal PanVK covers Mali arch v6–v14; Mali-G77 MC9 (v9), Mali-G610 (Dimensity 8200 / v10), Mali-G615 (Dimensity 8300 family / v11), Mali-G720 MC12 (v12 family: Dimensity 9300 / 9300+ / 9400E) and Mali-G925 MC12 (v13 family: Dimensity 9400 / 9500S) are confirmed entering the GNOME desktop on real devices. G710 (v10), G715 / Dimensity 9200 (v11) and Mali v14 still have no successful real-device sample and remain UNKNOWN, not known-broken. Exact device conditions, per-family status and evidence are recorded in [`docs/STATUS.md`](docs/STATUS.md), [`docs/RESULTS.md`](docs/RESULTS.md) and [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md).
+The reference environment is Ubuntu 24.04, glibc 2.39, arm64 Android 13, and Mali-G77. Broadest Dimensity Mali GPU support in the ecosystem: built-in universal PanVK covers Mali arch v6–v14; Mali-G77 MC9 (v9), Mali-G610 (Dimensity 8200 / v10), Mali-G615 (Dimensity 8300 family / v11), Mali-G720 MC12 (v12 family: Dimensity 9300 / 9300+ / 9400E) and Mali-G925 MC12 (v13 family: Dimensity 9400 / 9500S) are confirmed entering the GNOME desktop on real devices. Mali-G710 (Dimensity 9000S / v10), Mali-G715 (Dimensity 9200 / v11) and Mali v14 (Dimensity 9500 / v14) have also passed according to short-video platform user feedback; raw six-stage logs are not archived. v6/v7 Helio remains untested. Exact device conditions, per-family status and evidence are recorded in [`docs/STATUS.md`](docs/STATUS.md), [`docs/RESULTS.md`](docs/RESULTS.md) and [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md).
 
 ## Requirements
 

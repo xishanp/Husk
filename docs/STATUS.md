@@ -1,10 +1,10 @@
 # 当前状态
 
-最后核验：2026-12-28（CST）· 对应 `0.0.54`（WPS 在 XWayland 下补 `GDK_BACKEND=x11`；仅 CEF 子进程隔离到 WPS 自带 SwiftShader ICD，WPS 主进程、桌面与其他应用保持设备级 PanVK）
+最后核验：2026-12-28（CST）· 对应 `0.0.55`（内置 Bun 运行时的应用改用真实路径视图：`bun`/`opencode` 等 `bun build --compile` 单文件可启动；其他程序不变）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
-- MediaTek 用户实机：天玑 8200 / Mali-G610 / arch v10、天玑 9500S / Mali-G925 / arch v13
+- MediaTek 用户实机/反馈：天玑 8200 / Mali-G610 / arch v10、天玑 8300 系 / Mali-G615 / arch v11、天玑 9000S / Mali-G710 / arch v10、天玑 9200 / Mali-G715 / arch v11、天玑 9500 / Mali v14 / arch v14、天玑 9500S / Mali-G925 / arch v13
 - Qualcomm：OPPO PLE110 / SM8735 / Adreno 825 / Android 16（SDK 36）/ kernel 6.6.118 / arm64 / 4 KiB 页
 运行域：`untrusted_app`，无 Root、无 Shizuku、未解锁 Bootloader、无硬件虚拟化
 宿主 App：LinuxHub 2.0 的 Husk 运行时 `com.linuxhub.myth.husk`
@@ -85,7 +85,7 @@ socket”两件事上，不是硬件坏了：
 
 | 设备类 | 分类 | guest 接口 | 当前实测 |
 |---|---|---|---|
-| GPU | 直连 | Mali：`/dev/mali0` + PanVK；Adreno：`/dev/kgsl-3d0` + Turnip（源码构建） | Mali-G77 MC9 枚举、compute、离屏 graphics、EGL/GL 全过。Adreno 825：`zink Vulkan 1.4(Adreno (TM) 825 (MESA_TURNIP))`、GL 4.6 / GLES 3.2、glxgears 607–997 FPS、壁纸块状错色消失（evidence 371）；**客户窗口上屏已通**（WD 链路：合成器在 guest 内，直接画进 Android 侧 dmabuf，无回读，见 §5.2b）。X11 路径仍受宿主 DRI3 限制，但 X11 不是终态，只作过渡；天玑 9500S / G925 / v13 已通过 universal PanVK 用户实机确认进入 GNOME |
+| GPU | 直连 | Mali：`/dev/mali0` + PanVK；Adreno：`/dev/kgsl-3d0` + Turnip（源码构建） | Mali-G77 MC9 枚举、compute、离屏 graphics、EGL/GL 全过。Adreno 825：`zink Vulkan 1.4(Adreno (TM) 825 (MESA_TURNIP))`、GL 4.6 / GLES 3.2、glxgears 607–997 FPS、壁纸块状错色消失（evidence 371）；**客户窗口上屏已通**（WD 链路：合成器在 guest 内，直接画进 Android 侧 dmabuf，无回读，见 §5.2b）。X11 路径仍受宿主 DRI3 限制，但 X11 不是终态，只作过渡；天玑 9000S / G710 / v10、天玑 9200 / G715 / v11、天玑 9500 / Mali v14 / v14 已获短视频平台用户反馈确认可进 GNOME；天玑 9500S / G925 / v13 已通过 universal PanVK 用户实机确认进入 GNOME |
 | 相机 | 中转 | V4L2 `/dev/videoN` facade | 2026-11-27 复验：A-hw 14/0；前后摄各 3 帧 1280×720 NV12；V4L2/GStreamer fixture 两档通过；crop/selection 与 monotonic PTS 已验；DMABUF、通用 controls、非整帧裁剪未支持 |
 | 音频 | 中转 | PulseAudio → Rust relay → AAudio | 输出与采集真实 PCM；采集探针 196,608 bytes、`peak=285` |
 | 视频解码 | 中转 | VA-API → bridge → MediaCodec | 标准 VA-API 路径（gst-vaapi/`vaapih264dec`）720p 全片 PASS，1080p 与 High profile 在 12–25 帧后停摆 **FAIL**（evidence `367-video-va-ab-20261128`） |
@@ -129,7 +129,7 @@ kbase「2 秒热身」补丁：上游快照每建一次 context 就 `nanosleep(2
   含 `G925-Immortalis`、SPIRV-Tools、Wayland 1.24、libxcb DRI3/Present 依赖闭包。
 - `tools/husk-gpu-probe/`：通过 kbase `RAW_GPU_ID` 得到权威 arch；Vulkan `deviceName` 只作诊断。
 - 天玑 Mali-G77 MC9（v9）、天玑 8200（G610 / v10）、天玑 8300 系（G615 / v11）、V12 整档（G720 MC12，含天玑 9300 / 9300+ / 9400E）
-  与 V13 整档（G925 MC12，含天玑 9400 / 9500S）已由用户侧实机确认可用；9500S PanProbe 为 `41 pass / 0 fail`。
+  与 V13 整档（G925 MC12，含天玑 9400 / 9500S）已由用户侧实机确认可用；天玑 9000S（G710 / v10）、天玑 9200（G715 / v11）与天玑 9500（Mali v14 / v14）已获短视频平台用户反馈确认可用。9500S PanProbe 为 `41 pass / 0 fail`。
 - 上述支持结论均已由用户实机端到端验收确认；逐档矩阵见 [`gpu-compat-matrix.md`](gpu-compat-matrix.md)，证据见
   [`design/evidence/398`](design/evidence/398-dimensity-universal-panvk-20261214.md)。
 
@@ -227,7 +227,7 @@ ls: files/rootfs-full/usr/lib/xorg/Xorg: No such file or directory
 ## 8. UNKNOWN / UNVERIFIED
 
 - 16 KiB / 64 KiB 页真机；当前只有 QEMU 证据。
-- G710（v10）、G715（天玑 9200 / v11）与 v14 尚无成功实测样本；G710 只是尚未完成测试，不判定为跑不通。
+- 天玑 v6/v7 Helio 桌面链尚无成功实测样本；天玑 9000S（G710 / v10）、9200（G715 / v11）、9500（Mali v14 / v14）已有短视频平台用户反馈跑通，但原始六台阶日志未归档。
 - Adreno 经 **X11** 上屏（宿主 DRI3 不可用；WD 路径已绕过，不再是终态问题）、Adreno 长稳 soak、
   其他 Android 版本、其他厂商 seccomp/SELinux 策略。
 - 持续定位、后台定位、GNSS 原始测量；USB、蓝牙的完整链路。

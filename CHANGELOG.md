@@ -7,6 +7,36 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.55] - 2026-12-28
+
+这一版修复内置 Bun 运行时的应用（`bun` CLI、`opencode` 这类 `bun build --compile`
+单文件二进制）在 Husk 下打不开的问题。Bun 用 Zig 写，大量文件操作直接发 raw syscall
+（内联 `svc #0`），绕过 libc/GOT 路径拦截；它又用 libc 的 getcwd/readlink 拿到 guest
+路径再去 raw open，两边视角对不上：`bun x.js` 报 `could not read the current
+directory`，`bun build` 报 `/tmp: ENOENT`。
+
+### 修复
+
+- **Bun 判定**：`execpolicy::bun_elf()` 读 ELF 头 512 KiB 内的 Bun 符号版本串
+  `BUN_1.`（`bun` 本体与 `bun build --compile` 单文件应用都带），fail-open。
+- **真实路径视图**：命中的进程在 boot 时置 `EXE_REAL_VIEW`，`getcwd` /
+  `readlink(at)` / `realpath` 返回 rootfs 真实路径；exec 层把 HOME / XDG_* /
+  TMPDIR 换成真实路径（PWD 保留给子 shell 显示）；argv 里按 guest 语义存在的
+  绝对路径（含 `--outfile /tmp/新文件` 这种父目录存在的目标）换成真实路径。
+  共享存储（`/sdcard`、`/storage/emulated/0`）与 `/proc`、`/dev`、`/sys` 不动。
+- 只对 Bun 进程生效，其他程序的环境和返回路径一个字节都不变；零运行时开销。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893 / Mali-G77）：
+  - `bun --version`、`bun x.js`、`bun /tmp/x.js`、`bun build --compile --outfile /tmp/bt`
+    及运行编译产物全部通过；`process.cwd()` / `process.execPath` / `os.tmpdir()` 为真实
+    路径，`Bun.spawnSync` 与 `fetch` 正常。
+  - `opencode` 1.19.6（bun build --compile 单文件）：`opencode --version` → 1.19.6，
+    `opencode --help`、`opencode stats` 正常读取/建立数据目录。
+- Ubuntu 24.04 loader：`a81da350b18ccfdd0b5112d1528a0f22a428f11b55417750320e073d8e1e969e`
+  （1,529,344 B）。
+
 ## [0.0.54] - 2026-12-28
 
 这一版修复 WPS Office 在无 DRM render node 的 Wayland 会话下登录页白屏、超时后变成

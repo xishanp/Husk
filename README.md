@@ -9,11 +9,11 @@
   <strong>无 root，也能接近原生效率 —— 让真实的 glibc Linux 用户态作为普通 Android 应用直接运行。</strong><br>
   不是模拟器、不是虚拟机、不是 PRoot，也无 <code>ptrace</code> 跟踪；路径接管全部在进程内完成。<br>
   <strong>内置会话级服务监督器</strong>：依赖编排、就绪 / 健康探针、自动重启与退避、日志轮转、优雅停机。<br>
-  现役 <strong>GNOME 46 / Ubuntu 24.04</strong>，KDE Plasma 6 灰度测试；天玑 Mali GPU 深度适配全网覆盖最广，驱动覆盖 arch v6–v14，v9–v13 已实机验证。
+  现役 <strong>GNOME 46 / Ubuntu 24.04</strong>，KDE Plasma 6 灰度测试；天玑 Mali GPU 深度适配全网覆盖最广，驱动覆盖 arch v6–v14，v9–v14 已获实机/用户反馈确认；v6/v7 Helio 尚未实测。
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.54" src="https://img.shields.io/badge/version-0.0.54-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.55" src="https://img.shields.io/badge/version-0.0.55-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -83,7 +83,7 @@ guest 绝对路径转换成应用私有目录里的真实路径，然后调用�
 PRoot 每次经过路径相关的 syscall 都要停下来改写；Husk 只在装载时改写一次 GOT。路径和 syscall
 越密集，这个差别越明显；大块顺序 I/O 主要由存储和内核决定，差距会消失。
 
-参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑 Mali GPU 深度适配全网覆盖最广：内置 universal PanVK，驱动覆盖 Mali arch v6–v14；Mali-G77 MC9（v9）、Mali-G610（天玑 8200 / v10）、Mali-G615（天玑 8300 系 / v11）、Mali-G720 MC12（v12 整档，含天玑 9300 / 9300+ / 9400E）与 Mali-G925 MC12（v13 整档，含天玑 9400 / 9500S）均已实机确认可正常进入 GNOME 桌面。当前没有成功实测样本的是 G710（v10）、G715（天玑 9200 / v11）与 v14；G710 只是尚未完成测试，不判定为跑不通。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
+参考环境是 Ubuntu 24.04、glibc 2.39。两条 GPU 链各有参考机：天玑 Mali-G77 MC9 / Android 13，高通 Adreno 825 / Android 16。天玑 Mali GPU 深度适配全网覆盖最广：内置 universal PanVK，驱动覆盖 Mali arch v6–v14；Mali-G77 MC9（v9）、Mali-G610（天玑 8200 / v10）、Mali-G615（天玑 8300 系 / v11）、Mali-G720 MC12（v12 整档，含天玑 9300 / 9300+ / 9400E）与 Mali-G925 MC12（v13 整档，含天玑 9400 / 9500S）均已实机确认可正常进入 GNOME 桌面；Mali-G710（天玑 9000S / v10）、Mali-G715（天玑 9200 / v11）与 Mali v14（天玑 9500 / v14）已获短视频平台用户反馈确认跑通，原始六台阶日志未归档。当前尚未实测的是 v6/v7 Helio。LinuxHub App 在权威 `arch >= 10` 时启用宿主线性 AHB 呈现，分辨率与帧率仍跟随设置页；高通、旧 v9 和远程编码器路径不变。具体机型、内核、页大小、逐档状态与证据入口写在 [`docs/STATUS.md`](docs/STATUS.md)、[`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/gpu-compat-matrix.md`](docs/gpu-compat-matrix.md)；这些是实测条件，不是产品绑定。
 
 ## 安装与启动
 
@@ -306,7 +306,7 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.54`（2026-12-28）。这一版修复 WPS Office 在无 DRM render node 的 Wayland 会话下登录页白屏、超时后报 `-1002` 的问题：WPS/CEF 在 XWayland 可用时补 `GDK_BACKEND=x11`，仅 CEF 子进程（`wpsoffice Run .../libjsapibrowser.so`、`promecefpluginhost`）把 `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` 隔离到 WPS 自带的 SwiftShader ICD；WPS 主进程、GNOME 桌面与其他应用继续走设备级 PanVK。此前 0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
+仓库当前版本为 `0.0.55`（2026-12-28）。这一版修复内置 Bun 运行时的应用（`bun`、`opencode` 等 `bun build --compile` 单文件）打不开的问题：对 Bun 二进制（ELF 头 512 KiB 内的 `BUN_1.` 符号版本串判定）给真实路径视图——`getcwd`/`readlink`/`realpath` 返回 rootfs 真实路径，exec 层把 HOME/XDG_*/TMPDIR 与 argv 中存在的 guest 绝对路径换成真实路径，让绕过 libc 的 raw syscall 与 libc 两条路看到同一个文件系统；其他程序不受影响。此前 0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
 
 **主线（GNOME，现役）—— 加载器四处修正**
 
@@ -320,13 +320,16 @@ docs/design/evidence/    每个结论对应的设备原始输出
   先取戳后读文件，取不到戳退回按次数节流。真机（`UKHMMB8PYTGECMNV`，`os.stat × 20000`）：
   缓存开 `p50=6.8µs / over1ms=0`，缓存关 `p50=35.7µs / over1ms=2`（总账 §117）。
 
-**天玑 GPU 状态（2026-12-14）**
+**天玑 GPU 状态（2026-12-28）**
 
 - 天玑 8200 / Mali-G610 / arch v10：用户实机确认“完美运行”。
 - 天玑 8300 系 / Mali-G615 / arch v11：已实机跑通。
 - V12 整档 / Mali-G720 MC12（天玑 9300 / 9300+ / 9400E）：用户侧确认整档可用；早期 139 / 白横线不再作为阻塞项。
 - V13 整档 / Mali-G925 MC12（天玑 9400 / 9500S）：用户侧确认整档可用；9500S PanProbe `41 pass / 0 fail`。
-- 当前没有成功实测样本的是 G710（v10）、G715（天玑 9200 / v11）与 v14；G710 只是尚未完成测试，不判定为跑不通。
+- 天玑 9000S / Mali-G710 / arch v10：短视频平台用户反馈已跑通；原始六台阶日志未归档。
+- 天玑 9200 / Mali-G715 / arch v11：短视频平台用户反馈已跑通；原始六台阶日志未归档。
+- 天玑 9500 / Mali v14 / arch v14：短视频平台用户反馈已跑通；原始六台阶日志未归档。
+- 当前尚未实测的是 v6/v7 Helio。
 - LinuxHub App 的本地 WD 呈现只在权威 `arch >= 10` 时复用远程呈现的宿主线性 AHB 环：`AHardwareBuffer_lock` 同步 cache，GLES3 直接按 stride 上传并由 `eglSwapBuffers` 产生显示 fence；GLES2 保留逐行打包兜底。桌面尺寸与 `desktopFps` 继续取设置页。
 
 **KDE 线（灰度测试）—— 26.04 + Plasma 6 推到「能出完整桌面」**
@@ -352,7 +355,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 22:04 桌面出画（证据 397）。KDE 灰度壳（`verse` 203）继续走自己的 `f029a47b…`——
 两条线本来就各自成代，不是同一个 loader。
 
-当前宿主壳随包 loader 为 `31593a03…`，1,529,344 B，与 Husk 0.0.54 发行包同一份。
+当前宿主壳随包 loader 为 `a81da350…`，1,529,344 B，与 Husk 0.0.55 发行包同一份。
 
 ### 上一版（`0.0.40`，2026-12-06）
 

@@ -1764,6 +1764,11 @@ pub unsafe fn publish_exe_guest() {
     let on = normalize(&joined[..jn], &mut out);
     if on > 0 && on < PATH_MAX {
         exe_publish(&out[..on]);
+        // Bun（含 `bun build --compile` 单文件应用）：本进程切到真实路径视图。
+        if execpolicy::bun_elf(&out[..on]) {
+            EXE_REAL_VIEW.store(true, Ordering::Release);
+            execpolicy::log_bun(&out[..on]);
+        }
     }
 }
 
@@ -10697,13 +10702,30 @@ unsafe fn own_exe_redirect(gp: &mut [u8; PATH_MAX]) -> Option<usize> {
     Some(n)
 }
 
-unsafe fn readlink_guestify(out: *mut CChar, n: Ssize) -> Ssize {
+unsafe fn readlink_guestify(out: *mut CChar, n: Ssize, cap: usize) -> Ssize {
     if n <= 0 {
         return n;
     }
     let _ = rootfd();
     let root = guest_root();
     let l = n as usize;
+    // Bun 真实路径视图：绝对链接目标换成 rootfs 真实路径（`/tmp` 这类 guest
+    // 绝对目标它随后会 raw open）；真实路径与共享存储/伪文件系统原样保留。
+    if real_view_on() {
+        let b = out as *mut u8;
+        if l > 0
+            && *b == b'/'
+            && !under_root(core::slice::from_raw_parts(b, l))
+            && !passthrough(core::slice::from_raw_parts(b, l))
+            && root.len() > 1
+            && l + root.len() <= cap
+        {
+            core::ptr::copy(b, b.add(root.len()), l);
+            core::ptr::copy_nonoverlapping(root.as_ptr(), b, root.len());
+            return (l + root.len()) as Ssize;
+        }
+        return n;
+    }
     if root.len() <= 1 || l < root.len() {
         return n;
     }
@@ -10765,6 +10787,11 @@ pub unsafe extern "C" fn readlinkat(
                             *__errno_location() = 22; // EINVAL, as readlink(2) says
                             return -1;
                         }
+                        let tn = if real_view_on() {
+                            real_view_prefix(&mut t, tn).unwrap_or(tn)
+                        } else {
+                            tn
+                        };
                         let l = tn.min(len);
                         core::ptr::copy_nonoverlapping(t.as_ptr(), out as *mut u8, l);
                         return l as Ssize;
@@ -10814,7 +10841,7 @@ pub unsafe extern "C" fn readlinkat(
                     out as usize,
                     len,
                 );
-                return readlink_guestify(out, r);
+                return readlink_guestify(out, r, len);
             }
             Err(e) => return set_errno(e) as Ssize,
         }
@@ -10832,7 +10859,7 @@ pub unsafe extern "C" fn readlinkat(
             out as usize,
             len,
         );
-        return ssize_or_errno(readlink_guestify(out, r));
+        return ssize_or_errno(readlink_guestify(out, r, len));
     }
     if let Some(sn) = v4l2_sys_host(&gp[..n], &mut sysbuf) {
         let r = syscall4(
@@ -10842,7 +10869,7 @@ pub unsafe extern "C" fn readlinkat(
             out as usize,
             len,
         );
-        return ssize_or_errno(readlink_guestify(out, r));
+        return ssize_or_errno(readlink_guestify(out, r, len));
     }
     if passthrough(&gp[..n]) {
         let r = syscall4(
@@ -10852,7 +10879,7 @@ pub unsafe extern "C" fn readlinkat(
             out as usize,
             len,
         );
-        return ssize_or_errno(readlink_guestify(out, r));
+        return ssize_or_errno(readlink_guestify(out, r, len));
     }
     if rfd < 0 {
         return set_errno(13) as Ssize;
@@ -10870,7 +10897,7 @@ pub unsafe extern "C" fn readlinkat(
         len,
     );
     rc::close(parent);
-    ssize_or_errno(readlink_guestify(out, r))
+    ssize_or_errno(readlink_guestify(out, r, len))
 }
 
 #[no_mangle]
@@ -11283,6 +11310,37 @@ static mut EXE_GUEST_LEN: usize = 0;
 /// 读的人只在偶数时读、读完再核一次。和下面的 `EXE_GUEST`/`EXE_GUEST_LEN`
 /// 一起构成一个"读多写少"的发布通道（写只发生在 execve）。
 static EXE_SEQ: AtomicUsize = AtomicUsize::new(0);
+/// 本进程是不是 Bun 运行时（`execpolicy::bun_elf` 在 boot 时判定）。
+///
+/// Bun 的 raw syscall 绕过 libc 翻译，所以它必须拿到「真实路径视图」：getcwd /
+/// readlink / realpath 返回 rootfs 真实路径，而不是 guest 路径。否则它用 libc
+/// 拿到的 guest 路径去 raw open，两边对不上（实测 `bun x.js` ENOENT）。
+static EXE_REAL_VIEW: AtomicBool = AtomicBool::new(false);
+
+/// 本进程是否要求真实路径视图（Bun）。
+unsafe fn real_view_on() -> bool {
+    EXE_REAL_VIEW.load(Ordering::Acquire)
+}
+
+/// 真实路径视图下，把一条绝对 guest 路径变成 rootfs 真实路径（就地）。
+///
+/// 已经是真实路径（`under_root`）、共享存储（`/sdcard`、`/storage/emulated/0`）
+/// 和伪文件系统（`/proc`、`/dev`、`/sys`）原样返回——它们在宿主内核里同名同义。
+unsafe fn real_view_prefix(buf: &mut [u8; PATH_MAX], n: usize) -> Option<usize> {
+    if n == 0 || buf[0] != b'/' {
+        return Some(n);
+    }
+    if under_root(&buf[..n]) || passthrough(&buf[..n]) {
+        return Some(n);
+    }
+    let root = guest_root();
+    if root.len() <= 1 || n + root.len() >= PATH_MAX {
+        return None;
+    }
+    buf.copy_within(0..n, root.len());
+    buf[..root.len()].copy_from_slice(root);
+    Some(root.len() + n)
+}
 
 // ---------------------------------------------------------------------------
 // statx: coreutils >= 9 and many modern binaries use statx() directly, which
@@ -11559,6 +11617,24 @@ pub unsafe extern "C" fn getcwd(buf: *mut CChar, size: CSizet) -> *mut CChar {
     let mut rl = (n as usize).min(PATH_MAX - 1);
     while rl > 0 && real[rl - 1] == 0 {
         rl -= 1;
+    }
+    // Bun 真实路径视图：内核 cwd 就是它要拿去 raw syscall 的名字，原样返回。
+    if real_view_on() {
+        if buf.is_null() {
+            let out = malloc(rl + 1);
+            if out.is_null() {
+                return set_errno_ptr(12, core::ptr::null_mut());
+            }
+            core::ptr::copy_nonoverlapping(real.as_ptr(), out, rl);
+            *out.add(rl) = 0;
+            return out as *mut CChar;
+        }
+        if size < rl + 1 {
+            return set_errno_ptr(34, core::ptr::null_mut());
+        }
+        core::ptr::copy_nonoverlapping(real.as_ptr(), buf as *mut u8, rl);
+        *(buf as *mut u8).add(rl) = 0;
+        return buf;
     }
     let mut guest = [0u8; PATH_MAX];
     let gl = match guest_path_from_real(&real[..rl], guest.as_mut_ptr(), PATH_MAX) {
@@ -12479,6 +12555,7 @@ impl ExecEnv {
     unsafe fn prepare(
         envp: *const *const CChar,
         static_target: bool,
+        bun_target: bool,
         guest_path: &[u8],
         cef_icd: Option<&'static [u8]>,
     ) -> ExecEnv {
@@ -12525,9 +12602,16 @@ impl ExecEnv {
         let mut sr_val: [Option<&'static [u8]>; STATIC_REAL.len()] = [None; STATIC_REAL.len()];
         let mut sr_n = 0usize;
         let root_real: &[u8] = core::slice::from_raw_parts(ROOT_REAL.as_ptr(), ROOT_REAL_LEN);
-        if static_target && has_source && !root_real.is_empty() {
+        if (static_target || bun_target) && has_source && !root_real.is_empty() {
             let mut k = 0usize;
             while k < STATIC_REAL.len() {
+                // Bun 的 PWD 留着不动：它自己用 getcwd()，而它 spawn 的 shell
+                // 会拿 PWD 当显示路径；prefixed PWD 会把 `/data/user/0/...`
+                // 这种宿主路径带进 opencode 的命令输出。
+                if bun_target && !static_target && STATIC_REAL[k] == b"PWD" {
+                    k += 1;
+                    continue;
+                }
                 if let Some(v) = env_lookup_list(source, STATIC_REAL[k]) {
                     let real_already =
                         v.len() > root_real.len() && v[..root_real.len()] == *root_real;
@@ -12544,7 +12628,7 @@ impl ExecEnv {
         // TLS 走的是它自己加载的 libssl/rustls-native-certs，本来就能找到证书。
         let mut ca_name: [Option<&'static [u8]>; STATIC_CA.len()] = [None; STATIC_CA.len()];
         let mut ca_n = 0usize;
-        if static_target
+        if (static_target || bun_target)
             && has_source
             && !root_real.is_empty()
             && ca_bundle_present(root_real, CA_FILE_SUFFIX)
@@ -13009,12 +13093,20 @@ pub unsafe extern "C" fn execve(
     if static_target {
         execpolicy::log_static(&gp[..n]);
     }
+    // Bun 运行时（含 `bun build --compile` 的单文件应用）：给它真实路径视图
+    // （见 execpolicy::bun_elf）。进程内的 getcwd/readlink/realpath 由
+    // publish_exe_guest 在 boot 时再判一次并置 EXE_REAL_VIEW。
+    let bun_target = if static_target {
+        false
+    } else {
+        execpolicy::bun_elf(&gp[..n])
+    };
     let cef_icd = if static_target {
         None
     } else {
         execpolicy::wps_cef_icd_override(&gp[..n], argv)
     };
-    let augmented_env = ExecEnv::prepare(envp, static_target, &gp[..n], cef_icd);
+    let augmented_env = ExecEnv::prepare(envp, static_target, bun_target, &gp[..n], cef_icd);
     let envp = augmented_env.as_ptr(envp);
     if n < PATH_MAX {
         exe_publish(&gp[..n]);
@@ -13024,6 +13116,13 @@ pub unsafe extern "C" fn execve(
     // 幂等：调用方自己给的参数永远优先。
     let augmented_argv = execpolicy::ensure_args(rfd, &gp[..n], argv, envp);
     let argv = augmented_argv.as_ptr(argv);
+    // Bun 真实路径视图：argv 里的 guest 绝对路径换成真实路径（见 bun_argv）。
+    let bun_argv = if bun_target {
+        execpolicy::bun_argv(argv)
+    } else {
+        execpolicy::ExecArgs::none()
+    };
+    let argv = bun_argv.as_ptr(argv);
     // The path exactly as this call named it (guest-absolute, NUL terminated).
     // A script's interpreter has to receive *this* string and not the resolved
     // target, because that is what the kernel hands over - and it is what makes
@@ -14576,6 +14675,14 @@ unsafe fn realpath_impl(path: *const CChar, out: *mut CChar, out_size: usize) ->
             None => return set_errno_ptr(36, core::ptr::null_mut()),
         };
     }
+    let gl = if real_view_on() {
+        match real_view_prefix(&mut guest, gl) {
+            Some(l) => l,
+            None => return set_errno_ptr(36, core::ptr::null_mut()),
+        }
+    } else {
+        gl
+    };
     if out.is_null() {
         let p = malloc(gl + 1) as *mut CChar;
         if p.is_null() {

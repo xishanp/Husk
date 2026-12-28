@@ -297,7 +297,7 @@ pub struct ExecArgs {
 }
 
 impl ExecArgs {
-    fn none() -> ExecArgs {
+    pub fn none() -> ExecArgs {
         ExecArgs {
             ptrs: core::ptr::null_mut(),
             strings: core::ptr::null_mut(),
@@ -881,6 +881,203 @@ pub unsafe fn static_elf(guest: &[u8]) -> bool {
 /// 命中静态 ELF 时留一条账，bisect 的时候最想知道的就是"这条有没有生效"。
 pub unsafe fn log_static(guest: &[u8]) {
     exec_log(&[b"static-elf", b"real-paths", guest]);
+}
+
+/// Bun 运行时（Zig 写的 JS 运行时；`bun build --compile` 的单文件应用也内嵌它）。
+///
+/// 为什么单独判定：Bun 是**动态** ELF（有 PT_INTERP，`static_elf` 不命中），
+/// 但大量文件/stat 调用由 Zig 直接发 raw syscall（内联 `svc #0`），绕过
+/// libc/GOT 拦截。它拿到的 guest 路径原样进内核 → `/tmp` ENOENT、`/` EACCES；
+/// 更糟的是它同时用 libc 的 getcwd/readlink（被我们翻译回 guest 路径）去拼
+/// 绝对路径再 raw open，两边视角对不上。实测 Bun 1.5.0 arm64：
+///   `bun --version` OK、`bun x.js` → "could not read the current directory"、
+///   `bun build --compile` → `could not open the root directory "/tmp": ENOENT`，
+///   strace `openat("/tmp") = -ENOENT`；对照 C 探针 libc open OK、内联 svc ENOENT。
+///
+/// 这里只做**判定**：命中后 `ExecEnv::prepare` 给它真实路径的 HOME/XDG/TMPDIR，
+/// 且 path-shim 的 getcwd/readlink/realpath 对这个进程返回真实路径
+/// （`EXE_REAL_VIEW`，见 lib.rs）。这样它看到的每个路径都真的存在，raw
+/// syscall 与 libc 两条路一致，零运行时开销，不碰其他程序。
+///
+/// 判定依据：ELF64 小端 + 头 512 KiB 内出现 Bun 的符号版本串 `BUN_1.`
+/// （bun 自身与 `bun build --compile` 产物都在 dynstr 里带它）。fail-open。
+pub unsafe fn bun_elf(guest: &[u8]) -> bool {
+    if guest.is_empty() || guest.len() + 1 >= PATH_MAX {
+        return false;
+    }
+    let mut pz = [0u8; PATH_MAX];
+    pz[..guest.len()].copy_from_slice(guest);
+    pz[guest.len()] = 0;
+    let mut gp = [0u8; PATH_MAX];
+    let n = match crate::abs_guest_raw(pz.as_ptr() as *const CChar, &mut gp) {
+        Some(n) => n,
+        None => return false,
+    };
+    let mut real = [0u8; PATH_MAX];
+    let rn = match crate::mnt_real_path(&gp[..n], &mut real) {
+        Some(rn) => rn,
+        None => return false,
+    };
+    real[rn] = 0;
+    let fd = crate::syscall4(
+        crate::SYS_OPENAT,
+        crate::AT_FDCWD as usize,
+        real.as_ptr() as usize,
+        0o2000000, // O_RDONLY|O_CLOEXEC
+        0,
+    );
+    if fd < 0 {
+        return false;
+    }
+    let mut h = [0u8; 64];
+    let got = crate::syscall4(
+        crate::SYS_PREAD64,
+        fd as usize,
+        h.as_mut_ptr() as usize,
+        64,
+        0,
+    );
+    if got != 64 || h[0..4] != *b"\x7fELF" || h[4] != 2 || h[5] != 1 {
+        crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
+        return false;
+    }
+    const PAT: &[u8] = b"BUN_1.";
+    const SCAN_MAX: u64 = 512 * 1024;
+    let mut buf = [0u8; 4096];
+    let mut carry = 0usize;
+    let mut off = 0u64;
+    let mut hit = false;
+    while off < SCAN_MAX {
+        let want = buf.len() - carry;
+        let r = crate::syscall4(
+            crate::SYS_PREAD64,
+            fd as usize,
+            buf[carry..].as_mut_ptr() as usize,
+            want,
+            off as usize,
+        );
+        if r <= 0 {
+            break;
+        }
+        let filled = carry + r as usize;
+        let mut i = 0usize;
+        while i + PAT.len() <= filled {
+            if &buf[i..i + PAT.len()] == PAT {
+                hit = true;
+                break;
+            }
+            i += 1;
+        }
+        if hit {
+            break;
+        }
+        off += r as u64;
+        let keep = core::cmp::min(filled, PAT.len() - 1);
+        if keep == 0 {
+            break;
+        }
+        let start = filled - keep;
+        buf.copy_within(start..filled, 0);
+        carry = keep;
+    }
+    crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
+    hit
+}
+
+/// 命中 Bun 单文件应用时留一条账，bisect 用。
+pub unsafe fn log_bun(guest: &[u8]) {
+    exec_log(&[b"bun", b"real-paths", guest]);
+}
+
+/// Bun argv 里这一项要不要按 guest 路径处理：以 `/` 开头、不在 rootfs 内、
+/// 不是共享存储/伪文件系统，且它本身或它的父目录在 guest 里存在。
+/// 父目录存在这一条是为了 `--outfile /tmp/新文件` 这种「文件还没建」的路径。
+unsafe fn bun_arg_is_guest_path(a: &[u8]) -> bool {
+    if a.len() <= 1
+        || a[0] != b'/'
+        || crate::under_root(a)
+        || crate::passthrough(a)
+        || a.len() + crate::guest_root().len() >= PATH_MAX
+    {
+        return false;
+    }
+    if path_exists(a) {
+        return true;
+    }
+    let mut d = a.len();
+    while d > 1 && a[d - 1] != b'/' {
+        d -= 1;
+    }
+    if d > 1 {
+        return path_exists(&a[..d - 1]);
+    }
+    false
+}
+
+/// Bun 真实路径视图的 argv 部分：argv 里**按 guest 语义真实存在的绝对路径**
+/// 换成 rootfs 真实路径。
+///
+/// Bun 打开脚本/输出目录用 raw syscall，命令行上传进来的 `/home/qwer/x.js`、
+/// `--outfile /tmp/app` 不换就会 ENOENT。只改“以 `/` 开头且 guest 里确实存在”
+/// 的参数（`path_exists` + 非共享存储/非伪文件系统），URL、正则、开关不动。
+pub unsafe fn bun_argv(argv: *const *const CChar) -> ExecArgs {
+    let Some(n) = argv_len(argv) else {
+        return ExecArgs::none();
+    };
+    if n == 0 {
+        return ExecArgs::none();
+    }
+    let root = crate::guest_root();
+    if root.len() <= 1 {
+        return ExecArgs::none();
+    }
+    let mut strings_len = 0usize;
+    let mut i = 1usize;
+    while i < n {
+        let a = cstr(*argv.add(i));
+        if bun_arg_is_guest_path(a) {
+            strings_len += root.len() + a.len() + 1;
+        }
+        i += 1;
+    }
+    if strings_len == 0 {
+        return ExecArgs::none();
+    }
+    let Some(ptr_bytes) = n
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(core::mem::size_of::<*const CChar>()))
+    else {
+        return ExecArgs::none();
+    };
+    let ptrs = malloc(ptr_bytes) as *mut *const CChar;
+    if ptrs.is_null() {
+        return ExecArgs::none();
+    }
+    let strings = malloc(strings_len);
+    if strings.is_null() {
+        free(ptrs as *mut u8);
+        return ExecArgs::none();
+    }
+    *ptrs.add(0) = *argv.add(0);
+    let mut si = 0usize;
+    i = 1;
+    while i < n {
+        let a = cstr(*argv.add(i));
+        if bun_arg_is_guest_path(a) {
+            let dst = strings.add(si);
+            core::ptr::copy_nonoverlapping(root.as_ptr(), dst, root.len());
+            core::ptr::copy_nonoverlapping(a.as_ptr(), dst.add(root.len()), a.len());
+            si += root.len() + a.len();
+            *strings.add(si) = 0;
+            si += 1;
+            *ptrs.add(i) = dst as *const CChar;
+        } else {
+            *ptrs.add(i) = *argv.add(i);
+        }
+        i += 1;
+    }
+    *ptrs.add(n) = core::ptr::null();
+    ExecArgs { ptrs, strings }
 }
 
 /// `guest_path` 的同级目录里有没有 `name`（`name` 可以带 `/`，如 `resources/app.asar`）。
