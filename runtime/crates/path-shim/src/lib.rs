@@ -1895,6 +1895,21 @@ unsafe fn rootfd() -> CInt {
     ROOTFD
 }
 
+/// Guest root 是否已经初始化 —— **不做** 每次的 fstat 存活校验。
+///
+/// `rootfd()` 每次都会 fstat(ROOTFD) 确认 fd 还活着且确实是 rootfs（§26：
+/// 这个校验不能按次数节流，否则 `close_range` 之后 `/usr/bin/bash` 直接
+/// ENOENT）。但缓存命中的路径解析（父目录 fd 快路 / passthrough）根本用不到
+/// ROOTFD，那条 fstat 就成了纯记账。热路径先问 `rootfd_ready()`，真正要把 fd
+/// 交给内核之前再调 `rootfd()` 做存活校验（必要时重开）。
+#[inline]
+unsafe fn rootfd_ready() -> CInt {
+    if ROOT_STATE.load(Ordering::Acquire) == 2 {
+        return ROOTFD;
+    }
+    rootfd()
+}
+
 unsafe fn guest_root() -> &'static [u8] {
     if ROOT_REAL_LEN > 0 {
         core::slice::from_raw_parts(ROOT_REAL.as_ptr(), ROOT_REAL_LEN)
@@ -2609,6 +2624,15 @@ unsafe fn mnt_open_at_real(real: &[u8; PATH_MAX], flags: CInt, mode: CInt) -> CI
 }
 
 unsafe fn mnt_open_table(flags: CInt, mode: CInt) -> CInt {
+    if let Some(p) = mnt_table_real_cached() {
+        return ret_or_errno(syscall4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            p.as_ptr() as usize,
+            flags as usize,
+            mode as usize,
+        ));
+    }
     let mut real = [0u8; PATH_MAX];
     if mnt_table_real(MNT_FILE, &mut real).is_none() {
         return -1;
@@ -2823,13 +2847,66 @@ static MNT_STAMP_SEC: AtomicI64 = AtomicI64::new(0);
 static MNT_STAMP_NSEC: AtomicI64 = AtomicI64::new(0);
 static MNT_STAMP_SIZE: AtomicI64 = AtomicI64::new(0);
 
+// 挂载表文件的宿主真实路径只解析一次。
+//
+// 之前 mnt_stamp_stat() 每一步都调 mnt_table_real() → abs_guest_raw +
+// rc::resolve_parent_follow：把 `/run/husk/mounts` 逐段 readlinkat/openat/close
+// 重新解析一遍，再 statx。表里只要有条目（MNT_STAMP_OK==1），**每一条路径**
+// 都要白付这一整轮（RMX3357 实测：2000 次 stat 从 3.9 µs/op 涨到 12.4 µs/op，
+// 多出约 4 条 readlinkat、2 条 openat、3 条 close、1 条 statx）。
+// 缓存的是路径字符串而不是 fd：mnt_save_atomic() 用 rename 换掉表文件，旧
+// inode 的 fd 会过期，而同一个路径名永远指向新表。
+static MNT_REAL_LOCK: AtomicBool = AtomicBool::new(false);
+static MNT_REAL_LEN: AtomicUsize = AtomicUsize::new(0);
+static mut MNT_REAL_BUF: [u8; PATH_MAX] = [0; PATH_MAX];
+
+/// 解析并缓存 MNT_FILE 的真实宿主路径（含结尾 NUL，长度不含它）。
+/// 正在被别的线程计算时返回 None —— 调用方走老路，不在热路径上自旋。
+unsafe fn mnt_table_real_cached() -> Option<&'static [u8]> {
+    let len = MNT_REAL_LEN.load(Ordering::Acquire);
+    if len > 0 {
+        return Some(core::slice::from_raw_parts(MNT_REAL_BUF.as_ptr(), len));
+    }
+    if MNT_REAL_LOCK
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let mut real = [0u8; PATH_MAX];
+    if let Some(rn) = mnt_table_real(MNT_FILE, &mut real) {
+        if rn > 0 && rn + 1 < PATH_MAX {
+            MNT_REAL_BUF[..rn].copy_from_slice(&real[..rn]);
+            MNT_REAL_BUF[rn] = 0;
+            MNT_REAL_LEN.store(rn, Ordering::Release);
+        }
+    }
+    MNT_REAL_LOCK.store(false, Ordering::Release);
+    let len = MNT_REAL_LEN.load(Ordering::Acquire);
+    if len > 0 {
+        Some(core::slice::from_raw_parts(MNT_REAL_BUF.as_ptr(), len))
+    } else {
+        None
+    }
+}
+
 // `struct statx` 是内核稳定 ABI（不是 libc 的 `struct stat`）：
 // size 在 0x28，mtime.tv_sec 在 0x70，mtime.tv_nsec 在 0x78。
 unsafe fn mnt_stamp_stat(out: &mut [i64; 3]) -> bool {
-    let mut real = [0u8; PATH_MAX];
-    if mnt_table_real(MNT_FILE, &mut real).is_none() {
-        return false;
-    }
+    let cached = mnt_table_real_cached();
+    let mut fallback = [0u8; PATH_MAX];
+    let real: &[u8] = match cached {
+        Some(p) => p,
+        None => {
+            let rn = match mnt_table_real(MNT_FILE, &mut fallback) {
+                Some(v) => v,
+                None => return false,
+            };
+            &fallback[..rn]
+        }
+    };
+    // 两条路径都在 buf[len] 处留了 NUL（缓存 buffer 存的那一个），
+    // 所以直接当 C 字符串用。
     let mut buf = [0u8; 256];
     // STATX_MTIME(0x40) | STATX_SIZE(0x200)。裸系统调用：不经过任何钩子，
     // 也不写 errno（这里成功失败都不能污染调用者的 errno）。
@@ -2871,6 +2948,51 @@ unsafe fn mnt_stamp_changed() -> bool {
     st[0] != MNT_STAMP_SEC.load(Ordering::Relaxed)
         || st[1] != MNT_STAMP_NSEC.load(Ordering::Relaxed)
         || st[2] != MNT_STAMP_SIZE.load(Ordering::Relaxed)
+}
+
+// 戳（statx）每 N 次 mnt_ensure 才比一次。
+//
+// 每次都比的话，缓存命中的 stat 也还是 2 条内核调用（newfstatat + statx），
+// 压不到 §6 要的「1 条」。代价：别的进程 mount/umount 之后，本进程最多再过
+// N 次路径解析才看见（本进程自己的 mount/umount 直接改内存里的表并写盘，
+// 不依赖这次比戳）。默认 32，`NR_MNT_STAMP_EVERY=1` 可退回每次都查做 A/B。
+static MNT_STAMP_TICK: AtomicU32 = AtomicU32::new(0);
+static MNT_STAMP_EVERY: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn mnt_stamp_every() -> u32 {
+    match MNT_STAMP_EVERY.load(Ordering::Relaxed) {
+        0 => {
+            let mut v = 32u32;
+            if let Some(b) = env_lookup(b"NR_MNT_STAMP_EVERY") {
+                let mut acc = 0u32;
+                let mut ok = !b.is_empty();
+                for c in b {
+                    if !c.is_ascii_digit() {
+                        ok = false;
+                        break;
+                    }
+                    acc = acc.saturating_mul(10).saturating_add((c - b'0') as u32);
+                }
+                if ok && acc > 0 {
+                    v = acc;
+                }
+            }
+            MNT_STAMP_EVERY.store(v, Ordering::Relaxed);
+            v
+        }
+        v => v,
+    }
+}
+
+unsafe fn mnt_stamp_due() -> bool {
+    let every = mnt_stamp_every();
+    if every <= 1 {
+        return true;
+    }
+    let n = MNT_STAMP_TICK
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    n % every == 0
 }
 
 unsafe fn mnt_every() -> u32 {
@@ -3044,6 +3166,9 @@ unsafe fn mnt_ensure() {
             return;
         }
         if MNT_STAMP_OK.load(Ordering::Acquire) == 1 {
+            if !mnt_stamp_due() {
+                return;
+            }
             if !mnt_stamp_changed() {
                 return;
             }
@@ -5678,6 +5803,12 @@ unsafe fn virt_temp_ro(n: usize) -> Option<CInt> {
 
 /// Serve a file the namespace owns but the kernel cannot give us.
 unsafe fn virt_open(p: &[u8], flags: CInt) -> Option<CInt> {
+    // 合成文件只在 /proc、/sys 两棵树里（见 virt_synth）。绝大多数路径是普通
+    // 文件：先做前缀判断，省掉每次 stat/open 都去拿 virt_lock（一次 gettid +
+    // 原子操作）——这是 stat 热路径上第二条 gettid 的来源。
+    if !(p == b"/proc" || p.starts_with(b"/proc/") || p == b"/sys" || p.starts_with(b"/sys/")) {
+        return None;
+    }
     if !virt_lock() {
         return Some(set_errno(11)); // EAGAIN: re-entered from this thread
     }
@@ -6201,7 +6332,7 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
             dbgn(&[], dirfd as i64);
             dbg(&[b"  name=", bytes(path), b"\n"]);
         }
-        let rfd = rootfd();
+        let rfd = rootfd_ready();
         let mut gp = [0u8; PATH_MAX];
         match resolve_dirfd_rel(dirfd, bytes(path), &mut gp) {
             Ok(DirfdRel::Guest(n)) => {
@@ -6240,8 +6371,24 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
                 if flags & O_WRITEISH != 0 && ro_gp(&gp[..n]) {
                     return set_errno(30);
                 }
+                // 单组件相对路径直连（dirfd 已经过 resolve_dirfd_rel 验明是
+                // guest 树内目录）；再做父目录 fd 缓存快路。
+                if let Some(r) = open_single_rel(dirfd, bytes(path), flags, mode) {
+                    return r;
+                }
+                if let Some(r) = open_via_parent_cache(&gp[..n], flags, mode) {
+                    return r;
+                }
+                // 快路都没命中才真正要 rootfd（存活校验/必要时重开）。
+                let rfd = rootfd();
+                if rfd < 0 {
+                    return set_errno(13);
+                }
                 return match rc::resolve_open(rfd, &gp[..n], flags, mode) {
-                    Ok(fd) => fd,
+                    Ok(fd) => {
+                        open_cache_fill(rfd, &gp[..n]);
+                        fd
+                    }
                     Err(e) => set_errno(e),
                 };
             }
@@ -6257,11 +6404,11 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
             Err(e) => return set_errno(e),
         }
     }
-    if rootfd() < 0 {
+    if rootfd_ready() < 0 {
         return set_errno(13);
     }
     if dirfd == AT_FDCWD || absolute {
-        let rfd = rootfd();
+        let rfd = rootfd_ready();
         if rfd >= 0 {
             let mut gp = [0u8; PATH_MAX];
             let mut n = match abs_guest(path, &mut gp) {
@@ -6379,12 +6526,24 @@ unsafe fn openat_inner(dirfd: CInt, path: *const CChar, flags: CInt, mode: CInt)
                     mode as usize,
                 ));
             }
+            // 父目录 fd 缓存快路：命中时只剩一条 openat（不是逐段解析）。
+            if let Some(r) = open_via_parent_cache(&gp[..n], flags, mode) {
+                return r;
+            }
             if verbose_on() {
                 dbg(&[b"OPEN ", &gp[..n], b" f="]);
                 dbgn(&[], flags as i64);
             }
+            // 快路没命中才真正要 rootfd：先校验存活（必要时重开）。
+            let rfd = rootfd();
+            if rfd < 0 {
+                return set_errno(13);
+            }
             return match rc::resolve_open(rfd, &gp[..n], flags, mode) {
-                Ok(fd) => fd,
+                Ok(fd) => {
+                    open_cache_fill(rfd, &gp[..n]);
+                    fd
+                }
                 Err(e) => {
                     dbg(&[b"nrshim open ", &gp[..n], b" err "]);
                     dbgn(&[], e as i64);
@@ -6692,7 +6851,7 @@ unsafe fn stat_like(path: *const CChar, st: *mut u8, flags: CInt) -> CInt {
 /// 返回 `Some(r)` = 这次已经给出答案（0 或 -1/errno），`None` = 调用方必须走
 /// 完整解析。最后一段是软链时只能用完整解析证明 `stat` 的答案，所以那条路返回
 /// `None`（软链作最终段在 stat 里很少见，走慢一次不影响大局）。
-unsafe fn stat_via_parent_cache(rfd: CInt, gp: &[u8], st: *mut u8, nofollow: bool) -> Option<CInt> {
+unsafe fn stat_via_parent_cache(gp: &[u8], st: *mut u8, nofollow: bool) -> Option<CInt> {
     let n = gp.len();
     if n <= 1 || !cache_on(CACHE_BIT_PFD) {
         return None;
@@ -6709,6 +6868,10 @@ unsafe fn stat_via_parent_cache(rfd: CInt, gp: &[u8], st: *mut u8, nofollow: boo
         return None;
     }
     let dirlen = if cut <= 1 { 1 } else { cut - 1 };
+    // 键放不进 PFDC 时整条缓存都不可用；提前退出，避免下面 dup 出的 fd 没人收。
+    if dirlen >= PFDC_KEY_MAX {
+        return None;
+    }
     let mut nm = [0u8; 256];
     nm[..namelen].copy_from_slice(&gp[cut..n]);
     let nf = AT_SYMLINK_NOFOLLOW as usize;
@@ -6738,6 +6901,11 @@ unsafe fn stat_via_parent_cache(rfd: CInt, gp: &[u8], st: *mut u8, nofollow: boo
     }
 
     // 未命中：解析父目录（不跟最终段），成功就顺手把 fd 记进缓存。
+    // 只有走到这里才真正要 rootfd：先做一次存活校验（必要时重开）。
+    let rfd = rootfd();
+    if rfd < 0 {
+        return None;
+    }
     let mut name = [0u8; 256];
     let pfd = match rc::resolve_parent(rfd, gp, &mut name) {
         Ok(fd) => fd,
@@ -6768,11 +6936,149 @@ unsafe fn stat_via_parent_cache(rfd: CInt, gp: &[u8], st: *mut u8, nofollow: boo
     answer
 }
 
+/// `open` 这一支能走快路的前提：不是创建/不改 inode 元数据的那类 open。
+///
+/// O_CREAT(0o100) 会创建文件（父目录可能已经过期、还要走 mode 加宽和
+/// fchmod 恢复）；O_TMPFILE(0o20000000|O_DIRECTORY) 是无名 inode；
+/// O_PATH 在最终段是软链时有特殊语义（resolve_open 会把它判成 ELOOP）。
+/// 这三类都留给完整解析，先把最热的「打开已有文件」压成一条 openat。
+const O_OPEN_CREATE: CInt = 0o100;
+const O_OPEN_TMPFILE: CInt = 0o20000000;
+
+#[inline]
+unsafe fn open_fast_ok(flags: CInt) -> bool {
+    fastpath_on()
+        && cache_on(CACHE_BIT_PFD)
+        && flags & (O_OPEN_CREATE | O_OPEN_TMPFILE | O_PATH) == 0
+}
+
+/// 把 guest 绝对路径拆成「文本父目录 + 最后一段名字」。返回 `(dirlen, namelen)`
+/// 用切片长度表达，失败返回 None（路径是 `/`、以 `/` 结尾、名字过长）。
+#[inline]
+fn split_last_component(gp: &[u8]) -> Option<(usize, usize)> {
+    let n = gp.len();
+    if n <= 1 || n >= PATH_MAX {
+        return None;
+    }
+    let mut cut = n;
+    while cut > 0 && gp[cut - 1] != b'/' {
+        cut -= 1;
+    }
+    if cut == 0 || cut >= n {
+        return None;
+    }
+    let namelen = n - cut;
+    if namelen >= 255 {
+        return None;
+    }
+    let dirlen = if cut <= 1 { 1 } else { cut - 1 };
+    Some((dirlen, namelen))
+}
+
+/// `open` 的父目录 fd 缓存快路（本轮最大的那块）。
+///
+/// 0.0.55 里 `open()` 仍走 `rc::resolve_open` 逐段解析：每次 open 都要对路径
+/// 上每一段做 readlinkat + openat + close。跟 stat 的父目录缓存同一套：
+/// 键 = 文本父目录，值 = `rc::resolve_parent` 解析出的真实目录 fd（只在
+/// FDC_GEN 未变、即本进程没做过结构改动时有效）。
+///
+/// 命中时直接 `openat(pfd, name, flags | O_NOFOLLOW, mode)`：
+///   * 成功 = 最终段不是软链（是软链的话内核给 ELOOP），与完整解析等价；
+///   * 任何失败（含 ELOOP）都返回 None 回落完整解析，由它按 guest 根语义
+///     跟链接 / 报 errno —— 软链逃逸面完全不经过这条快路。
+///   * 只接管非创建分支（见 `open_fast_ok`）；O_CREAT 仍走老路。
+unsafe fn open_via_parent_cache(gp: &[u8], flags: CInt, mode: CInt) -> Option<CInt> {
+    if !open_fast_ok(flags) {
+        return None;
+    }
+    let (dirlen, namelen) = split_last_component(gp)?;
+    let mut nm = [0u8; 256];
+    nm[..namelen].copy_from_slice(&gp[gp.len() - namelen..]);
+    let cached = match pdc_get(&gp[..dirlen]) {
+        Some(fd) => Some(fd),
+        None => pfd_get(&gp[..dirlen]),
+    };
+    let pfd = cached?;
+    let r = syscall4(
+        SYS_OPENAT,
+        pfd as usize,
+        nm.as_ptr() as usize,
+        (flags | O_NOFOLLOW) as usize,
+        mode as usize,
+    );
+    if r >= 0 {
+        Some(r as CInt)
+    } else {
+        None
+    }
+}
+
+/// 单组件相对路径的 `openat(dirfd, name)` 直连（同 `stat_single_rel`）。
+///
+/// 调用点已用 `resolve_dirfd_rel` 确认 dirfd 是 guest 树内目录；`rel` 只有一个
+/// 组件（不含 `/`、不是 `.`/`..`），没有中间软链可跟。内核带 O_NOFOLLOW 打：
+/// 成功即答案；最终段是软链得 ELOOP → 返回 None 回落完整解析（按 guest 根
+/// 语义跟链）。非创建分支才走。
+unsafe fn open_single_rel(dirfd: CInt, rel: &[u8], flags: CInt, mode: CInt) -> Option<CInt> {
+    if !open_fast_ok(flags) || dirfd < 0 {
+        return None;
+    }
+    if rel.is_empty() || rel.len() >= 255 || rel == b"." || rel == b".." || rel.contains(&b'/') {
+        return None;
+    }
+    let r = syscall4(
+        SYS_OPENAT,
+        dirfd as usize,
+        rel.as_ptr() as usize,
+        (flags | O_NOFOLLOW) as usize,
+        mode as usize,
+    );
+    if r >= 0 {
+        Some(r as CInt)
+    } else {
+        None
+    }
+}
+
+/// 完整解析成功之后，把「文本父目录 → 目录 fd」记下来，下一次同目录的 open
+/// 就只剩一条 openat。只在未命中时多走一遍 `resolve_parent`（冷路径）。
+///
+/// 注意键始终是「文本父目录」，值是 `rc::resolve_parent`（不跟最终段）：
+/// 最终段是软链时这个键/value 依然正确 —— 下次快路的 openat 会得到 ELOOP，
+/// 再回落完整解析，绝不会拿链接目标的目录去顶原名。
+unsafe fn open_cache_fill(rfd: CInt, gp: &[u8]) {
+    if rfd < 0 || !fastpath_on() || !cache_on(CACHE_BIT_PFD) {
+        return;
+    }
+    let (dirlen, _) = match split_last_component(gp) {
+        Some(v) => v,
+        None => return,
+    };
+    if dirlen >= PFDC_KEY_MAX {
+        return;
+    }
+    if pdc_get(&gp[..dirlen]).is_some() || pfd_get(&gp[..dirlen]).is_some() {
+        return;
+    }
+    let mut name = [0u8; 256];
+    let pfd = match rc::resolve_parent(rfd, gp, &mut name) {
+        Ok(fd) => fd,
+        Err(_) => return,
+    };
+    let keep = syscall4(SYS_FCNTL, pfd as usize, F_DUPFD_CLOEXEC, 0, 0);
+    if keep >= 0 {
+        pfd_put(&gp[..dirlen], keep as CInt);
+        pdc_set(&gp[..dirlen], keep as CInt);
+    }
+    syscall4(SYS_CLOSE, pfd as usize, 0, 0, 0);
+}
+
 unsafe fn stat_like_inner(path: *const CChar, st: *mut u8, flags: CInt) -> CInt {
     if path.is_null() {
         return set_errno(14);
     }
-    let rfd = rootfd();
+    // 不在这里做 rootfd 的存活 fstat：缓存命中时整条路都不碰 ROOTFD。
+    let rfd = rootfd_ready();
     if rfd >= 0 {
         let mut gp = [0u8; PATH_MAX];
         let mut n = match abs_guest(path, &mut gp) {
@@ -6883,8 +7189,13 @@ unsafe fn stat_like_inner(path: *const CChar, st: *mut u8, flags: CInt) -> CInt 
         //     真是软链才退回完整解析（跟链）。缓存键始终是「文本父目录」，值是
         //     `rc::resolve_parent` 解析到的**父目录** fd（不跟最终段），所以不会把
         //     链接目标的 fd 写成「/usr/bin」这个键（2026-12-05 soffice 那条 bug）。
-        if let Some(r) = stat_via_parent_cache(rfd, &gp[..n], st, nofollow) {
+        if let Some(r) = stat_via_parent_cache(&gp[..n], st, nofollow) {
             return r;
+        }
+        // 只有慢路径才真正使用 rootfd：先校验存活（必要时重开），再交给内核。
+        let rfd = rootfd();
+        if rfd < 0 {
+            return set_errno(13);
         }
         return match rc::resolve_fstat(rfd, &gp[..n], st, flags) {
             Ok(()) => {
@@ -6999,7 +7310,7 @@ pub unsafe extern "C" fn fstatat(
     if dirfd == AT_FDCWD || (!path.is_null() && *path == b'/' as CChar) {
         return stat_like(path, st, flags);
     }
-    let rfd = rootfd();
+    let rfd = rootfd_ready();
     let mut gp = [0u8; PATH_MAX];
     match resolve_dirfd_rel(dirfd, bytes(path), &mut gp) {
         Ok(DirfdRel::Guest(n)) => {
@@ -7027,6 +7338,11 @@ pub unsafe extern "C" fn fstatat(
             }
             if let Some(r) = stat_single_rel(dirfd, bytes(path), &gp[..n], st, flags) {
                 return r;
+            }
+            // 只有慢路径才真正需要 rootfd：先验活（必要时重开）。
+            let rfd = rootfd();
+            if rfd < 0 {
+                return set_errno(13);
             }
             return match rc::resolve_fstat(rfd, &gp[..n], st, flags) {
                 Ok(()) => {
@@ -7335,7 +7651,7 @@ where
         return set_errno(14);
     }
     let mut gp = [0u8; PATH_MAX];
-    let rfd = rootfd();
+    let rfd = rootfd_ready();
     let n = if dirfd != AT_FDCWD && *path != b'/' as CChar {
         match resolve_dirfd_rel(dirfd, bytes(path), &mut gp) {
             Ok(DirfdRel::Guest(n)) => {
@@ -7371,6 +7687,10 @@ where
         dbg(&[b"PATHOP guest=", &gp[..n], b"\n"]);
     }
     let (fd, p): (CInt, *const CChar) = if !passthrough(&gp[..n]) {
+        let rfd = rootfd();
+        if rfd < 0 {
+            return set_errno(13);
+        }
         let mut name = [0u8; 256];
         let parent = if follow {
             rc::resolve_parent_follow(rfd, &gp[..n], &mut name)
@@ -8928,11 +9248,22 @@ static OWN_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The fiction is part of the fake root, and can be switched off on its own
 /// (NR_OWNERS=0) so a regression can be attributed to it and not to a rebuild.
+///
+/// 每次 stat/open 都会问一次这里；原先每次都扫一遍 environ（几十个字符串）。
+/// 两个开关都只取决于进程启动时的环境（fake_root_on 自己也是首次算完就缓存），
+/// 所以结果算一次就存起来。
+static OWNERS_ON_STATE: AtomicU8 = AtomicU8::new(0); // 0=unknown 1=on 2=off
+
 unsafe fn owners_on() -> bool {
-    if !fake_root_on() {
-        return false;
+    match OWNERS_ON_STATE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
     }
-    !matches!(env_lookup(b"NR_OWNERS"), Some(v) if v == b"0" || v == b"off")
+    let on =
+        fake_root_on() && !matches!(env_lookup(b"NR_OWNERS"), Some(v) if v == b"0" || v == b"off");
+    OWNERS_ON_STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+    on
 }
 
 unsafe fn own_lock() {
@@ -10806,11 +11137,15 @@ pub unsafe extern "C" fn readlinkat(
         dbgn(&[], dirfd as i64);
         dbg(&[b" p=", bytes(path), b"\n"]);
     }
-    let rfd = rootfd();
+    let rfd = rootfd_ready();
     let mut gp = [0u8; PATH_MAX];
     if dirfd != AT_FDCWD && !absolute {
         match resolve_dirfd_rel(dirfd, bytes(path), &mut gp) {
             Ok(DirfdRel::Guest(n)) => {
+                if rfd < 0 {
+                    return set_errno(13) as Ssize;
+                }
+                let rfd = rootfd();
                 if rfd < 0 {
                     return set_errno(13) as Ssize;
                 }
@@ -10884,6 +11219,10 @@ pub unsafe extern "C" fn readlinkat(
     if rfd < 0 {
         return set_errno(13) as Ssize;
     }
+    let rfd = rootfd();
+    if rfd < 0 {
+        return set_errno(13) as Ssize;
+    }
     let mut name = [0u8; 256];
     let parent = match rc::resolve_parent(rfd, &gp[..n], &mut name) {
         Ok(fd) => fd,
@@ -10914,8 +11253,12 @@ pub unsafe extern "C" fn readlink(path: *const CChar, out: *mut CChar, len: CSiz
 /// daemon into ENOENT/EACCES on every later absolute path.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: CInt) -> CInt {
-    let rfd = rootfd();
-    if fd >= 0 && fd == rfd {
+    // 这里只是拿 fd 号跟 ROOTFD 比一下（防 guest 把根 fd 关掉）。不需要
+    // 每次 close 都 fstat 验活——那等于给每个 close 白加一条 syscall。只有
+    // 号真的撞上 ROOTFD 时再确认一次存活（正常把 ROOTFD 放在 >=1024，几乎
+    // 不会命中），避免 raw close_range 之后 guest 新 fd 复用这个号被误吞。
+    let rfd = rootfd_ready();
+    if fd >= 0 && fd == rfd && rootfd() == fd {
         dbg(&[b"close preserved rootfd\n"]);
         return 0;
     }
@@ -11970,9 +12313,14 @@ where
             }
         }
     }
-    let rfd = rootfd();
+    let rfd = rootfd_ready();
     let mut raw = [0u8; PATH_MAX];
     if !passthrough(&gp[..n]) {
+        if rfd < 0 {
+            *__errno_location() = 13;
+            return -1;
+        }
+        let rfd = rootfd();
         if rfd < 0 {
             *__errno_location() = 13;
             return -1;
@@ -22551,6 +22899,14 @@ unsafe fn ident_prune(dir: *const u8, me: CInt) {
 /// is a no-op: the interrupted frame observes the latest `FAKE_ID` and publishes
 /// it before releasing the lock.
 unsafe fn ident_sync() {
+    // 无锁快路径：绝大多数路径调用期间身份没变，IDENT_PUB 已经等于 FAKE_ID。
+    // 之前这里每次都先发 SYS_GETTID 再检查，等于每条 stat/open 都白付一条 syscall。
+    // 身份只在 su/setuid 时变化，变化方 fake_id_update() 会同步走慢路径发布，
+    // 所以这里相等即可安全返回（Acquire 读保证发布的登记内容可见）。
+    let packed = FAKE_ID.load(Ordering::Acquire);
+    if IDENT_PUB.load(Ordering::Acquire) == packed {
+        return;
+    }
     let tid = syscall4(SYS_GETTID, 0, 0, 0, 0) as i32;
     loop {
         let owner = IDENT_PUB_LOCK.load(Ordering::Acquire);

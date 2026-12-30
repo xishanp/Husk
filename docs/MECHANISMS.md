@@ -129,6 +129,12 @@
   最后一段是软链才回退完整解析；`lstat` 走同一条结果快路。`stat` × 20,000 在两条参考机上实测
   23.63→13.39 µs（RMX3357）和 22.73→15.67 µs（PLE110）；12-03 的 5.1× 在同一出厂 loader 上未复现，
   不能当作全局承诺。
+- **第二轮快路（2026-12-31，loader `10ae1f44…`，loader 级验证、未发布）**：
+  - `ident_sync()` 增加无锁快路（`IDENT_PUB == FAKE_ID` 直接返回，不再每条路径 `gettid`）；`fake_id_update()` 仍走慢路径发布。
+  - `rootfd_ready()` 拆开“是否初始化”与“存活校验”：缓存命中的热路径不 fstat；真正把 ROOTFD 交给内核的慢路径前仍调 `rootfd()` 验活（不按次数节流）。`close()` 只在 fd 号撞上 ROOTFD 时才复核存活。`virt_open()` 对非 `/proc`、`/sys` 路径前缀短路；`owners_on()` 结果缓存。
+  - `/run/husk/mounts` 的真实宿主路径只解析一次；戳检查默认每 32 次 `mnt_ensure` 做一次（`NR_MNT_STAMP_EVERY=1` 恢复每次查；自身 mount/umount 仍即时失效）。跨进程 mount 可见性窗口最多 N 次路径解析。
+  - `open` 非创建快路：仅 `O_CREAT`/`O_TMPFILE`/`O_PATH` 之外的 open、且 PFD 缓存开启时，命中父目录 fd 缓存后 `openat(pfd, name, flags|O_NOFOLLOW)`，dirfd 单组件直接 `openat`；任何失败或最终段是软链均回落完整解析。缓存键 >=192 字节不入表（避免长路径漏 fd）。
+  - 实测（RMX3357，r2404，mounts 非空，`NR_PERF_CACHE=7`）：`stat` 12.52→2.38 µs，`open`+`close` 17.45→3.53 µs；`strace -c` 核心循环 `stat` 1 条 `newfstatat`/op + 1 `statx`/32，`open` 为 `openat`+`close` + 1 `statx`/32。详见 `docs/BENCHMARKS.md`。
 
 ### 2.7 GPU / DRM（FACT；VA-API 720p 已通，1080p/High 仍 FAIL）
 

@@ -130,9 +130,11 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
 
 ---
 
-## 6. 路径层缓存下一轮优化（独立排期，暂缓，未开工）
+## 6. 路径层缓存下一轮优化（已实现并完成 loader 级真机验证，2026-12-31；未发布）
 
-> 状态：**已立项、暂缓**（2026-12-30 用户确认：后续再做，不作为当前版本工作）。
+> 状态：**已实现**（2026-12-31，RMX3357 / MT6893 / Android 13，Ubuntu 24.04 测试 rootfs `r2404`）。
+> 产物：`runtime/target/loader/ubuntu-24.04/libld.so`（1,529,344 B，SHA-256 `10ae1f44f8aa9b63480d4731ec357b812eded1a495e9127adaea1e380e8873cc`）。
+> 只替换 loader 资产，不重打 rootfs；**尚未进 App / 未发布**。原立项记录保留在下方。
 > 来源：原 Husk 账本 §58.5「剩下的 3 条 syscall 还能再挖」，结合 §26（rootfd 校验不能节流）、§117（挂载表按表文件戳刷新）和当前 0.0.55 源码核对。
 
 ### 目标
@@ -182,3 +184,59 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
 - 安全回归：绝对/相对软链逃逸、`AT_SYMLINK_NOFOLLOW`、`/sdcard` 的 `..`、dirfd 复用、
   身份切换、rootfd close/reopen、冷启动 ×3 无 139；
 - 产物：重编 loader（APK 资产）即可，不需要重打 rootfs 镜像。
+
+### 落地结果（2026-12-31）
+
+实现均在 `runtime/crates/path-shim/src/lib.rs`：
+
+- **去掉每条路径的 `gettid`**：`ident_sync()` 增加无锁快路（`IDENT_PUB == FAKE_ID` 直接返回）；
+  `fake_id_update()` 仍走慢路径发布。`owners_on()` 首次解析后缓存结果。
+- **缓存命中不做 rootfd 存活 `fstat`**：新增 `rootfd_ready()` 只查初始化状态；真正把 ROOTFD
+  交给内核的慢路径前仍调 `rootfd()` 做 fstat 验活（**未节流**）。`close()` 只在 fd 号等于
+  ROOTFD 时才调 `rootfd()` 复核。`virt_open()` 对非 `/proc`、`/sys` 路径前缀直接返回 None。
+- **挂载表戳降频**：`/run/husk/mounts` 的真实宿主路径只解析一次；戳检查默认每 32 次
+  `mnt_ensure` 做一次（`NR_MNT_STAMP_EVERY=1` 恢复每次查；`NR_MNT_STAMP_EVERY` 可调）。
+  自身 `mount/umount` 仍通过 `mnt_invalidate()` 即时失效；跨进程 mount 的可见性窗口最多 N 次路径解析。
+- **`open` 父目录缓存 / 单组件快路**：仅当非 `O_CREAT`/`O_TMPFILE`/`O_PATH` 且 PFD 缓存开启时，
+  命中父目录 fd 缓存后执行 `openat(pfd, name, flags | O_NOFOLLOW)`；dirfd 相对单组件直接
+  `openat(dirfd, name, ...)`。任何失败（含最终段是软链返回 ELOOP）都回落完整解析，软链跟链与
+  创建语义仍走原路。完整解析成功后 `open_cache_fill()` 填充父目录缓存。
+- **额外修复**：缓存键长度 >= `PFDC_KEY_MAX`（192）时不再 `dup` 出无人接收的 fd；
+  `open_cache_fill()` / `stat_via_parent_cache()` 均提前返回。
+
+**同机 A/B（RMX3357，`r2404`，`/run/husk/mounts` 非空，`NR_PERF_CACHE=7`，Python `bench-path.py`，
+warmup 2,000 + 5 轮取最小、每轮 20,000 次）**：
+
+| 操作 | 旧 0.0.55 | 新 loader | 提升 |
+|---|---:|---:|---:|
+| `stat` 绝对路径 | 12.52 µs | **2.38 µs** | 5.3× |
+| `stat` 相对路径 | 12.78 µs | **2.44 µs** | 5.2× |
+| `lstat` 绝对路径 | 12.48 µs | **2.35 µs** | 5.3× |
+| `stat` 目录 | 12.45 µs | **2.31 µs** | 5.4× |
+| `stat` 不存在 | 17.46 µs | **8.05 µs** | 2.2× |
+| `open` + `close` | 17.45 µs | **3.53 µs** | 4.9× |
+| `getpid`（对照） | 0.20 µs | 0.20 µs | — |
+
+`NR_PERF_CACHE=0`（全关缓存，纯记账优化）：`stat` 绝对路径 17.58→8.09 µs（2.2×），
+`open`+`close` 17.30→7.64 µs（2.3×）。
+
+**`strace -c`（C 程序各 2,000 次，mounts 非空，cache=7）**：
+
+- `stat`：32,365 → **2,294** 条（约 16.2→1.15 条/op；核心循环 = 每次 1 条 `newfstatat` +
+  每 32 次 1 条 `statx`）。
+- `open`+`close`（普通文件 `/etc/hostname`）：48,185 → **4,258** 条（约 24.1→2.1 条/op；
+  核心循环 = `openat`+`close` + 每 32 次 1 条 `statx`）。
+- 最终段是软链的 `open`（如 `/etc/os-release`）按设计回落完整解析，不享受这条快路。
+
+**端到端 KPI**（同 rootfs，3 次交替）：
+
+- `git status`（10,000 个已修改文件）：旧 451–693 ms → 新 **150–187 ms**（约 3–3.5×）。
+- `/bin/true` × 200：旧 1.95–2.09 s → 新 2.05–2.10 s（无显著变化；每次都是冷启动新 loader，启动开销主导）。
+- `npm ci`：**未验证**（`r2404` 没装 npm）。
+
+**回归（最终 loader）**：`01-functional-matrix` 31/31、`04-path-reliability` 41/41 + 15/15、
+`03-containment` `#escapes=0`、`25-self-exe-exec` 4/4、`dirfd-probe` 41/41；C 并发/open/fork
+探针 88,068/88,068（16 线程 `/proc` 合成文件、open 缓存软链/O_NOFOLLOW/dirfd/rename 失效、
+20 次 fork + `close_range` + exec）；`identity-init-race` 100 个新鲜进程 fails=0；`rootfd-close-range`
+0 失败；Python 冷启动 ×3 无 139；长路径（251 B）3,000 次 open+stat 后 fd 数 41→41 无泄漏。
+**未验证**：App 内真实桌面 / WPS / bun（需替换 App 内 loader 资产后装机验收）、其他 SoC/内核。

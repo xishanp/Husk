@@ -273,6 +273,42 @@ Ubuntu 24.04 rootfs；桌面 force-stop 后测。harness 与 12-03 那轮相同�
 方法差异必须跟着数字一起说：本节是 Python `os.stat()` × 20,000、3 轮取最小；2026-12-02 那轮是
 C 程序 + `CLOCK_MONOTONIC`。两轮绝对值不要互相换算。
 
+### 2026-12-31 第二轮路径缓存（loader 级，RMX3357 / Ubuntu 24.04）
+
+**口径**：RMX3357（MT6893 / Android 13），Ubuntu 24.04 测试 rootfs `/data/local/tmp/r2404`，
+直接执行 loader（`NR_ROOTFS` + `--library-path`，`NR_PERF_CACHE=7`，`NR_SIGSYS=enosys`，
+`GLIBC_TUNABLES=glibc.pthread.rseq=0`）。`/run/husk/mounts` 保留一条测试挂载模拟桌面非空表。
+旧 loader = 0.0.55；新 loader = `10ae1f44…e8873cc`（1,529,344 B）。harness 仍是 `bench-path.py`
+（warmup 2,000 + 5 轮取最小，每轮 20,000 次）。
+
+| 操作 | 旧 0.0.55 | 新 loader | 提升 |
+|---|---:|---:|---:|
+| `stat` 绝对路径 | 12.52 µs | **2.38 µs** | 5.3× |
+| `stat` 相对路径 | 12.78 µs | **2.44 µs** | 5.2× |
+| `lstat` 绝对路径 | 12.48 µs | **2.35 µs** | 5.3× |
+| `stat` 目录 | 12.45 µs | **2.31 µs** | 5.4× |
+| `stat` 不存在 | 17.46 µs | **8.05 µs** | 2.2× |
+| `open` + `close` | 17.45 µs | **3.53 µs** | 4.9× |
+| `getpid`（对照） | 0.20 µs | 0.20 µs | — |
+
+缓存全关（`NR_PERF_CACHE=0`，只留 `ident_sync` / rootfd 记账等无缓存优化）：
+`stat` 绝对路径 17.58→8.09 µs（2.2×），`open`+`close` 17.30→7.64 µs（2.3×）。
+
+`strace -c`，C 程序各 2,000 次（mounts 非空，cache=7）：
+
+| 场景 | 旧 0.0.55 | 新 loader | 核心循环 |
+|---|---:|---:|---|
+| `stat` 总数 | 32,365 条 | **2,294 条** | 1 `newfstatat`/op + 1 `statx`/32 |
+| `open`+`close` 总数 | 48,185 条 | **4,258 条** | `openat`+`close` + 1 `statx`/32 |
+
+要点：旧版 `stat` 每条还在付 `readlinkat` 8k、`openat` 4k、`close` 6k、`fstat` 4k、`gettid` 4k、
+`statx` 2k；新版核心循环只剩 1 条 `newfstatat`，`gettid` 消失，挂载表戳降到每 32 次一次。
+`open` 快路只接管非创建分支（`O_CREAT`/`O_TMPFILE`/`O_PATH` 仍完整解析）；最终段是软链时
+`openat(...|O_NOFOLLOW)` 得 ELOOP 会回落完整解析（如 `/etc/os-release` 不享受快路）。
+
+端到端 KPI（同 rootfs，3 次交替）：`git status` 10k 已修改文件 451–693 ms→**150–187 ms**；
+`/bin/true`×200 1.95–2.09 s→2.05–2.10 s（冷启动主导，无显著变化）；`npm ci` 未测（`r2404` 无 npm）。
+
 ### 2026-12-02 那一轮（C 程序口径，历史参考）
 
 同一台机、同一个 C 程序（`/tmp/b.c`，10 万次循环，三次取中位数），当时还没带
