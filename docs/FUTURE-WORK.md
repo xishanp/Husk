@@ -127,3 +127,58 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
 | `/dev/fastrpc-cdsp` 访问权 | 决定 NPU 是否只剩 NNAPI | 本机该节点不存在（高通平台） |
 | 16K / 64K 页内核 | 未实测（不是不支持） | 见 design/page-size.md |
 | 多设备一致性 | 决定能否宣称"任意 aarch64 设备" | 两条 GPU 链参考机和多个天玑用户实机已验证；不等于所有机型 |
+
+---
+
+## 6. 路径层缓存下一轮优化（独立排期，暂缓，未开工）
+
+> 状态：**已立项、暂缓**（2026-12-30 用户确认：后续再做，不作为当前版本工作）。
+> 来源：原 Husk 账本 §58.5「剩下的 3 条 syscall 还能再挖」，结合 §26（rootfd 校验不能节流）、§117（挂载表按表文件戳刷新）和当前 0.0.55 源码核对。
+
+### 目标
+
+把缓存命中的 `stat`/`lstat` 热路径压到 1 条内核必需调用（`newfstatat`），
+不引入 root、内核特性或新挂载；只改用户态 path-shim (loader)。
+
+### 可做项（按风险从低到高）
+
+1. **去掉每条路径的 `gettid`（低风险）**
+   - 现状：`fake_id()` → `ident_sync()`（`runtime/crates/path-shim/src/lib.rs`）每次都先发 `SYS_GETTID`，即使 `IDENT_PUB == FAKE_ID`。
+   - 改法：函数入口加无锁快路径 `if IDENT_PUB.load(Acquire) == FAKE_ID.load(Acquire) { return; }`；
+     `fake_id_update()` 在 `su`/setuid 改身份时已经同步调用 `ident_sync()` 发布，慢路径保持原样。
+   - 验收：`su`/`sudo` 切换后 `/var/lib/husk/owners` 与身份查询仍一致。
+
+2. **缓存命中时不做 rootfd 存活 `fstat`（中风险）**
+   - 现状：`stat_like_inner()` 入口无条件 `rootfd()`，而 `rootfd()` 每次 `fstat(ROOTFD)` 校验 dev/ino；
+     父目录缓存 / 单组件快路命中时实际并不使用 rootfd。
+   - 改法：把 root 初始化与存活校验拆开，仅在真正使用 rootfd 的慢路径前校验。
+   - **禁止**对使用中的 rootfd 校验做“每 N 次一次”的节流（§26 试过，`/usr/bin/bash` 直接 ENOENT）。
+   - 验收：fork/exec、`close_range`、多线程并发路径解析后 `stat/open` 不 ENOENT、不越界。
+
+3. **挂载表戳 `statx` 降频（中风险，可选）**
+   - 现状：§117 后 `mnt_ensure()` 在每条路径上做一次 `statx` 比 `/run/husk/mounts` 的 mtime+size 戳。
+   - 改法：每 N 次路径解析查一次戳，只有戳变才重读表；自身 `mount/umount` 继续走 `mnt_invalidate()` 立即生效。
+   - 边界：跨进程 mount 的可见性窗口从 0 变成最多 N 次解析（需确认可接受，写入文档）。
+   - 注意：原来的问题是“每 32 次解析同步重读整份表”造成 1.5 ms 尖峰，不是查戳本身；不要退回去重读。
+
+4. **下一步更大头：`open` 的父目录缓存 / 单组件快路（较大）**
+   - 现状：`open` 仍走 `pathop` 逐段解析（账本记载 ~8.9 µs），是路径层剩余最大开销。
+   - 先只做非 `O_CREAT` 读取分支；创建/权限/归属（`O_CREAT`、mode widening、`fchmod`）单独一轮验证。
+
+5. **纯 CPU 微优化（低风险，可选）**
+   - `owners_on()` 每次 `env_lookup(b"NR_OWNERS")` 扫环境；`passthrough()` / `abs_guest()` 前缀比较可加“上次命中前缀”缓存。
+   - 不减少 syscall，只减少路径解析的 CPU 开销。
+
+### 明确不做
+
+- 不缓存 inode 结果（等于放弃一致性，语义风险）。
+- 不引入 root、namespace、ptrace、内核补丁或新挂载。
+- 不为了“5×”复刻 2026-12-03 的历史构建；现网口径按同机 A/B 实测。
+
+### 验收与 KPI
+
+- 同机、同 rootfs、同脚本：`stat` × 20,000、`lstat`、`open+close`、`strace -c` 的 syscall 条数；
+- 端到端 KPI：`git status` 10k 文件、`/bin/true` × 200 启动、`npm ci`；
+- 安全回归：绝对/相对软链逃逸、`AT_SYMLINK_NOFOLLOW`、`/sdcard` 的 `..`、dirfd 复用、
+  身份切换、rootfd close/reopen、冷启动 ×3 无 139；
+- 产物：重编 loader（APK 资产）即可，不需要重打 rootfs 镜像。
