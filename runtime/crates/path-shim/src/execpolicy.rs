@@ -79,7 +79,7 @@ const FIREFOX_PROFILE: &[u8] = b"/opt/firefox/doro-profile";
 /// Chromium 系每个发行版都在可执行文件旁边放一个 setuid 沙箱辅助程序。
 /// 它是判断「这个二进制是不是 Chromium 系」最可靠的信号 —— 比名字可靠，
 /// Electron 应用的可执行文件名五花八门（electron / 某 App 自己的名字）。
-const CHROME_SANDBOX_NAME: &[u8] = b"/chrome-sandbox";
+const CHROME_SANDBOX_NAME: &[u8] = b"chrome-sandbox";
 /// Crashpad's helper is an ELF in the Chromium directory, but it does not parse
 /// Chromium browser switches. Treating it as the browser caused a noisy
 /// `unrecognized option '--no-sandbox'` on every Claude/VSCode launch.
@@ -760,13 +760,364 @@ unsafe fn exec_log(parts: &[&[u8]]) {
     crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
 }
 
-/// 目标本身是不是 ELF（`\x7fELF`）。
-///
-/// 保底的第二条：只按"目录里有 chrome-sandbox"就补 `--no-sandbox`，会把同目录下
-/// 的 shell 脚本也补上，脚本的 `$1` 于是变成 `--no-sandbox`——静默、难查。
-unsafe fn is_elf(guest: &[u8]) -> bool {
-    if guest.len() + 1 >= PATH_MAX {
+/// 一次打开的 ELF 探测结果。一次 exec 只读一次目标文件，后续所有策略
+/// （静态 ELF / 动态解释器 / Bun / Chromium 结构特征）共用同一份结果。
+#[derive(Clone, Copy)]
+pub struct ElfFacts {
+    /// 前四个字节是 `\x7fELF`（保持旧 `is_elf` 的宽松语义）。
+    pub is_elf: bool,
+    /// ELF64 小端、程序头可读且没有 `PT_INTERP`。
+    pub static_target: bool,
+    /// 程序头里存在 `PT_INTERP`（需要本加载器接管的动态 ELF）。
+    pub has_interp: bool,
+    /// `.dynstr` 里带 Bun 的版本串 `BUN_1.`。
+    pub is_bun: bool,
+}
+
+impl ElfFacts {
+    pub fn none() -> ElfFacts {
+        ElfFacts {
+            is_elf: false,
+            static_target: false,
+            has_interp: false,
+            is_bun: false,
+        }
+    }
+}
+
+const ELF_MAX_PHDRS: usize = 512;
+const ELF_MAX_LOADS: usize = 8;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const DT_NULL: u64 = 0;
+const DT_STRTAB: u64 = 5;
+const DT_STRSZ: u64 = 10;
+const ELF_MAX_DYNAMIC: u64 = 64 * 1024;
+const ELF_MAX_DYNSTR: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ElfLoad {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+}
+
+#[inline]
+unsafe fn rd_u32(p: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]])
+}
+
+#[inline]
+unsafe fn rd_u64(p: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        p[off],
+        p[off + 1],
+        p[off + 2],
+        p[off + 3],
+        p[off + 4],
+        p[off + 5],
+        p[off + 6],
+        p[off + 7],
+    ])
+}
+
+/// 在已打开的 ELF fd 上快速探测：ELF 头、程序头（一次批量 pread）、
+/// `.dynamic` 与 `.dynstr`。所有失败路径 fail-open 为“判不出来”，不会误伤
+/// 其他程序；也不会关闭调用方的 fd。
+#[inline]
+pub(crate) fn find_bun_marker(buf: &[u8]) -> bool {
+    const PAT: &[u8] = b"BUN_1.";
+    const B_WORD: u64 = 0x4242_4242_4242_4242;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let n = buf.len();
+    let mut p = 0usize;
+    while p + 8 <= n {
+        let w = u64::from_le_bytes([
+            buf[p],
+            buf[p + 1],
+            buf[p + 2],
+            buf[p + 3],
+            buf[p + 4],
+            buf[p + 5],
+            buf[p + 6],
+            buf[p + 7],
+        ]);
+        let x = w ^ B_WORD;
+        if x.wrapping_sub(ONES) & !x & HIGHS != 0 {
+            let mut q = 0usize;
+            while q < 8 {
+                let s = p + q;
+                if buf[s] == b'B' && s + PAT.len() <= n && &buf[s..s + PAT.len()] == PAT {
+                    return true;
+                }
+                q += 1;
+            }
+        }
+        p += 8;
+    }
+    while p + PAT.len() <= n {
+        if buf[p] == b'B' && &buf[p..p + PAT.len()] == PAT {
+            return true;
+        }
+        p += 1;
+    }
+    false
+}
+
+/// 在已打开的 ELF fd 上快速探测：ELF 头、程序头（一次批量 pread）、
+/// `.dynamic` 与 `.dynstr`。所有失败路径 fail-open 为“判不出来”，不会误伤
+/// 其他程序；也不会关闭调用方的 fd。
+pub unsafe fn probe_elf(fd: CInt) -> ElfFacts {
+    let mut out = ElfFacts::none();
+    if fd < 0 {
+        return out;
+    }
+    let mut h = [0u8; 64];
+    let got = crate::syscall4(
+        crate::SYS_PREAD64,
+        fd as usize,
+        h.as_mut_ptr() as usize,
+        64,
+        0,
+    );
+    if got < 4 || h[0..4] != *b"\x7fELF" {
+        return out;
+    }
+    out.is_elf = true;
+    if got != 64 || h[4] != 2 || h[5] != 1 {
+        return out;
+    }
+    let phoff = rd_u64(&h, 0x20);
+    let phentsize = u16::from_le_bytes([h[0x36], h[0x37]]) as usize;
+    let phnum = u16::from_le_bytes([h[0x38], h[0x39]]) as usize;
+    if phentsize < 4 || phnum == 0 || phnum > ELF_MAX_PHDRS {
+        return out;
+    }
+
+    let mut complete = true;
+    let mut has_interp = false;
+    let mut dyn_off = 0u64;
+    let mut dyn_sz = 0u64;
+    let mut has_dyn = false;
+    let mut loads = [ElfLoad {
+        vaddr: 0,
+        offset: 0,
+        filesz: 0,
+    }; ELF_MAX_LOADS];
+    let mut nloads = 0usize;
+    let mut i = 0usize;
+
+    if phentsize == 56 {
+        // MaybeUninit: pread fills exactly `want` bytes before we build the
+        // slice, so a 896-byte zero-fill (memset) per exec is wasted work.
+        let mut ph_store = core::mem::MaybeUninit::<[u8; 56 * 16]>::uninit();
+        let ph = ph_store.as_mut_ptr() as *mut u8;
+        while i < phnum {
+            let chunk = core::cmp::min(16, phnum - i);
+            let want = chunk * 56;
+            let off = match (i as u64)
+                .checked_mul(56)
+                .and_then(|v| phoff.checked_add(v))
+            {
+                Some(v) => v,
+                None => {
+                    complete = false;
+                    break;
+                }
+            };
+            let r = crate::syscall4(
+                crate::SYS_PREAD64,
+                fd as usize,
+                ph as usize,
+                want,
+                off as usize,
+            );
+            if r != want as isize {
+                complete = false;
+                break;
+            }
+            let phs = core::slice::from_raw_parts(ph as *const u8, want);
+            let mut k = 0usize;
+            while k < chunk {
+                let e = &phs[k * 56..(k + 1) * 56];
+                let typ = rd_u32(e, 0);
+                if typ == PT_INTERP {
+                    has_interp = true;
+                } else if typ == PT_DYNAMIC && !has_dyn {
+                    has_dyn = true;
+                    dyn_off = rd_u64(e, 8);
+                    dyn_sz = rd_u64(e, 32);
+                } else if typ == PT_LOAD && nloads < ELF_MAX_LOADS {
+                    loads[nloads] = ElfLoad {
+                        vaddr: rd_u64(e, 16),
+                        offset: rd_u64(e, 8),
+                        filesz: rd_u64(e, 32),
+                    };
+                    nloads += 1;
+                }
+                k += 1;
+            }
+            i += chunk;
+        }
+    } else {
+        // 非标准程序头表大小：保留旧的保守判定（只读每个 entry 的类型）。
+        let mut t = [0u8; 4];
+        while i < phnum {
+            let off = match (i as u64)
+                .checked_mul(phentsize as u64)
+                .and_then(|v| phoff.checked_add(v))
+            {
+                Some(v) => v,
+                None => {
+                    complete = false;
+                    break;
+                }
+            };
+            let r = crate::syscall4(
+                crate::SYS_PREAD64,
+                fd as usize,
+                t.as_mut_ptr() as usize,
+                4,
+                off as usize,
+            );
+            if r != 4 {
+                complete = false;
+                break;
+            }
+            if rd_u32(&t, 0) == PT_INTERP {
+                has_interp = true;
+            }
+            i += 1;
+        }
+    }
+
+    out.has_interp = has_interp;
+    out.static_target = complete && !has_interp;
+    if complete && phentsize == 56 && has_dyn && dyn_sz >= 16 {
+        out.is_bun = dynstr_has_bun(fd, dyn_off, dyn_sz, &loads[..nloads]);
+    }
+    out
+}
+
+/// 只在 `.dynstr` 里找 `BUN_1.`，不再盲目扫 ELF 头 512 KiB。
+unsafe fn dynstr_has_bun(fd: CInt, dyn_off: u64, dyn_sz: u64, loads: &[ElfLoad]) -> bool {
+    let limit = core::cmp::min(dyn_sz, ELF_MAX_DYNAMIC);
+    let mut dbuf_store = core::mem::MaybeUninit::<[u8; 1024]>::uninit();
+    let dbp = dbuf_store.as_mut_ptr() as *mut u8;
+    let mut pos = 0u64;
+    let mut strtab = 0u64;
+    let mut strsz = 0u64;
+    let mut done = false;
+    while pos < limit && !done {
+        let want = core::cmp::min(limit - pos, 1024) as usize;
+        let off = match dyn_off.checked_add(pos) {
+            Some(v) => v,
+            None => break,
+        };
+        let r = crate::syscall4(
+            crate::SYS_PREAD64,
+            fd as usize,
+            dbp as usize,
+            want,
+            off as usize,
+        );
+        if r < 16 {
+            break;
+        }
+        let n = r as usize;
+        let dbuf = core::slice::from_raw_parts(dbp as *const u8, n);
+        let mut k = 0usize;
+        while k + 16 <= n {
+            let tag = rd_u64(dbuf, k);
+            let val = rd_u64(dbuf, k + 8);
+            k += 16;
+            if tag == DT_NULL {
+                done = true;
+                break;
+            }
+            if tag == DT_STRTAB {
+                strtab = val;
+            } else if tag == DT_STRSZ {
+                strsz = val;
+            }
+            if strtab != 0 && strsz != 0 {
+                done = true;
+                break;
+            }
+        }
+        pos += ((n / 16) * 16) as u64;
+    }
+    if strtab == 0 || strsz == 0 || strsz > ELF_MAX_DYNSTR {
         return false;
+    }
+    let mut file_off = None;
+    let mut li = 0usize;
+    while li < loads.len() {
+        let l = loads[li];
+        if strtab >= l.vaddr {
+            let delta = strtab - l.vaddr;
+            if let Some(end) = delta.checked_add(strsz) {
+                if end <= l.filesz {
+                    if let Some(fo) = l.offset.checked_add(delta) {
+                        file_off = Some(fo);
+                        break;
+                    }
+                }
+            }
+        }
+        li += 1;
+    }
+    let Some(fo) = file_off else {
+        return false;
+    };
+
+    const PAT_LEN: usize = 6;
+    const KEEP: usize = PAT_LEN - 1;
+    const CHUNK: usize = 16384;
+    let mut buf_store = core::mem::MaybeUninit::<[u8; CHUNK]>::uninit();
+    let buf = buf_store.as_mut_ptr() as *mut u8;
+    let mut carry = 0usize;
+    let mut read_pos = 0u64;
+    let mut left = strsz;
+    while left > 0 {
+        let want = core::cmp::min(left as usize, CHUNK - carry);
+        let off = match fo.checked_add(read_pos) {
+            Some(v) => v,
+            None => break,
+        };
+        let r = crate::syscall4(
+            crate::SYS_PREAD64,
+            fd as usize,
+            buf.add(carry) as usize,
+            want,
+            off as usize,
+        );
+        if r <= 0 {
+            break;
+        }
+        let rn = r as usize;
+        let filled = carry + rn;
+        let slice = core::slice::from_raw_parts(buf as *const u8, filled);
+        if find_bun_marker(slice) {
+            return true;
+        }
+        read_pos += rn as u64;
+        left -= rn as u64;
+        let keep = core::cmp::min(filled, KEEP);
+        if keep > 0 {
+            core::ptr::copy(buf.add(filled - keep), buf, keep);
+        }
+        carry = keep;
+    }
+    false
+}
+
+/// 按 guest 路径打开目标（给 boot/publish 阶段的独立判定用）。
+unsafe fn open_guest_target(guest: &[u8]) -> CInt {
+    if guest.is_empty() || guest.len() + 1 >= PATH_MAX {
+        return -1;
     }
     let mut pz = [0u8; PATH_MAX];
     pz[..guest.len()].copy_from_slice(guest);
@@ -774,22 +1125,26 @@ unsafe fn is_elf(guest: &[u8]) -> bool {
     let mut gp = [0u8; PATH_MAX];
     let n = match crate::abs_guest_raw(pz.as_ptr() as *const CChar, &mut gp) {
         Some(n) => n,
-        None => return false,
+        None => return -1,
     };
     let mut real = [0u8; PATH_MAX];
     let rn = match crate::mnt_real_path(&gp[..n], &mut real) {
         Some(rn) => rn,
-        None => return false,
+        None => return -1,
     };
     real[rn] = 0;
-    // O_RDONLY|O_CLOEXEC
-    let fd = crate::syscall4(
+    crate::ret_or_errno(crate::syscall4(
         crate::SYS_OPENAT,
         crate::AT_FDCWD as usize,
         real.as_ptr() as usize,
-        0o2000000,
+        0o2000000, // O_RDONLY|O_CLOEXEC
         0,
-    );
+    )) as CInt
+}
+
+/// 旧的路径版 ELF 魔数判定：仅用于没有已打开 fd 的兜底分支。
+unsafe fn is_elf(guest: &[u8]) -> bool {
+    let fd = open_guest_target(guest);
     if fd < 0 {
         return false;
     }
@@ -801,81 +1156,16 @@ unsafe fn is_elf(guest: &[u8]) -> bool {
 
 /// 静态链接的 ELF：是 ELF，但**没有 `PT_INTERP`**。
 ///
-/// 为什么单独判定：静态程序不加载 `libld.so`，GOT 槽位和 libc 层的 syscall 折返
-/// 一条都碰不到它，它拿到的 guest 路径原样进内核。实测（PLE110 / Android 16）：
-/// ChatGPT 桌面端自带的 `/usr/lib/chatgpt/resources/codex`（287 MB 静态 Rust
-/// 二进制）启动时依次 `mkdirat("/home/husk/.codex")` → ENOENT、`mkdirat("/home")`
-/// → EROFS（Android 的 `/` 是只读挂载），于是它的 sqlite 状态初始化失败，
-/// 桌面端直接 "bootstrap failed to start the main app"。
-///
-/// 这里只做**判定**：命中后由 `ExecEnv::prepare` 给它一套真实路径，
-/// 而不是给某个应用写特判。
-///
 /// 保守取值，全部 fail-open（判不出来就返回 false，按动态程序处理）：
 /// 只认 64 位小端 ELF；`e_phnum` 上限 512；读失败一律 false。
 pub unsafe fn static_elf(guest: &[u8]) -> bool {
-    if guest.is_empty() || guest.len() + 1 >= PATH_MAX {
-        return false;
-    }
-    let mut pz = [0u8; PATH_MAX];
-    pz[..guest.len()].copy_from_slice(guest);
-    pz[guest.len()] = 0;
-    let mut gp = [0u8; PATH_MAX];
-    let n = match crate::abs_guest_raw(pz.as_ptr() as *const CChar, &mut gp) {
-        Some(n) => n,
-        None => return false,
-    };
-    let mut real = [0u8; PATH_MAX];
-    let rn = match crate::mnt_real_path(&gp[..n], &mut real) {
-        Some(rn) => rn,
-        None => return false,
-    };
-    real[rn] = 0;
-    let fd = crate::syscall4(
-        crate::SYS_OPENAT,
-        crate::AT_FDCWD as usize,
-        real.as_ptr() as usize,
-        0o2000000, // O_RDONLY|O_CLOEXEC
-        0,
-    );
+    let fd = open_guest_target(guest);
     if fd < 0 {
         return false;
     }
-    let mut h = [0u8; 64];
-    let got = crate::syscall4(crate::SYS_READ, fd as usize, h.as_mut_ptr() as usize, 64, 0);
-    if got != 64 || h[0..4] != *b"\x7fELF" || h[4] != 2 || h[5] != 1 {
-        crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
-        return false;
-    }
-    let phoff = u64::from_le_bytes([
-        h[0x20], h[0x21], h[0x22], h[0x23], h[0x24], h[0x25], h[0x26], h[0x27],
-    ]);
-    let phentsize = u16::from_le_bytes([h[0x36], h[0x37]]) as usize;
-    let phnum = u16::from_le_bytes([h[0x38], h[0x39]]) as usize;
-    if phentsize < 4 || phnum == 0 || phnum > 512 {
-        crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
-        return false;
-    }
-    let mut has_interp = false;
-    let mut i = 0usize;
-    while i < phnum {
-        let off = phoff as usize + i * phentsize;
-        let mut t = [0u8; 4];
-        let r = crate::syscall4(
-            crate::SYS_PREAD64,
-            fd as usize,
-            t.as_mut_ptr() as usize,
-            4,
-            off,
-        );
-        if r == 4 && t == [3, 0, 0, 0] {
-            has_interp = true;
-            break;
-        }
-        i += 1;
-    }
+    let facts = probe_elf(fd);
     crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
-    !has_interp
+    facts.static_target
 }
 
 /// 命中静态 ELF 时留一条账，bisect 的时候最想知道的就是"这条有没有生效"。
@@ -885,103 +1175,17 @@ pub unsafe fn log_static(guest: &[u8]) {
 
 /// Bun 运行时（Zig 写的 JS 运行时；`bun build --compile` 的单文件应用也内嵌它）。
 ///
-/// 为什么单独判定：Bun 是**动态** ELF（有 PT_INTERP，`static_elf` 不命中），
-/// 但大量文件/stat 调用由 Zig 直接发 raw syscall（内联 `svc #0`），绕过
-/// libc/GOT 拦截。它拿到的 guest 路径原样进内核 → `/tmp` ENOENT、`/` EACCES；
-/// 更糟的是它同时用 libc 的 getcwd/readlink（被我们翻译回 guest 路径）去拼
-/// 绝对路径再 raw open，两边视角对不上。实测 Bun 1.5.0 arm64：
-///   `bun --version` OK、`bun x.js` → "could not read the current directory"、
-///   `bun build --compile` → `could not open the root directory "/tmp": ENOENT`，
-///   strace `openat("/tmp") = -ENOENT`；对照 C 探针 libc open OK、内联 svc ENOENT。
-///
-/// 这里只做**判定**：命中后 `ExecEnv::prepare` 给它真实路径的 HOME/XDG/TMPDIR，
-/// 且 path-shim 的 getcwd/readlink/realpath 对这个进程返回真实路径
-/// （`EXE_REAL_VIEW`，见 lib.rs）。这样它看到的每个路径都真的存在，raw
-/// syscall 与 libc 两条路一致，零运行时开销，不碰其他程序。
-///
-/// 判定依据：ELF64 小端 + 头 512 KiB 内出现 Bun 的符号版本串 `BUN_1.`
+/// 判定依据：ELF64 小端 + `.dynstr` 里出现 Bun 的符号版本串 `BUN_1.`
 /// （bun 自身与 `bun build --compile` 产物都在 dynstr 里带它）。fail-open。
+/// 相比旧版扫前 512 KiB，现在只读 `.dynamic`（1 KiB 左右）和 `.dynstr`（几十 KiB）。
 pub unsafe fn bun_elf(guest: &[u8]) -> bool {
-    if guest.is_empty() || guest.len() + 1 >= PATH_MAX {
-        return false;
-    }
-    let mut pz = [0u8; PATH_MAX];
-    pz[..guest.len()].copy_from_slice(guest);
-    pz[guest.len()] = 0;
-    let mut gp = [0u8; PATH_MAX];
-    let n = match crate::abs_guest_raw(pz.as_ptr() as *const CChar, &mut gp) {
-        Some(n) => n,
-        None => return false,
-    };
-    let mut real = [0u8; PATH_MAX];
-    let rn = match crate::mnt_real_path(&gp[..n], &mut real) {
-        Some(rn) => rn,
-        None => return false,
-    };
-    real[rn] = 0;
-    let fd = crate::syscall4(
-        crate::SYS_OPENAT,
-        crate::AT_FDCWD as usize,
-        real.as_ptr() as usize,
-        0o2000000, // O_RDONLY|O_CLOEXEC
-        0,
-    );
+    let fd = open_guest_target(guest);
     if fd < 0 {
         return false;
     }
-    let mut h = [0u8; 64];
-    let got = crate::syscall4(
-        crate::SYS_PREAD64,
-        fd as usize,
-        h.as_mut_ptr() as usize,
-        64,
-        0,
-    );
-    if got != 64 || h[0..4] != *b"\x7fELF" || h[4] != 2 || h[5] != 1 {
-        crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
-        return false;
-    }
-    const PAT: &[u8] = b"BUN_1.";
-    const SCAN_MAX: u64 = 512 * 1024;
-    let mut buf = [0u8; 4096];
-    let mut carry = 0usize;
-    let mut off = 0u64;
-    let mut hit = false;
-    while off < SCAN_MAX {
-        let want = buf.len() - carry;
-        let r = crate::syscall4(
-            crate::SYS_PREAD64,
-            fd as usize,
-            buf[carry..].as_mut_ptr() as usize,
-            want,
-            off as usize,
-        );
-        if r <= 0 {
-            break;
-        }
-        let filled = carry + r as usize;
-        let mut i = 0usize;
-        while i + PAT.len() <= filled {
-            if &buf[i..i + PAT.len()] == PAT {
-                hit = true;
-                break;
-            }
-            i += 1;
-        }
-        if hit {
-            break;
-        }
-        off += r as u64;
-        let keep = core::cmp::min(filled, PAT.len() - 1);
-        if keep == 0 {
-            break;
-        }
-        let start = filled - keep;
-        buf.copy_within(start..filled, 0);
-        carry = keep;
-    }
+    let facts = probe_elf(fd);
     crate::syscall4(crate::SYS_CLOSE, fd as usize, 0, 0, 0);
-    hit
+    facts.is_bun
 }
 
 /// 命中 Bun 单文件应用时留一条账，bisect 用。
@@ -1080,9 +1284,29 @@ pub unsafe fn bun_argv(argv: *const *const CChar) -> ExecArgs {
     ExecArgs { ptrs, strings }
 }
 
-/// `guest_path` 的同级目录里有没有 `name`（`name` 可以带 `/`，如 `resources/app.asar`）。
-unsafe fn sibling_exists(guest_path: &[u8], name: &[u8]) -> bool {
-    if guest_path.len() < 2 || name.is_empty() {
+/// 目标所在目录里有没有 `name`。
+///
+/// `dirfd >= 0` 时就是一次 `faccessat(dirfd, name)`；这个 dirfd 来自
+/// `resolve_parent_follow`，已经是**最终目标所在目录**（符号链接已解开）。
+/// 旧代码每条规则都从 guest 绝对路径重新走一遍 rootfd 路径解析，现在没有
+/// 这个开销。`dirfd < 0` 才退回旧的路径拼接实现（under_root/兜底调用）。
+unsafe fn entry_exists(dirfd: CInt, guest_path: &[u8], name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if dirfd >= 0 && name.len() + 1 < 160 {
+        let mut nb = [0u8; 160];
+        nb[..name.len()].copy_from_slice(name);
+        nb[name.len()] = 0;
+        return crate::ret_or_errno(crate::syscall4(
+            crate::SYS_FACCESSAT,
+            dirfd as usize,
+            nb.as_ptr() as usize,
+            0, // F_OK
+            0,
+        )) == 0;
+    }
+    if guest_path.len() < 2 {
         return false;
     }
     let mut i = guest_path.len();
@@ -1103,57 +1327,65 @@ unsafe fn sibling_exists(guest_path: &[u8], name: &[u8]) -> bool {
     false
 }
 
+/// 已打开目标的探测快照。由 `execve` 在打开目标时一次构造，
+/// 避免 Chromium 判定再重新解析路径、重新打开文件。
+pub struct TargetProbe<'a> {
+    pub dirfd: CInt,
+    pub resolved_name: &'a [u8],
+    pub is_elf: Option<bool>,
+}
+
+impl<'a> TargetProbe<'a> {
+    pub fn none() -> TargetProbe<'a> {
+        TargetProbe {
+            dirfd: -1,
+            resolved_name: &[],
+            is_elf: None,
+        }
+    }
+}
+
 /// 这个二进制是不是 Chromium 系（Chrome / Chromium / Electron 应用）。
-unsafe fn chromium_like(guest_path: &[u8]) -> bool {
-    let base = basename(guest_path);
-    if base == CHROME_CRASHPAD {
+unsafe fn chromium_like(guest_path: &[u8], probe: &TargetProbe) -> bool {
+    let given_base = basename(guest_path);
+    let base = if probe.resolved_name.is_empty() {
+        given_base
+    } else {
+        probe.resolved_name
+    };
+    if base == CHROME_CRASHPAD || given_base == CHROME_CRASHPAD {
         exec_log(&[b"skip", b"chromium", b"crashpad-helper", guest_path]);
         return false;
     }
     // 1) 同目录下有 chrome-sandbox —— Electron/Chromium 打包的通用特征。
-    if guest_path.len() > 1 {
-        let mut i = guest_path.len();
-        while i > 1 {
-            i -= 1;
-            if guest_path[i] == b'/' {
-                let dir = &guest_path[..i];
-                if dir.len() + CHROME_SANDBOX_NAME.len() < PATH_MAX {
-                    let mut pz = [0u8; PATH_MAX];
-                    pz[..dir.len()].copy_from_slice(dir);
-                    pz[dir.len()..dir.len() + CHROME_SANDBOX_NAME.len()]
-                        .copy_from_slice(CHROME_SANDBOX_NAME);
-                    if path_exists(&pz[..dir.len() + CHROME_SANDBOX_NAME.len()]) {
-                        // 保底：同目录有沙箱辅助程序，但目标不是 ELF（脚本/包装器）
-                        // 时不能补参，否则参数会落到脚本的 $1 上。
-                        if is_elf(guest_path) {
-                            return true;
-                        }
-                        exec_log(&[b"skip", b"chromium", b"dir/sandbox-but-not-elf", guest_path]);
-                        return false;
-                    }
-                }
-                break;
-            }
+    if entry_exists(probe.dirfd, guest_path, CHROME_SANDBOX_NAME) {
+        // 保底：同目录有沙箱辅助程序，但目标不是 ELF（脚本/包装器）
+        // 时不能补参，否则参数会落到脚本的 $1 上。
+        let is_target_elf = match probe.is_elf {
+            Some(v) => v,
+            None => is_elf(guest_path),
+        };
+        if is_target_elf {
+            return true;
         }
+        exec_log(&[b"skip", b"chromium", b"dir/sandbox-but-not-elf", guest_path]);
+        return false;
     }
-    // 2) 名字兜底。
+    // 2) 名字兜底（给定名字或解链后的真实名字命中都算）。
     for b in CHROME_BINARIES.iter() {
-        if base == *b {
+        if base == *b || given_base == *b {
             return true;
         }
     }
     // 3) 结构特征：同目录有 Chromium 的资源包，或 Electron 的 `resources/app.asar`。
-    //
-    // 只按名字 + chrome-sandbox 认是不够的：ChatGPT 桌面端
-    // （`/usr/lib/chatgpt/ChatGPT`）名字不在表里、目录里也没有 chrome-sandbox，
-    // 于是点图标启动时没人给它补 `--no-sandbox`，直接
-    // `FATAL: No usable sandbox!` + SIGTRAP（rc=133）。这两个文件是 Chromium /
-    // Electron 打包必然带上的产物，比名字可靠，也不会误伤 shell 脚本（下面仍要求
-    // 目标本身是 ELF）。
-    if sibling_exists(guest_path, b"chrome_100_percent.pak")
-        || sibling_exists(guest_path, b"resources/app.asar")
+    if entry_exists(probe.dirfd, guest_path, b"chrome_100_percent.pak")
+        || entry_exists(probe.dirfd, guest_path, b"resources/app.asar")
     {
-        if is_elf(guest_path) {
+        let is_target_elf = match probe.is_elf {
+            Some(v) => v,
+            None => is_elf(guest_path),
+        };
+        if is_target_elf {
             return true;
         }
         exec_log(&[b"skip", b"chromium", b"pak-but-not-elf", guest_path]);
@@ -1172,11 +1404,11 @@ unsafe fn chromium_like(guest_path: &[u8]) -> bool {
 /// `--version` 正常，但创建 BrowserWindow 时 network service 子进程仍会崩溃并
 /// 触发 SIGTRAP。Chromium 的 utility/zygote 路径未必把全局开关完整复制给
 /// `/proc/self/exe` 的 re-exec，因此这里对主/子进程都做幂等补齐。
-unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8]) -> ExecArgs {
+unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8], probe: &TargetProbe) -> ExecArgs {
     let Some(n) = argv_len(argv) else {
         return ExecArgs::none();
     };
-    if !chromium_like(guest_path) {
+    if !chromium_like(guest_path, probe) {
         return ExecArgs::none();
     }
     let mut extra: [&[u8]; 6] = [b""; 6];
@@ -1294,6 +1526,7 @@ unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8]) -> ExecArgs {
 pub unsafe fn ensure_args(
     rfd: CInt,
     guest_path: &[u8],
+    probe: &TargetProbe,
     argv: *const *const CChar,
     envp: *const *const CChar,
 ) -> ExecArgs {
@@ -1319,32 +1552,39 @@ pub unsafe fn ensure_args(
     // ELECTRON_RUN_AS_NODE is inherited by ordinary child processes too.
     // Skip only when the exec target itself is a Chromium-family ELF; logging
     // every `cat`, `git`, or `bwrap` as a Chromium skip hid the real ambiguity.
-    if run_as_node && chromium_like(guest_path) {
+    if run_as_node && chromium_like(guest_path, probe) {
         exec_log(&[b"skip", b"chromium", b"electron-run-as-node", guest_path]);
         return ExecArgs::none();
     }
-    let direct = chromium(argv, guest_path);
+    let direct = chromium(argv, guest_path, probe);
     if !direct.ptrs.is_null() {
         return direct;
     }
-    // The caller may have named a symlink such as `/usr/bin/claude-desktop`.
-    // The real Chromium/Electron ELF is then in the target directory, so a
-    // directory/sandbox or basename check on the link path alone is wrong.
-    let mut resolved = [0u8; PATH_MAX];
-    if let Some(n) = crate::exec_policy_resolved_path(rfd, guest_path, &mut resolved) {
-        if n != guest_path.len() || &resolved[..n] != guest_path {
-            if run_as_node && chromium_like(&resolved[..n]) {
-                exec_log(&[
-                    b"skip",
-                    b"chromium",
-                    b"electron-run-as-node",
-                    &resolved[..n],
-                ]);
-                return ExecArgs::none();
-            }
-            let resolved_args = chromium(argv, &resolved[..n]);
-            if !resolved_args.ptrs.is_null() {
-                return resolved_args;
+    // 正常路径在 execve 里已经用 resolve_parent_follow 解开了最终符号链接，
+    // 上面的 probe 就是最终目标所在目录，不需要再走一遍解析。只有调用方
+    // 没提供 probe（under_root 等罕见路径）才保留旧兜底。
+    if probe.dirfd < 0 {
+        let mut resolved = [0u8; PATH_MAX];
+        if let Some(n) = crate::exec_policy_resolved_path(rfd, guest_path, &mut resolved) {
+            if n != guest_path.len() || &resolved[..n] != guest_path {
+                let rp = TargetProbe {
+                    dirfd: -1,
+                    resolved_name: &resolved[..n],
+                    is_elf: probe.is_elf,
+                };
+                if run_as_node && chromium_like(&resolved[..n], &rp) {
+                    exec_log(&[
+                        b"skip",
+                        b"chromium",
+                        b"electron-run-as-node",
+                        &resolved[..n],
+                    ]);
+                    return ExecArgs::none();
+                }
+                let resolved_args = chromium(argv, &resolved[..n], &rp);
+                if !resolved_args.ptrs.is_null() {
+                    return resolved_args;
+                }
             }
         }
     }

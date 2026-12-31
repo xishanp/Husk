@@ -1566,6 +1566,24 @@ static NAME_STATE: AtomicU8 = AtomicU8::new(0);
 /// `/proc/self/cmdline` for [name_once]. One process parses it once, before any
 /// other thread exists, so a single static buffer is enough.
 static mut CMDLINE_BUF: [u8; 65536] = [0; 65536];
+/// 已经读进 CMDLINE_BUF 的字节数；0 表示还没读/读失败。`name_once` 与
+/// `publish_exe_guest` 在同一个进程里先后调用，没必要各自 open+read+close
+/// 一次 `/proc/self/cmdline`。
+static CMDLINE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// 返回已缓存的 `/proc/self/cmdline` 长度，必要时读取一次。
+unsafe fn cmdline_loaded() -> usize {
+    let n = CMDLINE_LEN.load(Ordering::Acquire);
+    if n != 0 {
+        return n;
+    }
+    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
+    let n = cmdline_read(buf);
+    if n > 0 && n <= CMDLINE_BUF.len() {
+        CMDLINE_LEN.store(n, Ordering::Release);
+    }
+    n
+}
 
 /// 读一次 `/proc/self/cmdline`，返回字节数（0 = 读失败）。
 unsafe fn cmdline_read(buf: &mut [u8; 65536]) -> usize {
@@ -1655,11 +1673,11 @@ pub(crate) unsafe fn name_once() {
     // kilobytes, so a 2 KiB stack buffer cut the program token off entirely and
     // the process kept the loader's name (evidence 146 §2). A static buffer
     // keeps the parse identical and costs 64 KiB of .bss.
-    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
-    let n = cmdline_read(buf);
+    let n = cmdline_loaded();
     if n == 0 {
         return;
     }
+    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
     let (start, len) = match cmdline_prog(&buf[..n], n) {
         Some(v) => v,
         None => return,
@@ -1714,15 +1732,16 @@ pub unsafe fn publish_exe_guest() {
     if STATE.swap(1, Ordering::AcqRel) != 0 {
         return;
     }
-    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
-    let n = cmdline_read(buf);
+    let n = cmdline_loaded();
     if n == 0 {
         return;
     }
+    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
     let (start, len) = match cmdline_prog(&buf[..n], n) {
         Some(v) => v,
         None => return,
     };
+    // 拷贝出 prog，后续可独立使用且保证 NUL 结尾。
     let prog = &buf[start..start + len];
     let mut joined = [0u8; PATH_MAX];
     let mut jn = 0usize;
@@ -1731,7 +1750,7 @@ pub unsafe fn publish_exe_guest() {
         // 钩子真正 exec 的是 rootfs 里那个文件，所以它给 loader 的程序参数带
         // 着 rootfs 前缀（实测 evidence 217 第一版就踩在这里：发布出去的是
         // `/data/user/0/…/rootfs/usr/bin/ls`）。折回 guest 路径再发布。
-        let _ = rootfd();
+        let _ = rootfd_ready();
         let mut gp = [0u8; PATH_MAX];
         match guest_path_from_real(prog, gp.as_mut_ptr(), PATH_MAX) {
             Some(g) if g > 0 && g < PATH_MAX => {
@@ -1765,7 +1784,9 @@ pub unsafe fn publish_exe_guest() {
     if on > 0 && on < PATH_MAX {
         exe_publish(&out[..on]);
         // Bun（含 `bun build --compile` 单文件应用）：本进程切到真实路径视图。
-        if execpolicy::bun_elf(&out[..on]) {
+        // 主程序的 ELF 已经被 ld.so 映射进内存，直接扫它的 .dynstr 即可，
+        // 不再重新 open 目标文件、重读 ELF 头。
+        if crate::boot::main_is_bun() {
             EXE_REAL_VIEW.store(true, Ordering::Release);
             execpolicy::log_bun(&out[..on]);
         }
@@ -1910,6 +1931,57 @@ unsafe fn rootfd_ready() -> CInt {
     rootfd()
 }
 
+/// Open an absolute guest path with the kernel's RESOLVE_IN_ROOT: one syscall
+/// replaces the component-by-component readlinkat/openat walk for the fixed
+/// internal files (`/etc/husk/gpu-env`, `/run/husk/mounts`). The kernel also
+/// refuses `..`/absolute-symlink escapes on its own, so this keeps the same
+/// confinement as resolve_parent_follow.
+///
+/// Returns fd >= 0, or a negative errno. The caller must fall back to the old
+/// path walk when this returns -ENOSYS / -EINVAL / -EPERM (kernel or seccomp
+/// without openat2 support).
+pub(crate) unsafe fn open_guest_rooted(guest_abs: &[u8], flags: CInt, mode: CInt) -> CInt {
+    const SYS_OPENAT2: usize = 437;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let mut len = guest_abs.len();
+    while len > 0 && guest_abs[len - 1] == 0 {
+        len -= 1;
+    }
+    if len < 2 || guest_abs[0] != b'/' || len + 1 >= PATH_MAX {
+        return -22;
+    }
+    let rfd = rootfd();
+    if rfd < 0 {
+        return rfd;
+    }
+    let mut pz = [0u8; PATH_MAX];
+    pz[..len].copy_from_slice(&guest_abs[..len]);
+    pz[len] = 0;
+    let how = OpenHow {
+        flags: flags as u64,
+        mode: mode as u64,
+        resolve: RESOLVE_IN_ROOT,
+    };
+    let r = syscall4(
+        SYS_OPENAT2,
+        rfd as usize,
+        pz.as_ptr().add(1) as usize,
+        &how as *const OpenHow as usize,
+        core::mem::size_of::<OpenHow>(),
+    );
+    if r >= 0 {
+        r as CInt
+    } else {
+        r as CInt
+    }
+}
+
 unsafe fn guest_root() -> &'static [u8] {
     if ROOT_REAL_LEN > 0 {
         core::slice::from_raw_parts(ROOT_REAL.as_ptr(), ROOT_REAL_LEN)
@@ -1925,7 +1997,7 @@ unsafe fn guest_root() -> &'static [u8] {
 /// programs that save and restore their initial directory (find(1) does) warn
 /// about it. One raw chdir at boot, before any program code runs, fixes both.
 pub unsafe fn set_guest_cwd() {
-    let _ = rootfd();
+    let _ = rootfd_ready();
     let g = guest_root();
     if g.is_empty() {
         return;
@@ -1996,7 +2068,7 @@ unsafe fn cwd_compute(out: &mut [u8; PATH_MAX]) -> usize {
         PATH_MAX - 1,
     );
     if n > 0 {
-        let _ = rootfd();
+        let _ = rootfd_ready();
         let mut rl = n as usize;
         while rl > 0 && real[rl - 1] == 0 {
             rl -= 1;
@@ -2624,6 +2696,10 @@ unsafe fn mnt_open_at_real(real: &[u8; PATH_MAX], flags: CInt, mode: CInt) -> CI
 }
 
 unsafe fn mnt_open_table(flags: CInt, mode: CInt) -> CInt {
+    let rooted = open_guest_rooted(MNT_FILE, flags, mode);
+    if rooted >= 0 || (rooted != -38 && rooted != -22 && rooted != -1) {
+        return rooted;
+    }
     if let Some(p) = mnt_table_real_cached() {
         return ret_or_errno(syscall4(
             SYS_OPENAT,
@@ -2699,17 +2775,19 @@ unsafe fn mnt_pad(out: &mut [u8], at: &mut usize, s: &[u8]) -> bool {
 /// 掉到 21.59 µs/op（2.4 倍），因为每次路径解析都要 open+read+close 一次。栈
 /// 缓冲只多一个 4 KiB 帧（这个函数本来就在 8–20 KiB 的帧里），并发行为不变。
 unsafe fn mnt_read_file() {
-    // 先取戳、后读文件：两次之间若真有人改了表，下一次解析比戳就会发现。
-    // 顺序反过来（先读后取戳）会把「读的旧内容 + 新戳」钉死在内存里。
-    let mut stamp = [0i64; 3];
-    let have_stamp = mnt_stamp_stat(&mut stamp);
     let fd = mnt_open_table(0, 0);
     if fd < 0 {
-        if have_stamp {
+        // 保留旧语义：文件在 stat 之后消失时把戳标为不可用。
+        let mut s = [0i64; 3];
+        if mnt_stamp_stat(&mut s) {
             MNT_STAMP_OK.store(0, Ordering::Release);
         }
         return;
     }
+    // 先取戳、后读文件：两次之间若真有人改了表，下一次解析比戳就会发现。
+    // 顺序反过来（先读后取戳）会把「读的旧内容 + 新戳」钉死在内存里。
+    let mut stamp = [0i64; 3];
+    let have_stamp = mnt_stamp_stat_fd(fd, &mut stamp);
     // MaybeUninit：`[0u8; 4096]` 每次路径解析都要 memset 4 KiB，实测单线程
     // 慢 2–4%。读多少就只读多少，`n` 之外的字节永远不被读。
     const CAP: usize = 4096;
@@ -2915,6 +2993,29 @@ unsafe fn mnt_stamp_stat(out: &mut [i64; 3]) -> bool {
         AT_FDCWD as usize,
         real.as_ptr() as usize,
         0,
+        (0x40 | 0x200) as usize,
+        buf.as_mut_ptr() as usize,
+    );
+    if r != 0 {
+        return false;
+    }
+    let b = buf.as_ptr();
+    out[0] = core::ptr::read_unaligned(b.add(0x70) as *const i64);
+    out[1] = core::ptr::read_unaligned(b.add(0x78) as *const u32) as i64;
+    out[2] = core::ptr::read_unaligned(b.add(0x28) as *const u64) as i64;
+    true
+}
+
+/// 同 mnt_stamp_stat，但直接对已打开的 fd 调 statx(AT_EMPTY_PATH)：
+/// 省掉又一轮路径解析。调用方保证 fd 在 statx 与读取内容之前打开。
+unsafe fn mnt_stamp_stat_fd(fd: CInt, out: &mut [i64; 3]) -> bool {
+    const AT_EMPTY_PATH_: usize = 0x1000;
+    let mut buf = [0u8; 256];
+    let r = syscall5(
+        SYS_STATX,
+        fd as usize,
+        b"\0".as_ptr() as usize,
+        AT_EMPTY_PATH_,
         (0x40 | 0x200) as usize,
         buf.as_mut_ptr() as usize,
     );
@@ -13436,19 +13537,90 @@ pub unsafe extern "C" fn execve(
         Some(n) => n,
         None => return set_errno(36),
     };
+    let pseudo_passthrough = pseudo_path(&gp[..n]) && passthrough(&gp[..n]);
+    let mut parent_fd: CInt = -1;
+    let mut target_name = [0u8; 256];
+    let mut target_name_len = 0usize;
+    let mut real = [0u8; PATH_MAX];
+    let mut fd: CInt = -1;
+    let mut facts = execpolicy::ElfFacts::none();
+    let mut probe = execpolicy::TargetProbe::none();
+    let mut target_under_root = false;
+
+    // 一次解析 + 一次打开：静态 ELF / 动态解释器 / Bun / Chromium 策略全部
+    // 复用这同一份结果。旧实现会为 static_elf、bun_elf、ensure_args、正式
+    // open 各走一次 rootfd 路径解析并重复打开目标，单次 exec 光这条就 ~1 ms。
+    if !pseudo_passthrough {
+        target_under_root = under_root(&gp[..n]);
+        if target_under_root {
+            // 已经是宿主真路径（通常来自 /proc/self/exe），绕过 rootfd 遍历。
+            real[..n].copy_from_slice(&gp[..n]);
+            real[n] = 0;
+            fd = ret_or_errno(syscall4(
+                SYS_OPENAT,
+                AT_FDCWD as usize,
+                real.as_ptr() as usize,
+                0o2000000, // O_RDONLY|O_CLOEXEC
+                0,
+            ));
+            if fd < 0 {
+                let (b, i) = dec_buf(*__errno_location() as i64);
+                dbg_file(&[b"  ! open failed: ", &b[i..], b"\n"]);
+                return -1;
+            }
+            facts = execpolicy::probe_elf(fd);
+        } else {
+            parent_fd = match rc::resolve_parent_follow(rfd, &gp[..n], &mut target_name) {
+                Ok(f) => f,
+                Err(e) => return set_errno(e),
+            };
+            target_name_len = target_name.iter().position(|c| *c == 0).unwrap_or(0);
+            if target_name_len == 0 || target_name_len >= target_name.len() {
+                rc::close(parent_fd);
+                return set_errno(36);
+            }
+            target_name[target_name_len] = 0;
+            if real_path(parent_fd, &target_name[..target_name_len], &mut real).is_none() {
+                rc::close(parent_fd);
+                dbg_file(&[b"  ! resolve failed for ", &gp[..n], b"\n"]);
+                return set_errno(2);
+            }
+            dbg_file(&[
+                b"  real=",
+                &real[..real.iter().position(|c| *c == 0).unwrap_or(0)],
+                b"\n",
+            ]);
+            fd = ret_or_errno(syscall4(
+                SYS_OPENAT,
+                parent_fd as usize,
+                target_name.as_ptr() as usize,
+                0o2000000, // O_RDONLY|O_CLOEXEC
+                0,
+            ));
+            if fd < 0 {
+                rc::close(parent_fd);
+                let (b, i) = dec_buf(*__errno_location() as i64);
+                dbg_file(&[b"  ! open failed: ", &b[i..], b"\n"]);
+                return -1;
+            }
+            facts = execpolicy::probe_elf(fd);
+            probe = execpolicy::TargetProbe {
+                dirfd: parent_fd,
+                resolved_name: &target_name[..target_name_len],
+                is_elf: Some(facts.is_elf),
+            };
+        }
+    }
+
     // 静态 ELF 不加载我们，只能给它真实路径（见 execpolicy::static_elf）。
-    let static_target = execpolicy::static_elf(&gp[..n]);
+    let static_target = !pseudo_passthrough && !target_under_root && facts.static_target;
     if static_target {
         execpolicy::log_static(&gp[..n]);
     }
-    // Bun 运行时（含 `bun build --compile` 的单文件应用）：给它真实路径视图
+    // Bun 运行时（含 `bun build --compile` 单文件应用）：给它真实路径视图
     // （见 execpolicy::bun_elf）。进程内的 getcwd/readlink/realpath 由
     // publish_exe_guest 在 boot 时再判一次并置 EXE_REAL_VIEW。
-    let bun_target = if static_target {
-        false
-    } else {
-        execpolicy::bun_elf(&gp[..n])
-    };
+    let bun_target = !pseudo_passthrough && !target_under_root && facts.is_bun;
     let cef_icd = if static_target {
         None
     } else {
@@ -13462,8 +13634,12 @@ pub unsafe extern "C" fn execve(
     // 命令行策略：一次 exec 该补的参数只在这里补。壳能被绕过（程序自己生成的
     // desktop 条目直指二进制），execve 不能——所有入口最后都折到这一个符号。
     // 幂等：调用方自己给的参数永远优先。
-    let augmented_argv = execpolicy::ensure_args(rfd, &gp[..n], argv, envp);
+    let augmented_argv = execpolicy::ensure_args(rfd, &gp[..n], &probe, argv, envp);
     let argv = augmented_argv.as_ptr(argv);
+    if parent_fd >= 0 {
+        rc::close(parent_fd);
+        parent_fd = -1;
+    }
     // Bun 真实路径视图：argv 里的 guest 绝对路径换成真实路径（见 bun_argv）。
     let bun_argv = if bun_target {
         execpolicy::bun_argv(argv)
@@ -13481,7 +13657,7 @@ pub unsafe extern "C" fn execve(
         as_given[..n].copy_from_slice(&gp[..n]);
         as_given[n] = 0;
     }
-    if pseudo_path(&gp[..n]) && passthrough(&gp[..n]) {
+    if pseudo_passthrough {
         return ret_or_errno(syscall4(
             SYS_EXECVE,
             gp.as_ptr() as usize,
@@ -13489,44 +13665,6 @@ pub unsafe extern "C" fn execve(
             envp as usize,
             0,
         ));
-    }
-    let mut real = [0u8; PATH_MAX];
-    if under_root(&gp[..n]) {
-        // Already real (derived from /proc/self/exe): skip the guest lookup but
-        // keep the loader re-entry below, which a dynamic guest ELF still needs.
-        real[..n].copy_from_slice(&gp[..n]);
-        real[n] = 0;
-    } else {
-        let mut name = [0u8; 256];
-        let parent = match rc::resolve_parent_follow(rfd, &gp[..n], &mut name) {
-            Ok(fd) => fd,
-            Err(e) => return set_errno(e),
-        };
-        let nl = name.iter().position(|c| *c == 0).unwrap_or(0);
-        if real_path(parent, &name[..nl], &mut real).is_none() {
-            rc::close(parent);
-            dbg_file(&[b"  ! resolve failed for ", &gp[..n], b"\n"]);
-            return set_errno(2);
-        }
-        dbg_file(&[
-            b"  real=",
-            &real[..real.iter().position(|c| *c == 0).unwrap_or(0)],
-            b"\n",
-        ]);
-        rc::close(parent);
-    }
-
-    let fd = ret_or_errno(syscall4(
-        SYS_OPENAT,
-        AT_FDCWD as usize,
-        real.as_ptr() as usize,
-        0,
-        0,
-    ));
-    if fd < 0 {
-        let (b, i) = dec_buf(*__errno_location() as i64);
-        dbg_file(&[b"  ! open failed: ", &b[i..], b"\n"]);
-        return -1;
     }
 
     // ---------------------------------------------------- #! scripts ---
@@ -13536,115 +13674,118 @@ pub unsafe extern "C" fn execve(
     // interpreter inside the guest root, and re-enter the loader with the argv
     // shape the kernel would have produced: [interp, arg?, script, argv[1..]].
     let mut hdr = [0u8; 256];
-    let hn = syscall4(
-        SYS_PREAD64,
-        fd as usize,
-        hdr.as_mut_ptr() as usize,
-        hdr.len(),
-        0,
-    );
     let mut tgt = real;
     let mut shebang_arg = [0u8; 200];
     let mut shebang_arg_len = 0usize;
     let mut is_script = false;
 
-    if hn > 2 && hdr[0] == b'#' && hdr[1] == b'!' {
-        let hn = hn as usize;
-        let mut i = 2usize;
-        while i < hn && (hdr[i] == b' ' || hdr[i] == b'\t') {
-            i += 1;
-        }
-        let istart = i;
-        while i < hn && hdr[i] != b' ' && hdr[i] != b'\t' && hdr[i] != b'\n' && hdr[i] != b'\r' {
-            i += 1;
-        }
-        if i == istart {
-            rc::close(fd);
-            return set_errno(ENOEXEC);
-        }
-        // one optional argument, as the kernel allows
-        let mut j = i;
-        while j < hn && (hdr[j] == b' ' || hdr[j] == b'\t') {
-            j += 1;
-        }
-        let astart = j;
-        while j < hn && hdr[j] != b'\n' && hdr[j] != b'\r' {
-            j += 1;
-        }
-        if j > astart {
-            let l = core::cmp::min(j - astart, shebang_arg.len() - 1);
-            shebang_arg[..l].copy_from_slice(&hdr[astart..astart + l]);
-            shebang_arg_len = l;
-        }
-        let mut interp = [0u8; PATH_MAX];
-        let l = i - istart;
-        if l >= PATH_MAX {
-            rc::close(fd);
-            return set_errno(36);
-        }
-        interp[..l].copy_from_slice(&hdr[istart..i]);
-        interp[l] = 0;
-        if interp[0] != b'/' {
-            rc::close(fd);
-            return set_errno(ENOEXEC);
-        }
-        // Two candidates, and that is enough for a usr-merged rootfs:
-        //   <root>/usr/bin/x   (what Ubuntu 24.04 actually stores)
-        //   <root>/bin/x       (the pre-merge spelling a shebang may still use)
-        // Anything deeper (python3 -> python3.12) is left to the kernel: it is a
-        // symlink *inside* the root, so it resolves correctly once we are there.
-        let root = guest_root();
-        let mut found = false;
-        for variant in 0..2usize {
-            let mut p = [0u8; PATH_MAX];
-            if root.len() + 4 + l + 1 >= PATH_MAX {
-                break;
+    if !facts.is_elf {
+        let hn = syscall4(
+            SYS_PREAD64,
+            fd as usize,
+            hdr.as_mut_ptr() as usize,
+            hdr.len(),
+            0,
+        );
+        if hn > 2 && hdr[0] == b'#' && hdr[1] == b'!' {
+            let hn = hn as usize;
+            let mut i = 2usize;
+            while i < hn && (hdr[i] == b' ' || hdr[i] == b'\t') {
+                i += 1;
             }
-            let mut o = root.len();
-            p[..root.len()].copy_from_slice(root);
-            if variant == 1 {
-                p[o..o + 4].copy_from_slice(b"/usr");
-                o += 4;
+            let istart = i;
+            while i < hn && hdr[i] != b' ' && hdr[i] != b'\t' && hdr[i] != b'\n' && hdr[i] != b'\r'
+            {
+                i += 1;
             }
-            p[o..o + l].copy_from_slice(&interp[..l]);
-            o += l;
-            p[o] = 0;
-            let f = syscall4(SYS_OPENAT, AT_FDCWD as usize, p.as_ptr() as usize, 0, 0);
-            if f >= 0 {
-                rc::close(f as CInt);
-                tgt = p;
-                found = true;
-                break;
+            if i == istart {
+                rc::close(fd);
+                return set_errno(ENOEXEC);
             }
+            // one optional argument, as the kernel allows
+            let mut j = i;
+            while j < hn && (hdr[j] == b' ' || hdr[j] == b'\t') {
+                j += 1;
+            }
+            let astart = j;
+            while j < hn && hdr[j] != b'\n' && hdr[j] != b'\r' {
+                j += 1;
+            }
+            if j > astart {
+                let l = core::cmp::min(j - astart, shebang_arg.len() - 1);
+                shebang_arg[..l].copy_from_slice(&hdr[astart..astart + l]);
+                shebang_arg_len = l;
+            }
+            let mut interp = [0u8; PATH_MAX];
+            let l = i - istart;
+            if l >= PATH_MAX {
+                rc::close(fd);
+                return set_errno(36);
+            }
+            interp[..l].copy_from_slice(&hdr[istart..i]);
+            interp[l] = 0;
+            if interp[0] != b'/' {
+                rc::close(fd);
+                return set_errno(ENOEXEC);
+            }
+            // Two candidates, and that is enough for a usr-merged rootfs:
+            //   <root>/usr/bin/x   (what Ubuntu 24.04 actually stores)
+            //   <root>/bin/x       (the pre-merge spelling a shebang may still use)
+            // Anything deeper (python3 -> python3.12) is left to the kernel: it is a
+            // symlink *inside* the root, so it resolves correctly once we are there.
+            let root = guest_root();
+            let mut found = false;
+            for variant in 0..2usize {
+                let mut p = [0u8; PATH_MAX];
+                if root.len() + 4 + l + 1 >= PATH_MAX {
+                    break;
+                }
+                let mut o = root.len();
+                p[..root.len()].copy_from_slice(root);
+                if variant == 1 {
+                    p[o..o + 4].copy_from_slice(b"/usr");
+                    o += 4;
+                }
+                p[o..o + l].copy_from_slice(&interp[..l]);
+                o += l;
+                p[o] = 0;
+                let f = syscall4(SYS_OPENAT, AT_FDCWD as usize, p.as_ptr() as usize, 0, 0);
+                if f >= 0 {
+                    rc::close(f as CInt);
+                    tgt = p;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                rc::close(fd);
+                return set_errno(ENOENT);
+            }
+            is_script = true;
         }
-        if !found {
-            rc::close(fd);
-            return set_errno(ENOENT);
-        }
-        is_script = true;
     }
 
-    let tfd = if is_script {
+    let dynamic = if is_script {
         let f = ret_or_errno(syscall4(
             SYS_OPENAT,
             AT_FDCWD as usize,
             tgt.as_ptr() as usize,
-            0,
+            0o2000000,
             0,
         ));
         if f < 0 {
             rc::close(fd);
             return -1;
         }
-        f
-    } else {
-        fd
-    };
-    let dynamic = elf_interp(tfd);
-    rc::close(tfd);
-    if tfd != fd {
+        let interp_facts = execpolicy::probe_elf(f);
+        rc::close(f);
         rc::close(fd);
-    }
+        interp_facts.has_interp
+    } else {
+        let d = facts.has_interp;
+        rc::close(fd);
+        d
+    };
 
     if !dynamic {
         if !is_script {

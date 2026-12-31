@@ -68,6 +68,12 @@ unsafe fn tid() -> i32 {
 }
 
 unsafe fn open_guest(path: &[u8]) -> i32 {
+    // Fixed path inside the guest root: one kernel-confined openat2 syscall
+    // replaces the component walk; fall back when openat2 is unavailable.
+    let rooted = crate::open_guest_rooted(path, 0, 0);
+    if rooted >= 0 || (rooted != -38 && rooted != -22 && rooted != -1) {
+        return rooted;
+    }
     let mut gp = [0u8; crate::PATH_MAX];
     let n = match crate::abs_guest_raw(path.as_ptr() as *const crate::CChar, &mut gp) {
         Some(n) => n,

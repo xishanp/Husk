@@ -356,6 +356,146 @@ unsafe fn dyn_val(l_ld: usize, tag: i64, map: &ObjMap) -> u64 {
     0
 }
 
+/// One object's resolved dynamic-table pointers, read in a single PT_DYNAMIC
+/// pass. Boot used to scan the table up to eight times per object (once per
+/// tag), which showed up as ~300 us of the exec budget.
+#[derive(Clone, Copy)]
+struct DynMeta {
+    strtab: usize,
+    symtab: usize,
+    gnu_hash: usize,
+    strsz: usize,
+    rela: usize,
+    relasz: usize,
+    jmprel: usize,
+    pltrelsz: usize,
+}
+
+const OBJ_META_N: usize = 8;
+
+#[derive(Clone, Copy)]
+struct ObjMeta {
+    l_addr: u64,
+    l_ld: usize,
+    map: ObjMap,
+    dynm: DynMeta,
+    state: u8, // 0 empty, 1 usable, 2 unusable
+}
+
+const EMPTY_DYN_META: DynMeta = DynMeta {
+    strtab: 0,
+    symtab: 0,
+    gnu_hash: 0,
+    strsz: 0,
+    rela: 0,
+    relasz: 0,
+    jmprel: 0,
+    pltrelsz: 0,
+};
+
+const EMPTY_OBJ_META: ObjMeta = ObjMeta {
+    l_addr: 0,
+    l_ld: 0,
+    map: ObjMap {
+        ranges: [MapRange {
+            start: 0,
+            end: 0,
+            flags: 0,
+        }; MAX_LOAD_RANGES],
+        count: 0,
+    },
+    dynm: EMPTY_DYN_META,
+    state: 0,
+};
+
+// Boot is single-threaded; the cache is enabled only inside nr_boot and turned
+// off before any guest code can call find_sym from another thread. Keeping the
+// cache in BSS avoids any heap allocation or memcpy before our imports exist.
+static mut OBJ_META_CACHE: [ObjMeta; OBJ_META_N] = [EMPTY_OBJ_META; OBJ_META_N];
+static mut OBJ_META_USED: usize = 0;
+static mut OBJ_META_ROT: usize = 0;
+static mut OBJ_META_ON: u32 = 0;
+
+/// Look up (or populate) the metadata cache for one object. Returns the slot
+/// index, or usize::MAX when the object cannot be mapped/validated.
+unsafe fn obj_meta(l_addr: u64, l_ld: usize) -> usize {
+    let mut i = 0usize;
+    while i < OBJ_META_USED {
+        let e = &*core::ptr::addr_of!(OBJ_META_CACHE[i]);
+        if e.l_addr == l_addr && e.l_ld == l_ld {
+            return if e.state == 1 { i } else { usize::MAX };
+        }
+        i += 1;
+    }
+    let slot = if OBJ_META_USED < OBJ_META_N {
+        let s = OBJ_META_USED;
+        OBJ_META_USED = s + 1;
+        s
+    } else {
+        let s = OBJ_META_ROT & (OBJ_META_N - 1);
+        OBJ_META_ROT = OBJ_META_ROT.wrapping_add(1);
+        s
+    };
+    let e = &mut *core::ptr::addr_of_mut!(OBJ_META_CACHE[slot]);
+    e.l_addr = l_addr;
+    e.l_ld = l_ld;
+    e.state = 2;
+    if !object_map(l_addr, l_ld, &mut e.map) || !e.map.contains(l_ld, 16) {
+        return usize::MAX;
+    }
+    let map = &e.map;
+    let mut strtab_raw = 0u64;
+    let mut symtab_raw = 0u64;
+    let mut gnu_hash_raw = 0u64;
+    let mut strsz_raw = 0u64;
+    let mut rela_raw = 0u64;
+    let mut relasz_raw = 0u64;
+    let mut jmprel_raw = 0u64;
+    let mut pltrelsz_raw = 0u64;
+    let mut p = l_ld;
+    let mut guard = 0usize;
+    while guard < 1024 {
+        if !map.contains(p, 16) {
+            break;
+        }
+        let t = rd8(p) as i64;
+        if t == DT_NULL {
+            break;
+        }
+        let v = rd8(p + 8);
+        if t == DT_STRTAB {
+            strtab_raw = v;
+        } else if t == DT_SYMTAB {
+            symtab_raw = v;
+        } else if t == DT_GNU_HASH {
+            gnu_hash_raw = v;
+        } else if t == DT_STRSZ {
+            strsz_raw = v;
+        } else if t == DT_RELA {
+            rela_raw = v;
+        } else if t == DT_RELASZ {
+            relasz_raw = v;
+        } else if t == DT_JMPREL {
+            jmprel_raw = v;
+        } else if t == DT_PLTRELSZ {
+            pltrelsz_raw = v;
+        }
+        p += 16;
+        guard += 1;
+    }
+    let dp = core::ptr::addr_of_mut!(e.dynm);
+    (*dp).strtab = norm_dyn(strtab_raw, l_addr, map);
+    (*dp).symtab = norm_dyn(symtab_raw, l_addr, map);
+    (*dp).gnu_hash = norm_dyn(gnu_hash_raw, l_addr, map);
+    (*dp).strsz = strsz_raw as usize;
+    (*dp).rela = norm_dyn(rela_raw, l_addr, map);
+    (*dp).relasz = relasz_raw as usize;
+    (*dp).jmprel = norm_dyn(jmprel_raw, l_addr, map);
+    (*dp).pltrelsz = pltrelsz_raw as usize;
+    e.state = 1;
+    slot
+}
+
 fn gnu_hash(name: usize, len: usize) -> u32 {
     let mut h: u32 = 5381;
     let mut i = 0;
@@ -368,40 +508,19 @@ fn gnu_hash(name: usize, len: usize) -> u32 {
     h
 }
 
-/// Resolve `name` in one object. Returns an absolute address or 0.
-unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
-    let map_ptr = core::ptr::addr_of_mut!(MAP_SCRATCH);
-    if !object_map(l_addr, l_ld, &mut *map_ptr) {
-        return 0;
-    }
-    let map = &*map_ptr;
-    if debug2_on() {
-        say(&[b"nr-boot: map ranges="]);
-        say_hex(map.count);
-        say(&[b" first="]);
-        say_hex(map.ranges[0].start as usize);
-        say(&[b" last="]);
-        say_hex(map.ranges[map.count - 1].end as usize);
-        say(&[b"\n"]);
-    }
+/// GNU-hash symbol lookup given one object's already-validated table pointers.
+unsafe fn find_sym_tables(
+    l_addr: u64,
+    map: &ObjMap,
+    strtab: usize,
+    symtab: usize,
+    hash: usize,
+    strsz: usize,
+    name: usize,
+    len: usize,
+) -> u64 {
     if len == 0 || len > 255 {
         return 0;
-    }
-
-    let strtab = norm_dyn(dyn_val(l_ld, DT_STRTAB, &map), l_addr, &map);
-    let symtab = norm_dyn(dyn_val(l_ld, DT_SYMTAB, &map), l_addr, &map);
-    let hash = norm_dyn(dyn_val(l_ld, DT_GNU_HASH, &map), l_addr, &map);
-    let strsz = dyn_val(l_ld, DT_STRSZ, &map) as usize;
-    if debug2_on() {
-        say(&[b"nr-boot: tables str="]);
-        say_hex(strtab);
-        say(&[b" sym="]);
-        say_hex(symtab);
-        say(&[b" hash="]);
-        say_hex(hash);
-        say(&[b" strsz="]);
-        say_hex(strsz);
-        say(&[b"\n"]);
     }
     if strtab == 0
         || symtab == 0
@@ -558,6 +677,60 @@ unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
     }
 }
 
+/// Resolve `name` in one object. Returns an absolute address or 0.
+unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
+    if OBJ_META_ON != 0 {
+        let idx = obj_meta(l_addr, l_ld);
+        if idx == usize::MAX {
+            return 0;
+        }
+        let e = &*core::ptr::addr_of!(OBJ_META_CACHE[idx]);
+        return find_sym_tables(
+            l_addr,
+            &e.map,
+            e.dynm.strtab,
+            e.dynm.symtab,
+            e.dynm.gnu_hash,
+            e.dynm.strsz,
+            name,
+            len,
+        );
+    }
+    if len == 0 || len > 255 {
+        return 0;
+    }
+    let map_ptr = core::ptr::addr_of_mut!(MAP_SCRATCH);
+    if !object_map(l_addr, l_ld, &mut *map_ptr) {
+        return 0;
+    }
+    let map = &*map_ptr;
+    if debug2_on() {
+        say(&[b"nr-boot: map ranges="]);
+        say_hex(map.count);
+        say(&[b" first="]);
+        say_hex(map.ranges[0].start as usize);
+        say(&[b" last="]);
+        say_hex(map.ranges[map.count - 1].end as usize);
+        say(&[b"\n"]);
+    }
+    let strtab = norm_dyn(dyn_val(l_ld, DT_STRTAB, &map), l_addr, &map);
+    let symtab = norm_dyn(dyn_val(l_ld, DT_SYMTAB, &map), l_addr, &map);
+    let hash = norm_dyn(dyn_val(l_ld, DT_GNU_HASH, &map), l_addr, &map);
+    let strsz = dyn_val(l_ld, DT_STRSZ, &map) as usize;
+    if debug2_on() {
+        say(&[b"nr-boot: tables str="]);
+        say_hex(strtab);
+        say(&[b" sym="]);
+        say_hex(symtab);
+        say(&[b" hash="]);
+        say_hex(hash);
+        say(&[b" strsz="]);
+        say_hex(strsz);
+        say(&[b"\n"]);
+    }
+    find_sym_tables(l_addr, &map, strtab, symtab, hash, strsz, name, len)
+}
+
 /// Resolve `name` anywhere in the link map chain.
 unsafe fn resolve(main_map: usize, name: usize, len: usize) -> u64 {
     let mut l = main_map;
@@ -625,6 +798,62 @@ unsafe fn make_writable(addr: usize, len: usize) -> bool {
     let start = addr & !(ps - 1);
     let end = (addr + len + ps - 1) & !(ps - 1);
     sys_mprotect(start, end - start, PROT_READ | PROT_WRITE) == 0
+}
+
+/// Remembers pages already made writable during one boot phase. GOT slots of
+/// one object usually cluster in one or two pages; repeating mprotect for every
+/// slot cost ~80-100 syscalls per exec. A cache is scoped to a single object /
+/// boot pass so a page reused after dlclose can never inherit a stale entry.
+struct WritableCache {
+    p0: usize,
+    p1: usize,
+    p2: usize,
+    p3: usize,
+    count: usize,
+}
+
+impl WritableCache {
+    // Scalar fields, not an array: initializing an array here made rustc emit a
+    // `memset@plt` call inside nr_boot, before the shim's own GOT is resolved.
+    // That was an instant SIGSEGV even though the ordinary unit tests were green.
+    fn new() -> WritableCache {
+        WritableCache {
+            p0: 0,
+            p1: 0,
+            p2: 0,
+            p3: 0,
+            count: 0,
+        }
+    }
+
+    unsafe fn ensure(&mut self, addr: usize, len: usize) -> bool {
+        let ps = page_size();
+        let start = addr & !(ps - 1);
+        if (self.count > 0 && self.p0 == start)
+            || (self.count > 1 && self.p1 == start)
+            || (self.count > 2 && self.p2 == start)
+            || (self.count > 3 && self.p3 == start)
+        {
+            return true;
+        }
+        if !make_writable(addr, len) {
+            return false;
+        }
+        if self.count == 0 {
+            self.p0 = start;
+            self.count = 1;
+        } else if self.count == 1 {
+            self.p1 = start;
+            self.count = 2;
+        } else if self.count == 2 {
+            self.p2 = start;
+            self.count = 3;
+        } else if self.count == 3 {
+            self.p3 = start;
+            self.count = 4;
+        }
+        true
+    }
 }
 
 struct Tables;
@@ -823,7 +1052,9 @@ pub unsafe extern "C" fn nr_boot(
         say(&[b"nr-boot: extern table too large\n"]);
         return 72;
     }
+    OBJ_META_ON = 1;
     let mut i = 0;
+    let mut wr_cache = WritableCache::new();
     while i < n {
         let (name, len) = Tables::name(ext, i);
         if debug2_on() {
@@ -847,7 +1078,7 @@ pub unsafe extern "C" fn nr_boot(
             return 10 + i;
         }
         let slot = base + Tables::slot(ext, i);
-        if !make_writable(slot, 8) {
+        if !wr_cache.ensure(slot, 8) {
             return 40 + i;
         }
         wr8(slot, addr);
@@ -858,6 +1089,9 @@ pub unsafe extern "C" fn nr_boot(
     let count = Tables::count(interp);
     INTERP = interp;
     INTERP_N = count;
+    if count <= 4096 {
+        ensure_interp_index(base, interp, count);
+    }
     if count > 4096 {
         say(&[b"nr-boot: interpose table too large\n"]);
         return 73;
@@ -932,6 +1166,8 @@ pub unsafe extern "C" fn nr_boot(
         0
     };
 
+    OBJ_META_ON = 0;
+
     // 3. the seccomp trap catcher. This device's policy answers some optional
     //    syscalls with SIGSYS, and a handler can only be installed by us: the
     //    embedded object has no .init_array of its own that the loader would run.
@@ -974,6 +1210,33 @@ pub unsafe extern "C" fn nr_boot(
         say(&[b"\n"]);
     }
     0
+}
+
+/// True when the main executable the loader mapped is Bun or a
+/// `bun build --compile` single-file app. The `.dynstr` is already mapped in
+/// this process, so this reads memory instead of re-opening and re-probing the
+/// file (publish_exe_guest used to do that on every exec).
+pub unsafe fn main_is_bun() -> bool {
+    if MAIN_MAP == 0 {
+        return false;
+    }
+    let l_addr = rd8(MAIN_MAP + L_ADDR);
+    let l_ld = rd8(MAIN_MAP + L_LD) as usize;
+    let idx = obj_meta(l_addr, l_ld);
+    if idx == usize::MAX {
+        return false;
+    }
+    let e = &*core::ptr::addr_of!(OBJ_META_CACHE[idx]);
+    let strtab = e.dynm.strtab;
+    let strsz = e.dynm.strsz;
+    if strtab == 0 || strsz == 0 || strsz > 4 * 1024 * 1024 {
+        return false;
+    }
+    if !e.map.contains(strtab, strsz) {
+        return false;
+    }
+    let buf = core::slice::from_raw_parts(strtab as *const u8, strsz);
+    crate::execpolicy::find_bun_marker(buf)
 }
 
 /// Diagnostics are opt-in through the environment (`NR_BOOT_DEBUG=1`) so the
@@ -1031,19 +1294,89 @@ unsafe fn debug_on() -> bool {
     false
 }
 
+/// Interpose name index. Built once per process in BSS: the table is a fixed
+/// list of ~225 names, and both boot-time extern resolution and GOT patching
+/// used to linearly scan all of them for every lookup (81 externs + every
+/// relocation). Open addressing keeps lookups O(1) with no allocations and
+/// no external symbols.
+const INTERP_HASH_SIZE: usize = 8192;
+static mut INTERP_HASH: [u16; INTERP_HASH_SIZE] = [0; INTERP_HASH_SIZE];
+static mut INTERP_INDEXED: usize = 0;
+
+#[inline]
+unsafe fn sym_hash(p: usize, len: usize) -> u32 {
+    let mut h: u32 = 2166136261;
+    let mut i = 0;
+    while i < len {
+        h ^= rd1(p + i) as u32;
+        h = h.wrapping_mul(16777619);
+        i += 1;
+    }
+    h
+}
+
+unsafe fn ensure_interp_index(base: usize, interp: usize, count: usize) {
+    if INTERP_INDEXED == count {
+        return;
+    }
+    let mut i = 0usize;
+    while i < INTERP_HASH_SIZE {
+        INTERP_HASH[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < count && i < 65534 {
+        let (nm, nl) = Tables::name(interp, i);
+        let h = sym_hash(base + nm, nl) as usize;
+        let mut slot = h & (INTERP_HASH_SIZE - 1);
+        let mut guard = 0usize;
+        while guard < INTERP_HASH_SIZE {
+            if INTERP_HASH[slot] == 0 {
+                INTERP_HASH[slot] = (i + 1) as u16;
+                break;
+            }
+            slot = (slot + 1) & (INTERP_HASH_SIZE - 1);
+            guard += 1;
+        }
+        i += 1;
+    }
+    INTERP_INDEXED = count;
+}
+
+/// Probe the index with a precomputed FNV-1a hash and length. Returns the table
+/// index or usize::MAX.
+unsafe fn interp_lookup_hash(base: usize, interp: usize, name: usize, len: usize, h: u32) -> usize {
+    let mut slot = (h as usize) & (INTERP_HASH_SIZE - 1);
+    let mut guard = 0usize;
+    while guard < INTERP_HASH_SIZE {
+        let e = INTERP_HASH[slot];
+        if e == 0 {
+            return usize::MAX;
+        }
+        let i = (e - 1) as usize;
+        let (nm, nl) = Tables::name(interp, i);
+        if nl == len && mem_eq(base + nm, name, len) {
+            return i;
+        }
+        slot = (slot + 1) & (INTERP_HASH_SIZE - 1);
+        guard += 1;
+    }
+    usize::MAX
+}
+
 /// Look a name up in this object's own interpose table. Returns an absolute
 /// address, or 0 if the name is not ours.
 unsafe fn self_lookup(base: usize, interp: usize, name: usize, len: usize) -> u64 {
     let count = Tables::count(interp);
-    let mut i = 0;
-    while i < count {
-        let (nm, nl) = Tables::name(interp, i);
-        if nl == len && mem_eq(base + nm, name, len) {
-            return (base + Tables::slot(interp, i)) as u64;
-        }
-        i += 1;
+    if count == 0 || count > 4096 {
+        return 0;
     }
-    0
+    ensure_interp_index(base, interp, count);
+    let i = interp_lookup_hash(base, interp, name, len, sym_hash(name, len));
+    if i == usize::MAX {
+        return 0;
+    }
+    (base + Tables::slot(interp, i)) as u64
 }
 
 /// Path entry points whose libc.so.6 definition is redirected into the shim.
@@ -1437,46 +1770,53 @@ unsafe fn patch_bodies_of(l_addr: u64, l_ld: usize, base: usize, interp: usize) 
     done
 }
 
-unsafe fn patch_object(
+unsafe fn patch_object_tables(
     l_addr: u64,
-    l_ld: usize,
+    map: &ObjMap,
+    strtab: usize,
+    symtab: usize,
+    strsz: usize,
+    rela: usize,
+    relasz: usize,
+    jmprel: usize,
+    pltrelsz: usize,
     base: usize,
     interp: usize,
-    count: usize,
 ) -> (usize, usize) {
     let mut done = 0;
     let mut failed = 0;
-    if l_ld == 0 {
-        return (0, 0);
-    }
-    let map_ptr = core::ptr::addr_of_mut!(MAP_SCRATCH);
-    if !object_map(l_addr, l_ld, &mut *map_ptr) {
-        return (0, 1);
-    }
-    let map = &*map_ptr;
-    if !map.contains(l_ld, 16) {
-        return (0, 1);
-    }
-    let strtab = norm_dyn(dyn_val(l_ld, DT_STRTAB, &map), l_addr, &map);
-    let symtab = norm_dyn(dyn_val(l_ld, DT_SYMTAB, &map), l_addr, &map);
-    let strsz = dyn_val(l_ld, DT_STRSZ, &map) as usize;
+    let mut wr_cache = WritableCache::new();
     // A dynamic object without these tables has nothing for us to patch. A
     // table with one missing is an ELF shape we do not understand and must not
     // silently accept.
     if strtab == 0 || symtab == 0 || strsz == 0 || !map.contains(strtab, strsz) {
         return (0, 1);
     }
-
-    let tables = [(DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)];
+    let tables = [(rela, relasz), (jmprel, pltrelsz)];
     let mut t = 0;
     while t < 2 {
-        let addr = norm_dyn(dyn_val(l_ld, tables[t].0, &map), l_addr, &map);
-        let size = dyn_val(l_ld, tables[t].1, &map) as usize;
+        let addr = tables[t].0;
+        let size = tables[t].1;
         // glibc pre-adjusts DT_JMPREL/DT_STRTAB/DT_SYMTAB with l_addr but resolves
         // DT_RELA through D_PTR() at the use site, so DT_RELA stays relative.
         // norm_dyn() accepts either the absolute or l_addr-relative form only
         // when the resulting pointer lands inside this object's PT_LOAD map.
         t += 1;
+        if debug2_on() {
+            say(&[b"  table "]);
+            say_hex((t - 1) as usize);
+            say(&[b" addr="]);
+            say_hex(addr);
+            say(&[b" size="]);
+            say_hex(size);
+            say(&[b" l_addr="]);
+            say_hex(l_addr as usize);
+            say(&[b"\n"]);
+        }
+        // glibc pre-adjusts DT_JMPREL/DT_STRTAB/DT_SYMTAB with l_addr but resolves
+        // DT_RELA through D_PTR() at the use site, so DT_RELA stays relative.
+        // norm_dyn() accepts either the absolute or l_addr-relative form only
+        // when the resulting pointer lands inside this object's PT_LOAD map.
         if debug2_on() {
             say(&[b"  table "]);
             say_hex((t - 1) as usize);
@@ -1550,49 +1890,106 @@ unsafe fn patch_object(
                 continue;
             }
             let cand_name = strtab + st_name;
-            let mut i = 0;
-            while i < count {
-                let (name, len) = Tables::name(interp, i);
-                let nm = base + name;
-                if len < strsz - st_name
-                    && map.contains(cand_name, len + 1)
-                    && mem_eq(nm, cand_name, len)
-                    && rd1(cand_name + len) == 0
-                {
-                    if debug2_on() {
-                        say(&[
-                            b"  hit ",
-                            core::slice::from_raw_parts(cand_name as *const u8, len),
-                            b"\n",
-                        ]);
-                    }
-                    let slot = match l_addr.checked_add(r_offset) {
-                        Some(v) => v as usize,
-                        None => {
-                            failed += 1;
-                            break;
-                        }
-                    };
-                    if !map.contains(slot, 8) {
+            // Hash the NUL-terminated dynstr symbol once, then probe the index.
+            let max_len = strsz - st_name;
+            let mut cand_len = 0usize;
+            let mut h: u32 = 2166136261;
+            while cand_len < max_len {
+                let ch = rd1(cand_name + cand_len);
+                if ch == 0 {
+                    break;
+                }
+                h ^= ch as u32;
+                h = h.wrapping_mul(16777619);
+                cand_len += 1;
+            }
+            if cand_len >= max_len {
+                continue;
+            }
+            let i = interp_lookup_hash(base, interp, cand_name, cand_len, h);
+            if i != usize::MAX {
+                if debug2_on() {
+                    say(&[
+                        b"  hit ",
+                        core::slice::from_raw_parts(cand_name as *const u8, cand_len),
+                        b"\n",
+                    ]);
+                }
+                let slot = match l_addr.checked_add(r_offset) {
+                    Some(v) => v as usize,
+                    None => {
                         failed += 1;
                         break;
                     }
-                    let target = (base + Tables::slot(interp, i)) as u64;
-                    if rd8(slot) != target {
-                        if make_writable(slot, 8) {
-                            wr8(slot, target);
-                            done += 1;
-                        } else {
-                            failed += 1;
-                        }
-                    }
+                };
+                if !map.contains(slot, 8) {
+                    failed += 1;
                     break;
                 }
-                i += 1;
+                let target = (base + Tables::slot(interp, i)) as u64;
+                if rd8(slot) != target {
+                    if wr_cache.ensure(slot, 8) {
+                        wr8(slot, target);
+                        done += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
             }
         }
     }
     (done, failed)
+}
+
+unsafe fn patch_object(
+    l_addr: u64,
+    l_ld: usize,
+    base: usize,
+    interp: usize,
+    count: usize,
+) -> (usize, usize) {
+    let _ = count;
+    if l_ld == 0 {
+        return (0, 0);
+    }
+    if OBJ_META_ON != 0 {
+        let idx = obj_meta(l_addr, l_ld);
+        if idx == usize::MAX {
+            return (0, 1);
+        }
+        let e = &*core::ptr::addr_of!(OBJ_META_CACHE[idx]);
+        return patch_object_tables(
+            l_addr,
+            &e.map,
+            e.dynm.strtab,
+            e.dynm.symtab,
+            e.dynm.strsz,
+            e.dynm.rela,
+            e.dynm.relasz,
+            e.dynm.jmprel,
+            e.dynm.pltrelsz,
+            base,
+            interp,
+        );
+    }
+    let map_ptr = core::ptr::addr_of_mut!(MAP_SCRATCH);
+    if !object_map(l_addr, l_ld, &mut *map_ptr) {
+        return (0, 1);
+    }
+    let map = &*map_ptr;
+    if !map.contains(l_ld, 16) {
+        return (0, 1);
+    }
+    let strtab = norm_dyn(dyn_val(l_ld, DT_STRTAB, &map), l_addr, &map);
+    let symtab = norm_dyn(dyn_val(l_ld, DT_SYMTAB, &map), l_addr, &map);
+    let strsz = dyn_val(l_ld, DT_STRSZ, &map) as usize;
+    let rela = norm_dyn(dyn_val(l_ld, DT_RELA, &map), l_addr, &map);
+    let relasz = dyn_val(l_ld, DT_RELASZ, &map) as usize;
+    let jmprel = norm_dyn(dyn_val(l_ld, DT_JMPREL, &map), l_addr, &map);
+    let pltrelsz = dyn_val(l_ld, DT_PLTRELSZ, &map) as usize;
+    patch_object_tables(
+        l_addr, &map, strtab, symtab, strsz, rela, relasz, jmprel, pltrelsz, base, interp,
+    )
 }
 
 /// Resolve a name at runtime for the rest of the shim (replaces dlsym on the
