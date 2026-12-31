@@ -109,9 +109,27 @@ Android 13）上，高通侧另标。
    `91711f0b…`（1,398,272 B，多了 `syscall(437)` 分发）取代；两个包都已重打重发。
 2. GNOME 壳 `Myth-Hades` 203 的 12-13 夜版**已经换上 `91711f0b…`**（包内资产 +
    `LOADER_SHA256` 同步，覆盖安装自愈），22:04 桌面出画 —— 证据 397。当前现役 GNOME 壳已到
-   当前宿主壳（Husk 0.0.57），随包 loader 为 `f39c4e84…`，1,529,344 B。
+   当前宿主壳（Husk 0.0.58），随包 loader 为 `67755371…`，1,529,344 B。
 3. 之前记的「壳里是 `5818d8c1…`、不算交付」已作废。仍然 UNVERIFIED 的是这两条修复的
    **功能复测**（tar 嵌套解包 139）与真机页大小（16K/64K）。
+
+## 0.4c. 0.0.58 验收（2026-12-31）
+
+本版只修 0.0.57 引入的 `SIGSYS` 故障（撤回 `openat2(RESOLVE_IN_ROOT)` 快路、修 `SIGSYS` handler
+的 `pc+4` 假设），0.0.57 的 exec 热路径与加载器启动优化原样保留。同一台机
+（`UKHMMB8PYTGECMNV`，RMX3357 / Android 13 / MT6893）、loader `libld-0.0.58.so`
+（sha256 `67755371a14ec4cce41346f6b381debf16084a2cf3b5ee2efc2fd49500db8aaa`，1,529,344 B）。
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| 0.0.57 故障复现 | GNOME 退出码 159「撞到 app seccomp (SIGSYS, Bad system call)」；点回收站 → `gvfs-udisks2-volume-monitor` 被杀（`UDisks2VolumeMonitor received signal 31`） | 真机 logcat / 截图，2026-12-31 晚 |
+| 0.0.58 装机后真实桌面 | `gvfs-udisks2-volume-monitor` rc=0；`gvfsd-trash` / `gvfs-udisks2-volume-monitor` 存活；GNOME 会话稳定；点回收站、任务管理器、桌面正常；`UDisks2VolumeMonitor received signal 31` 与 `Impossible to monitor trash` 不再出现 | 真机 adb 会话，2026-12-31 21:11 装机 |
+| loader 级单次路径成本 | `stat` 2.51 µs、`lstat` 2.50 µs、`open`+`close` 3.69 µs、`stat` 不存在 8.53 µs、`getpid` 0.21 µs（与 0.0.56 / 0.0.57 持平） | `bench-loader-path-20261231-2121-il.log` |
+| 轮转基准（3 运行器 × 3 轮，21:13–21:21，单轮） | `stat` × 20,000 30.1×、`open`+`close` 21.7×、`find /usr` 26.5×、`tar` 16.0×、`grep -r` 11.9×、`git clone` 10.1×、`make -j4` 3.9×、fork+exec 3.9×、顺序写 1.1× | `bench-{husk58,proot,proot-distro}-20261231-2113-il.log`，`docs/BENCHMARKS.md` |
+
+口径：`apt-get update` 热 6,332 ms 对 proot 6,527 ms（1.0×，husk58 第 1 轮 22,985 ms 离群，
+取 3 轮中位数）；husk58 第 1 轮 `find` / `tar` / `grep` / `git clone` 等也有一次尖峰，同样取中位数。
+**App 内 WPS / bun 的端到端复测本轮未做**；App 内真实桌面（GNOME / gvfs / 回收站）已验证。
 
 ## 0.4b. 0.0.57 验收（2026-12-31）
 

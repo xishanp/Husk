@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-31（0.0.57 之后）
+> 最后更新：2026-12-31（0.0.58 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -131,12 +131,13 @@
   最后一段是软链才回退完整解析；`lstat` 走同一条结果快路。`stat` × 20,000 在两条参考机上实测
   23.63→13.39 µs（RMX3357）和 22.73→15.67 µs（PLE110）；12-03 的 5.1× 在同一出厂 loader 上未复现，
   不能当作全局承诺。
-- **第三轮：exec 热路径与加载器启动（2026-12-31，loader `f39c4e84…`，0.0.57 发布；loader 级验证）**：
+- **第三轮：exec 热路径与加载器启动（2026-12-31，loader `f39c4e84…`，0.0.57 发布；0.0.58 保留，只撤回了 `openat2` 快路）**：
   - exec 策略探测一次打开目标 ELF、同时拿到 ELF 头 + 程序头 + `.dynamic`/`.dynstr`（静态 ELF / 动态解释器 / Bun / Chromium 判定共用），fail-open；Bun 只扫 `.dynstr` 的 `BUN_1.`；`main_is_bun` 直接读已映射的 `.dynstr`。
-  - `/etc/husk/gpu-env`、`/run/husk/mounts` 走 `open_guest_rooted()`（`openat2(RESOLVE_IN_ROOT)`，ENOSYS/EINVAL 回落旧遍历）；挂载表戳对已开 fd 做 `statx(AT_EMPTY_PATH)`。
+  - ~~`/etc/husk/gpu-env`、`/run/husk/mounts` 走 `open_guest_rooted()`（`openat2(RESOLVE_IN_ROOT)`）~~：**0.0.58 撤回**。Android app 域 seccomp 把 `openat2(437)` 变成 `SIGSYS`，直接杀进程 / handler 跳过指令关掉 ROOTFD；现在回到 0.0.56 的逐段解析。挂载表戳仍对已开 fd 做 `statx(AT_EMPTY_PATH)`。
   - `nr_boot`：每个对象单次 `PT_DYNAMIC` 扫描 + 几何校验缓存；互置名表开放定址哈希 + 预计算 FNV；relocation 去重复 `map.contains`；GOT 页 `mprotect` 按页缓存；`INTERP_HASH_SIZE` 8192→2048；进程名取 auxv `AT_EXECFN`（回退 `/proc/self/cmdline`）；初始 env 指针表快照（取代每次读 `/proc/self/environ`）。
   - `host_cwd_into()` 先 `getcwd(2)`，失败回退 `readlink(/proc/self/cwd)`。
-  - 实测（RMX3357，r2404）：`/usr/bin/true` 单次 exec 4.36→2.98 ms（−31%，原生 2.00 ms）；路径层单次成本与 0.0.56 持平（`stat` 2.56 µs、`open`+`close` 3.79 µs）。
+  - 实测（RMX3357，r2404）：`/usr/bin/true` 单次 exec 4.36→2.98 ms（−31%，原生 2.00 ms）；路径层单次成本与 0.0.56 持平（0.0.58 实测 `stat` 2.51 µs、`open`+`close` 3.69 µs）。
+- **0.0.58 `SIGSYS` 修复（2026-12-31，loader `67755371…`）**：撤回 `openat2(RESOLVE_IN_ROOT)` 快路（`open_guest_rooted()` 删除，`gpuenv.rs` 的 `open_guest()` 与 `mnt_open_table()` 恢复逐段解析）；`SIGSYS` handler 只在保存的 `pc` 确实指向 `svc #0`（`0xD4000001`）时才 +4，否则保持原 `pc`（kernel 4.19 进 handler 时 `pc` 已指向 `svc` 之后，无条件 +4 会跳掉保存返回值的 store，调用方拿回 ROOTFD 号并 `close()` 掉 → 全盘 EBADF、`/bin/sh` 126）。kill 家族分支（129/130/131）与 table 分支同一写法一并修正。App 内真机：`gvfs-udisks2-volume-monitor` rc=0、回收站/任务管理器正常、GNOME 稳定。
 - **第二轮快路（2026-12-31，loader `10ae1f44…`，0.0.56 发布；loader 级验证）**：
   - `ident_sync()` 增加无锁快路（`IDENT_PUB == FAKE_ID` 直接返回，不再每条路径 `gettid`）；`fake_id_update()` 仍走慢路径发布。
   - `rootfd_ready()` 拆开“是否初始化”与“存活校验”：缓存命中的热路径不 fstat；真正把 ROOTFD 交给内核的慢路径前仍调 `rootfd()` 验活（不按次数节流）。`close()` 只在 fd 号撞上 ROOTFD 时才复核存活。`virt_open()` 对非 `/proc`、`/sys` 路径前缀短路；`owners_on()` 结果缓存。

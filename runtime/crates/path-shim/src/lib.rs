@@ -1020,8 +1020,14 @@ extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
                 syscall4(SYS_EXIT_GROUP, 128 + SIGSYS_NUM, 0, 0, 0);
             }
             let pc_now = core::ptr::read_unaligned(uc.add(pc_off) as *const u64);
+            let at_svc = core::ptr::read_unaligned(pc_now as *const u32) == 0xD400_0001;
+            let next_pc = if at_svc {
+                pc_now.wrapping_add(4)
+            } else {
+                pc_now
+            };
             core::ptr::write_unaligned(uc.add(pc_off - SC_PC_TO_REGS0) as *mut u64, (-1i64) as u64);
-            core::ptr::write_unaligned(uc.add(pc_off) as *mut u64, pc_now.wrapping_add(4));
+            core::ptr::write_unaligned(uc.add(pc_off) as *mut u64, next_pc);
             return;
         }
 
@@ -1042,8 +1048,17 @@ extern "C" fn on_sigsys(_sig: CInt, info: *const u8, uc: *mut u8) {
             // Step over the `svc 0` with x0 already holding the answer, so the
             // caller sees a normal -ENOSYS or -EPERM return and continues.
             let pc_now = core::ptr::read_unaligned(uc.add(pc_off) as *const u64);
+            // 本机（4.19 / Android 13）进 handler 时保存的 pc 已经指向 `svc` 之后
+            // 的那条指令：无条件 +4 会跳过一条真实指令（实测跳过的是保存返回值的
+            // store，调用方拿回 x0 原值 = 第一个参数）。只有 pc 确实指着 `svc` 才 +4。
+            let at_svc = core::ptr::read_unaligned(pc_now as *const u32) == 0xD400_0001;
+            let next_pc = if at_svc {
+                pc_now.wrapping_add(4)
+            } else {
+                pc_now
+            };
             core::ptr::write_unaligned(uc.add(pc_off - SC_PC_TO_REGS0) as *mut u64, v as u64);
-            core::ptr::write_unaligned(uc.add(pc_off) as *mut u64, pc_now.wrapping_add(4));
+            core::ptr::write_unaligned(uc.add(pc_off) as *mut u64, next_pc);
             nr = 0;
             let _ = nr;
             return;
@@ -1945,57 +1960,6 @@ unsafe fn rootfd_ready() -> CInt {
     rootfd()
 }
 
-/// Open an absolute guest path with the kernel's RESOLVE_IN_ROOT: one syscall
-/// replaces the component-by-component readlinkat/openat walk for the fixed
-/// internal files (`/etc/husk/gpu-env`, `/run/husk/mounts`). The kernel also
-/// refuses `..`/absolute-symlink escapes on its own, so this keeps the same
-/// confinement as resolve_parent_follow.
-///
-/// Returns fd >= 0, or a negative errno. The caller must fall back to the old
-/// path walk when this returns -ENOSYS / -EINVAL / -EPERM (kernel or seccomp
-/// without openat2 support).
-pub(crate) unsafe fn open_guest_rooted(guest_abs: &[u8], flags: CInt, mode: CInt) -> CInt {
-    const SYS_OPENAT2: usize = 437;
-    const RESOLVE_IN_ROOT: u64 = 0x10;
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let mut len = guest_abs.len();
-    while len > 0 && guest_abs[len - 1] == 0 {
-        len -= 1;
-    }
-    if len < 2 || guest_abs[0] != b'/' || len + 1 >= PATH_MAX {
-        return -22;
-    }
-    let rfd = rootfd();
-    if rfd < 0 {
-        return rfd;
-    }
-    let mut pz = [0u8; PATH_MAX];
-    pz[..len].copy_from_slice(&guest_abs[..len]);
-    pz[len] = 0;
-    let how = OpenHow {
-        flags: flags as u64,
-        mode: mode as u64,
-        resolve: RESOLVE_IN_ROOT,
-    };
-    let r = syscall4(
-        SYS_OPENAT2,
-        rfd as usize,
-        pz.as_ptr().add(1) as usize,
-        &how as *const OpenHow as usize,
-        core::mem::size_of::<OpenHow>(),
-    );
-    if r >= 0 {
-        r as CInt
-    } else {
-        r as CInt
-    }
-}
-
 unsafe fn guest_root() -> &'static [u8] {
     if ROOT_REAL_LEN > 0 {
         core::slice::from_raw_parts(ROOT_REAL.as_ptr(), ROOT_REAL_LEN)
@@ -2733,10 +2697,6 @@ unsafe fn mnt_open_at_real(real: &[u8; PATH_MAX], flags: CInt, mode: CInt) -> CI
 }
 
 unsafe fn mnt_open_table(flags: CInt, mode: CInt) -> CInt {
-    let rooted = open_guest_rooted(MNT_FILE, flags, mode);
-    if rooted >= 0 || (rooted != -38 && rooted != -22 && rooted != -1) {
-        return rooted;
-    }
     if let Some(p) = mnt_table_real_cached() {
         return ret_or_errno(syscall4(
             SYS_OPENAT,

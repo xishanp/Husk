@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-31（CST）· 对应 `0.0.57`（exec 热路径与加载器启动优化；loader 级真机验证，App 内真实桌面 / WPS / bun 待替换随包 loader 后验收）
+最后核验：2026-12-31（CST）· 对应 `0.0.58`（撤回 0.0.57 的 `openat2` 快路并修 `SIGSYS` handler；loader 级 + App 内真实桌面已验证）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
@@ -76,7 +76,8 @@ socket”两件事上，不是硬件坏了：
 | 桌面会话（WD） | 两芯片已验证 | GNOME 46 + mutter 以 WD 后端在两条参考机上跑桌面：Adreno 825 2362×1080、动效在 GPU 上；Mali-G77 2400×1080、60.69 fps、连续 30 分钟、Xwayland 与输入/剪贴板正常（HuskWD evidence 378–380）。见 §5.2b |
 | 路径层缓存 | 已验证（0.0.40） | 三层（cwd / fd→路径 / 父目录 fd）+ 挂载表节流，位掩码 `NR_PERF_CACHE`；`stat` × 20,000 本机复测 23.63 → 13.39 µs（1.76×，RMX3357 出厂 loader）、22.73 → 15.67 µs（PLE110）；12-03 记的 5.1× 同机未复现。默认 0，宿主预热后发 7 |
 | 路径层缓存第二轮 | 已验证（0.0.56，loader 级） | 去每条路径 `gettid`、热路径不 fstat、挂载表戳每 32 次一查、非创建 `open` 父目录缓存/单组件快路；RMX3357 `r2404` 同机 A/B `stat` 12.52→2.38 µs、`lstat` 12.48→2.35 µs、`open`+`close` 17.45→3.53 µs；通用回归与 88,068 项 C 探针全过。App 内真实桌面 / WPS / bun 随 V3 回归 |
-| exec 热路径与加载器启动 | 已验证（0.0.57，loader 级） | 目标 ELF 一次打开/一次探测复用给静态 ELF / 解释器 / Bun / Chromium；`openat2(RESOLVE_IN_ROOT)` 开 `/etc/husk/gpu-env`、`/run/husk/mounts`；`nr_boot` 单次 `PT_DYNAMIC`、互置名表哈希化、GOT 页缓存、`AT_EXECFN`、环境表快照、`getcwd(2)`；RMX3357 `r2404` 同机 A/B `/bin/true` 单次 exec 4.36→2.98 ms（−31%，原生 2.00 ms）；路径层单次成本与 0.0.56 持平（`stat` 2.56 µs、`open`+`close` 3.79 µs）；回归 `01-no-guard` 31/31、`04-path-reliability` 14/14、`03-containment` 0 逃逸、`25-self-exe-exec` 4/4；轮转基准 `stat` 27.2×、`find /usr` 21.6×、`make -j4` 3.6× 对 proot |
+| exec 热路径与加载器启动 | 已验证（0.0.57，loader 级；0.0.58 保留） | 目标 ELF 一次打开/一次探测复用给静态 ELF / 解释器 / Bun / Chromium；`nr_boot` 单次 `PT_DYNAMIC`、互置名表哈希化、GOT 页缓存、`AT_EXECFN`、环境表快照、`getcwd(2)`；RMX3357 `r2404` 同机 A/B `/bin/true` 单次 exec 4.36→2.98 ms（−31%，原生 2.00 ms）；路径层单次成本持平（0.0.58 实测 `stat` 2.51 µs、`open`+`close` 3.69 µs）；回归 `01-no-guard` 31/31、`04-path-reliability` 14/14、`03-containment` 0 逃逸、`25-self-exe-exec` 4/4 |
+| 0.0.58 `SIGSYS` 修复（撤回 `openat2` 快路） | 已验证（0.0.58，App 内真实桌面） | 撤回 `/etc/husk/gpu-env`、`/run/husk/mounts` 的 `openat2(RESOLVE_IN_ROOT)` 快路（Android app 域 seccomp 下 `SIGSYS`：屏蔽信号线程被内核直接杀，退出码 159；handler 无条件 `pc+4` 跳过一条指令把 ROOTFD 关掉 → 全盘 `EBADF`、`/bin/sh` 126）；handler 只在 `pc` 指向 `svc #0` 时才 +4；真机装机后 `gvfs-udisks2-volume-monitor` rc=0、`gvfsd-trash` 存活、GNOME 稳定、点回收站/任务管理器正常；轮转基准（0.0.58 vs proot，3 轮中位数）`stat` 30.1×、`find /usr` 26.5×、`open`+`close` 21.7×、`tar` 16.0×、`git clone` 10.1×、`make -j4` 3.9×、fork+exec 3.9×、顺序写 1.1× |
 | exec 策略注入 | 已验证（0.0.40） | `execpolicy.rs` 在 `execve` 注入沙箱 / Firefox 参数，按 `--type=` 判幂等；`env -i` 清空环境后子进程不再被 seccomp 打死 |
 | Chromium 系 | 已验证（0.0.40，三条） | Chromium 150 headless 5/5 `RC=0` 且真窗口上屏、本地 JS/中文正常；VSCode 1.149 编辑+终端；Claude Desktop 18.35 进登录页。GPU 仍 `--disable-gpu` |
 
@@ -237,7 +238,7 @@ ls: files/rootfs-full/usr/lib/xorg/Xorg: No such file or directory
 - 窗口内容到 X server 的零拷贝（**仅 X11 过渡路径**；WD 链路无回读）。
 - WD 的实现细节、验收与缺陷见 HuskWD 仓库（本仓库不重复记）；两端共用同一套协议与后端。
 - 超过 300 秒的负载型 soak；现有 30 分钟为空载，GPU 有 300 秒四路并发探针。
-- 0.0.57 新 loader 在 App 内真实桌面 / WPS / bun 的端到端回归（loader 级已验；App 随包 loader 仍为旧版，替换随 LinuxHub 应用发布后补）。
+- 0.0.58 loader 已在 App 内验真实桌面（GNOME 稳定、gvfs/udisks/回收站正常、任务管理器可开）；WPS / bun 的 App 内端到端复测还没做（loader 级 0.0.57 已验）。
 - 「预热后全部打开三层缓存」的冷启动 139 只在两条参考机上验过（各 3 次）；其他机型的
   seccomp 策略不同，按 UNKNOWN 处理。
 

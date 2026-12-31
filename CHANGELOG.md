@@ -7,6 +7,53 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.58] - 2026-12-31
+
+这一版只修 0.0.57 引入的故障：0.0.57 给 `/etc/husk/gpu-env`、`/run/husk/mounts` 加的
+`openat2(RESOLVE_IN_ROOT)` 快路在 Android 13 的 app 域 seccomp 下会被拦成 `SIGSYS`，在两条
+路径上把桌面打挂——(a) 处理函数无条件 `pc+4` 跳掉了一条真实指令，把 ROOTFD 当挂载表 fd
+关掉；(b) 屏蔽了 `SIGSYS` 的线程（glibc 的 gmain 等）根本进不了 handler，内核直接杀进程。
+0.0.58 撤回该快路（回到 0.0.56 的逐段解析），并修正 `SIGSYS` 处理函数的 `pc` 处理；
+0.0.57 的 exec 热路径与加载器启动优化全部保留。纯用户态 loader 改动，不引入 root、内核特性、
+新挂载，全机型统一，不减少任何已有功能。
+
+### 修复
+
+- **撤回 `openat2(RESOLVE_IN_ROOT)` 快路**：删除 `open_guest_rooted()`；`gpuenv.rs` 的
+  `open_guest()`（`/etc/husk/gpu-env`）与 `mnt_open_table()`（`/run/husk/mounts`）恢复走
+  0.0.56 的逐段 `readlinkat`/`openat` 解析。Android app 域 seccomp 把 `openat2(437)` 变成
+  `SIGSYS`；只要线程屏蔽着 `SIGSYS`（glibc 的 gmain / 部分库的工作线程），同步信号进不了
+  处理函数，进程被内核直接杀掉（`Bad system call`，退出码 159）。点「回收站」触发 gvfs/udisks
+  即复现，GNOME 会话随之退出。
+- **`SIGSYS` 处理函数不再无条件 `pc+4`**：本机（kernel 4.19 / Android 13）进 handler 时保存的
+  `pc` 已经指向 `svc` 之后那条指令，无条件 +4 会跳过一条真实指令——实测跳过的是保存 x0
+  返回值的那条 store，调用方拿回 x0 原值（= 第一个参数，正是 ROOTFD 的 fd 号），随后把它当
+  挂载表 fd `close()` 掉，ROOTFD 失效、之后全部 `EBADF`，`/bin/sh` exec 失败退出码 126、
+  桌面起不来。现在只在 `pc` 确实指向 `svc #0`（指令字 `0xD4000001`）时才 +4，否则保持原 `pc`；
+  kill 家族分支（129/130/131）与 table 分支同一写法一并改掉。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893 / Mali-G77），loader 级 + App 内：
+  - 0.0.57 复现：GNOME 退出码 159「撞到 app seccomp (SIGSYS, Bad system call)」；点回收站
+    触发 `gvfs-udisks2-volume-monitor` 被杀（`UDisks2VolumeMonitor received signal 31`）。
+  - 0.0.58 loader（sha256 `67755371a14ec4cce41346f6b381debf16084a2cf3b5ee2efc2fd49500db8aaa`，
+    1,529,344 B）随 App 装机后：`gvfs-udisks2-volume-monitor` rc=0，`gvfsd-trash` /
+    `gvfs-udisks2-volume-monitor` 进程存活，GNOME 会话稳定，点回收站、任务管理器、桌面正常，
+    `UDisks2VolumeMonitor received signal 31` 与 `Impossible to monitor trash` 不再出现。
+  - 同机轮转基准（Husk 0.0.58 vs PRoot / proot-distro，同 rootfs、同脚本，3 轮中位数；
+    2026-12-31 21:13–21:21）：`stat` × 20,000 **30.1×**（106 / 3,190 ms）、`open`+`close`
+    × 20,000 **21.7×**（391 / 8,499 ms）、`find /usr` **26.5×**（209 / 5,529 ms）、`tar` 打包
+    **16.0×**（174 / 2,777 ms）、`grep -r` 头文件树 **11.9×**（153 / 1,818 ms）、
+    `git clone`+`status` **10.1×**（409 / 4,134 ms）、`make -j4` **3.9×**（3,829 / 14,973 ms）、
+    fork+exec × 100 **3.9×**（150 / 586 ms）、顺序写 256 MB 1.1×（1,140 / 1,255 ms）。
+    loader 级单次成本：`stat` 2.51 µs、`lstat` 2.50 µs、`open`+`close` 3.69 µs、
+    `stat` 不存在 8.53 µs、`getpid` 0.21 µs（与 0.0.56 / 0.0.57 持平）。
+    口径说明：单轮轮转（3 次取中位数）；husk58 第 1 轮多项出现离群尖峰（如 `find` 943 ms、
+    `grep` 1,442 ms、`git` 1,796 ms）、`apt-get update` 第 1 轮 22,985 ms，均已用三轮中位数
+    并保留原始日志；`apt-get update` 中位数 6,332 ms 对 proot 6,527 ms（1.0×）。
+    完整总表见 `docs/BENCHMARKS.md`。
+
 ## [0.0.57] - 2026-12-31
 
 这一版继续压加载器在每次 `exec` 上的固定开销：启动一个进程时目标 ELF 只打开、探测一次，
@@ -2560,4 +2607,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50
 [0.0.55]: https://github.com/xishanp/Husk/releases/tag/v0.0.55
 [0.0.57]: https://github.com/xishanp/Husk/releases/tag/v0.0.57
+[0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56

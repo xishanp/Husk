@@ -243,11 +243,12 @@ warmup 2,000 + 5 轮取最小、每轮 20,000 次）**：
 
 ---
 
-## 7. exec 热路径与加载器启动（已实现并随 0.0.57 发布；loader 级真机验证）
+## 7. exec 热路径与加载器启动（已实现并随 0.0.57 发布；0.0.58 保留 exec 部分、撤回 `openat2` 快路）
 
 > 状态：**已实现**（2026-12-31，RMX3357 / MT6893 / Android 13，Ubuntu 24.04 测试 rootfs `r2404`）。
 > 产物：`runtime/target/loader/ubuntu-24.04/libld.so`（1,529,344 B，SHA-256 `f39c4e848783099f47613871fdfa373414558727157e42638e24bb4ce0bfc76b`）。
-> 只替换 loader 资产，不重打 rootfs；已进入 Husk 0.0.57 发行包。
+> 只替换 loader 资产，不重打 rootfs；已进入 Husk 0.0.57 发行包，0.0.58 沿用同一份 exec 热路径
+> （loader `67755371a14ec4cce41346f6b381debf16084a2cf3b5ee2efc2fd49500db8aaa`）。
 > 来源：0.0.56 之后 fork+exec 循环里 Husk 的每次 exec 固定开销比 proot 高（旧数字 0.7–0.8×，
 > 见 `docs/BENCHMARKS.md` 的口径说明），拆开后落在「重复探测目标 ELF / 符号查找 / GOT 改写 /
 > 读 /proc」四处。
@@ -260,9 +261,12 @@ warmup 2,000 + 5 轮取最小、每轮 20,000 次）**：
   `.dynstr` 的探测结果，`static_elf` / 动态解释器 / `bun_elf` / Chromium 结构特征 / 正式 `open`
   共用（旧实现各走一遍 rootfd 路径解析并重复打开）。Bun 只在 `.dynstr` 找 `BUN_1.`；
   `main_is_bun` 直接扫已映射的 `.dynstr`；失败全部 fail-open。
-- **固定内部文件单次内核受限打开**：`open_guest_rooted()` 用 `openat2(RESOLVE_IN_ROOT)` 打开
-  `/etc/husk/gpu-env`、`/run/husk/mounts`（ENOSYS / EINVAL / EPERM 回落旧遍历）；
-  `mnt_stamp_stat_fd()` 对已开 fd 做 `statx(AT_EMPTY_PATH)`。
+- ~~**固定内部文件单次内核受限打开**：`open_guest_rooted()` 用 `openat2(RESOLVE_IN_ROOT)` 打开
+  `/etc/husk/gpu-env`、`/run/husk/mounts`~~ —— **0.0.58 已撤回**：Android 13 app 域 seccomp 把
+  `openat2(437)` 变成 `SIGSYS`（屏蔽 `SIGSYS` 的线程被内核直接杀，退出码 159；handler 无条件
+  `pc+4` 又会跳掉一条指令、把 ROOTFD 当挂载表 fd 关掉 → 全盘 `EBADF`、`/bin/sh` 126）。
+  现在恢复 0.0.56 的逐段解析；`mnt_stamp_stat_fd()` 对已开 fd 做 `statx(AT_EMPTY_PATH)` 保留。
+  教训：新 syscall 快路要先在真机 App seccomp 下验，不能只看 `errno` 回落。
 - **`nr_boot` 启动开销**：每个对象一次 `PT_DYNAMIC` 扫描（旧实现每个 tag 扫一遍，最多 8 遍）；
   互置符号名表（约 225 个名字）开放定址哈希 + 预计算 FNV；relocation 去逐条 `map.contains`；
   GOT 页 `mprotect` 按页缓存（旧实现每槽一次，每次 exec 约 80–100 次 syscall）；

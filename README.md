@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.57" src="https://img.shields.io/badge/version-0.0.57-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.58" src="https://img.shields.io/badge/version-0.0.58-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -291,28 +291,28 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 性能基准
 
-2026-12-31 使用同一台手机（RMX3357 / Android 13）、同一份 Ubuntu 24.04 rootfs，**Husk 0.0.57**、
+2026-12-31 使用同一台手机（RMX3357 / Android 13）、同一份 Ubuntu 24.04 rootfs，**Husk 0.0.58**、
 PRoot、proot-distro 三个运行器轮转执行 3 轮取中位数。唯一变量是路径层实现；完整总表、
 单次调用成本、冷启动和不利数字见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
-| 工作量 | Husk 0.0.57 | PRoot | proot-distro | Husk 相对 PRoot |
+| 工作量 | Husk 0.0.58 | PRoot | proot-distro | Husk 相对 PRoot |
 |---|---:|---:|---:|---:|
-| `stat` × 20,000 | 104 ms | 2,831 ms | 2,907 ms | **27.2×** |
-| `open` + `close` × 20,000 | 433 ms | 7,625 ms | 7,746 ms | **17.6×** |
-| `find /usr` | 221 ms | 4,774 ms | 4,850 ms | **21.6×** |
-| `tar` 打包 `/usr/share/doc` | 137 ms | 2,557 ms | 2,627 ms | **18.7×** |
-| `git clone` + `status` | 459 ms | 4,305 ms | 3,684 ms | **9.4×** |
-| `make -j4`，200 目标链接 | 3,881 ms | 14,047 ms | 14,762 ms | **3.6×** |
-| fork+exec × 100 | 210 ms | 656 ms | 705 ms | **3.1×** |
-| 顺序写 256 MB | 1,135 ms | 1,185 ms | 1,189 ms | **1.0×** |
+| `stat` × 20,000 | 106 ms | 3,190 ms | 3,223 ms | **30.1×** |
+| `open` + `close` × 20,000 | 391 ms | 8,499 ms | 8,667 ms | **21.7×** |
+| `find /usr` | 209 ms | 5,529 ms | 6,529 ms | **26.5×** |
+| `tar` 打包 `/usr/share/doc` | 174 ms | 2,777 ms | 2,958 ms | **16.0×** |
+| `git clone` + `status` | 409 ms | 4,134 ms | 3,489 ms | **10.1×** |
+| `make -j4`，200 目标链接 | 3,829 ms | 14,973 ms | 13,946 ms | **3.9×** |
+| fork+exec × 100 | 150 ms | 586 ms | 600 ms | **3.9×** |
+| 顺序写 256 MB | 1,140 ms | 1,255 ms | 1,213 ms | **1.1×** |
 
 优势集中在路径和 syscall 密度高的任务；顺序大块 I/O 基本持平。纯 fork/exec 循环本轮 Husk
-也快于 PRoot（3.1×，0.0.57 把每次 exec 的固定开销压了一轮：同机 A/B 4.36→2.98 ms/次）。
-同日 10:46 的 0.0.56 那一轮因整机状态不同而作废，不跨轮拼接，详见 `docs/BENCHMARKS.md`。
+也快于 PRoot（3.9×，0.0.57 把每次 exec 的固定开销压了一轮：同机 A/B 4.36→2.98 ms/次）。
+同日更早的 0.0.56 / 0.0.57 两轮因整机状态不同而作废，不跨轮拼接，详见 `docs/BENCHMARKS.md`。
 
 ## 当前状态
 
-仓库当前版本为 `0.0.57`（2026-12-31）。这一版压的是加载器在每次 `exec` 上的固定开销：目标 ELF 只打开、探测一次（静态 ELF / 动态解释器 / Bun / Chromium 判定共用），固定内部文件走 `openat2(RESOLVE_IN_ROOT)`，`nr_boot` 每个对象只扫一遍 `PT_DYNAMIC`、互置符号名表改哈希查找、GOT 页 `mprotect` 按页缓存，进程名改取 `AT_EXECFN`、环境表在 boot 时抄一份，`getcwd(2)` 取代 `readlink(/proc/self/cwd)`；同机 A/B `/bin/true` 单次 exec 4.36→2.98 ms（−31%），与 PRoot / proot-distro 的轮转对照见下。纯用户态 loader 改动，全机型统一、无 root/新挂载、功能不缩水。此前 0.0.56 的第二轮路径缓存、0.0.55 的 Bun 真实路径视图、0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
+仓库当前版本为 `0.0.58`（2026-12-31）。这一版只修 0.0.57 引入的故障：撤回给 `/etc/husk/gpu-env`、`/run/husk/mounts` 加的 `openat2(RESOLVE_IN_ROOT)` 快路（Android app 域 seccomp 把 `openat2` 变成 `SIGSYS`：屏蔽 `SIGSYS` 的线程会被内核直接杀，退出码 159；同时修 `SIGSYS` handler 无条件 `pc+4` 跳掉一条指令、把 ROOTFD 当挂载表 fd 关掉导致全盘 `EBADF`、`/bin/sh` 退出码 126 的问题）。0.0.57 的 exec 热路径与加载器启动优化全部保留：目标 ELF 只打开、探测一次（静态 ELF / 动态解释器 / Bun / Chromium 判定共用），`nr_boot` 每个对象只扫一遍 `PT_DYNAMIC`、互置符号名表改哈希查找、GOT 页 `mprotect` 按页缓存，进程名改取 `AT_EXECFN`、环境表在 boot 时抄一份，`getcwd(2)` 取代 `readlink(/proc/self/cwd)`；同机 A/B `/bin/true` 单次 exec 4.36→2.98 ms（−31%），与 PRoot / proot-distro 的轮转对照见下。纯用户态 loader 改动，全机型统一、无 root/新挂载、功能不缩水。此前 0.0.56 的第二轮路径缓存、0.0.55 的 Bun 真实路径视图、0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
 
 **主线（GNOME，现役）—— 加载器修正**
 
@@ -325,7 +325,8 @@ PRoot、proot-distro 三个运行器轮转执行 3 轮取中位数。唯一变�
   `/run/husk/mounts`；0.0.56 起默认每 32 次 `mnt_ensure` 查一次 `statx(STATX_MTIME|STATX_SIZE)`
   （`NR_MNT_STAMP_EVERY=1` 恢复每次查；本进程 mount/umount 仍即时失效），戳没变直接用内存表，
   先取戳后读文件，取不到戳退回按次数节流。跨进程 mount/umount 的可见性窗口最多 32 次路径解析。
-- **第三轮：exec 热路径与加载器启动（0.0.57）。** 一次 `open` + 一次探测复用给静态 ELF / 动态解释器 / Bun / Chromium；`openat2(RESOLVE_IN_ROOT)` 打开 `/etc/husk/gpu-env` 与 `/run/husk/mounts`；`nr_boot` 单次扫 `PT_DYNAMIC`、互置名表哈希化、GOT 页缓存、`AT_EXECFN` 取代 `/proc/self/cmdline`、环境表快照、`getcwd(2)` 取代 `readlink(/proc/self/cwd)`。同机 A/B：`/bin/true` 4.36→2.98 ms/次。路径层单次成本与 0.0.56 持平（`stat` 2.56 µs、`open`+`close` 3.79 µs）。
+- **第三轮：exec 热路径与加载器启动（0.0.57，0.0.58 保留）。** 一次 `open` + 一次探测复用给静态 ELF / 动态解释器 / Bun / Chromium；`nr_boot` 单次扫 `PT_DYNAMIC`、互置名表哈希化、GOT 页缓存、`AT_EXECFN` 取代 `/proc/self/cmdline`、环境表快照、`getcwd(2)` 取代 `readlink(/proc/self/cwd)`。同机 A/B：`/bin/true` 4.36→2.98 ms/次。路径层单次成本与 0.0.56 持平（`stat` 2.51 µs、`open`+`close` 3.69 µs，0.0.58 实测）。
+- **0.0.58 撤回 `openat2(RESOLVE_IN_ROOT)` 快路并修 `SIGSYS` handler。** Android 13 app 域 seccomp 把 `openat2(437)` 变成 `SIGSYS`；0.0.57 的 handler 无条件 `pc+4` 会跳过一条真实指令（把 ROOTFD 当挂载表 fd `close()` 掉 → 全部 `EBADF` → `/bin/sh` 退出码 126），屏蔽 `SIGSYS` 的线程（glibc gmain 等）则直接被内核杀（退出码 159，点回收站即触发）。现在 `/etc/husk/gpu-env`、`/run/husk/mounts` 回到 0.0.56 的逐段解析，handler 只在 `pc` 确实指向 `svc #0` 时才 +4。
 - **第二轮快路（0.0.56）。** `ident_sync()` 无锁快路、`rootfd_ready()` 热路径不 fstat、
   `virt_open()` 前缀短路、`owners_on()` 结果缓存；`open` 非创建分支命中父目录 fd 缓存或
   dirfd 单组件时直接 `openat`，失败或软链回落完整解析；缓存键 >= 192 B 不入表。真机 loader 级
@@ -367,7 +368,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 22:04 桌面出画（证据 397）。KDE 灰度壳（`verse` 203）继续走自己的 `f029a47b…`——
 两条线本来就各自成代，不是同一个 loader。
 
-当前宿主壳随包 loader 为 `f39c4e84…`，1,529,344 B，与 Husk 0.0.57 发行包同一份。
+当前宿主壳随包 loader 为 `67755371…`，1,529,344 B，与 Husk 0.0.58 发行包同一份。
 
 ### 上一版（`0.0.40`，2026-12-06）
 
