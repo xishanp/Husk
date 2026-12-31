@@ -130,11 +130,11 @@ bionic 侧进程 → EGL → Android Surface → 屏幕
 
 ---
 
-## 6. 路径层缓存下一轮优化（已实现并完成 loader 级真机验证，2026-12-31；未发布）
+## 6. 路径层缓存下一轮优化（已实现并随 0.0.56 发布；loader 级真机验证）
 
 > 状态：**已实现**（2026-12-31，RMX3357 / MT6893 / Android 13，Ubuntu 24.04 测试 rootfs `r2404`）。
 > 产物：`runtime/target/loader/ubuntu-24.04/libld.so`（1,529,344 B，SHA-256 `10ae1f44f8aa9b63480d4731ec357b812eded1a495e9127adaea1e380e8873cc`）。
-> 只替换 loader 资产，不重打 rootfs；**尚未进 App / 未发布**。原立项记录保留在下方。
+> 只替换 loader 资产，不重打 rootfs；已进入 Husk 0.0.56 与 LinuxHub Myth-Cronus V3 资产。原立项记录保留在下方。
 > 来源：原 Husk 账本 §58.5「剩下的 3 条 syscall 还能再挖」，结合 §26（rootfd 校验不能节流）、§117（挂载表按表文件戳刷新）和当前 0.0.55 源码核对。
 
 ### 目标

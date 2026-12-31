@@ -1,6 +1,6 @@
 # Husk 运行时机制清单（当前在线状态）
 
-> 最后更新：2026-12-28（0.0.55 之后）
+> 最后更新：2026-12-31（0.0.56 之后）
 > 用途：**换人或换 AI 接手时先读这一份**，再读 `PROJECT-MEMORY.md`（目标与硬约束）、
 > `STATUS.md`（事实进度）和 `docs/RESULTS.md`（真机结果）。
 > 这里只写**现在真的在跑的机制**：在哪、默认开不开、怎么验、哪里会坑。
@@ -122,14 +122,16 @@
   `rootfd()` 存活校验**不能**节流（节流过，`/usr/bin/bash` 直接 ENOENT）。
 - 挂载表：`/run/husk/mounts` + 进程内缓存。**正常路径是比戳**：对表文件做一次
   `statx(STATX_MTIME|STATX_SIZE)`，戳没变就直接用内存里的表；先取戳后读文件（取戳失败才退回
-  次数节流，`NR_MNT_EVERY` 默认 **0**）。为什么不再按次数：`NR_PERF_CACHE=7` 时「每 32 次解析
-  重读一次整份表」在合成器里每帧都撞上，真机实测开缓存 p50 20.8 µs / max 1.47 ms、关缓存
+  次数节流，`NR_MNT_EVERY` 默认 **0**）。0.0.56 起戳检查默认每 32 次 `mnt_ensure` 做一次
+  （`NR_MNT_STAMP_EVERY=1` 恢复每次查；本进程 mount/umount 仍即时失效；跨进程 mount 可见性
+  窗口最多 32 次路径解析）。为什么当时不再按次数**重读整份表**：`NR_PERF_CACHE=7` 时「每 32
+  次解析重读一次整份表」在合成器里每帧都撞上，真机实测开缓存 p50 20.8 µs / max 1.47 ms、关缓存
   p50 28.0 µs / max 0.85 ms——开缓存反而出现周期性尖峰（总账 §117）。
 - **`stat` follow 快路已收口**：父目录缓存先用 `AT_SYMLINK_NOFOLLOW` 的 `newfstatat` 探测，非软链直接返回，
   最后一段是软链才回退完整解析；`lstat` 走同一条结果快路。`stat` × 20,000 在两条参考机上实测
   23.63→13.39 µs（RMX3357）和 22.73→15.67 µs（PLE110）；12-03 的 5.1× 在同一出厂 loader 上未复现，
   不能当作全局承诺。
-- **第二轮快路（2026-12-31，loader `10ae1f44…`，loader 级验证、未发布）**：
+- **第二轮快路（2026-12-31，loader `10ae1f44…`，0.0.56 发布；loader 级验证）**：
   - `ident_sync()` 增加无锁快路（`IDENT_PUB == FAKE_ID` 直接返回，不再每条路径 `gettid`）；`fake_id_update()` 仍走慢路径发布。
   - `rootfd_ready()` 拆开“是否初始化”与“存活校验”：缓存命中的热路径不 fstat；真正把 ROOTFD 交给内核的慢路径前仍调 `rootfd()` 验活（不按次数节流）。`close()` 只在 fd 号撞上 ROOTFD 时才复核存活。`virt_open()` 对非 `/proc`、`/sys` 路径前缀短路；`owners_on()` 结果缓存。
   - `/run/husk/mounts` 的真实宿主路径只解析一次；戳检查默认每 32 次 `mnt_ensure` 做一次（`NR_MNT_STAMP_EVERY=1` 恢复每次查；自身 mount/umount 仍即时失效）。跨进程 mount 可见性窗口最多 N 次路径解析。

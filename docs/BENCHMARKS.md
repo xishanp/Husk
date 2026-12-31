@@ -1,5 +1,11 @@
 # 基准
 
+> **口径与重测计划（2026-12-31）**：本文数字跨多个 loader 代（2026-11-24 五轮总表、12-02/03/06
+> 与 12-31 单次调用成本），不能拼成同一代成绩；0.0.56 只新增同机 loader 级 A/B，不提供新的
+> Husk : PRoot 比例。待版本安顿后，将在独立干净测试容器里按同设备 / 同 rootfs / 同脚本统一重测
+> Husk（缓存关 / 开）与锁定版本的 PRoot，完成后用新总表替换旧的总表和分散小节，旧记录归档到
+> evidence，不再继续往正文叠轮次。
+
 > **口径（2026-11-28 核对）**：2026-11-24 五轮轮转数据和三份原始日志都采于 LinuxHub 2.0 的
 > Husk 运行时 `com.linuxhub.myth.husk`：同一台手机、同一份 rootfs、同一个 App 沙箱，
 > 唯一变量是路径层。
@@ -278,10 +284,10 @@ C 程序 + `CLOCK_MONOTONIC`。两轮绝对值不要互相换算。
 **口径**：RMX3357（MT6893 / Android 13），Ubuntu 24.04 测试 rootfs `/data/local/tmp/r2404`，
 直接执行 loader（`NR_ROOTFS` + `--library-path`，`NR_PERF_CACHE=7`，`NR_SIGSYS=enosys`，
 `GLIBC_TUNABLES=glibc.pthread.rseq=0`）。`/run/husk/mounts` 保留一条测试挂载模拟桌面非空表。
-旧 loader = 0.0.55；新 loader = `10ae1f44…e8873cc`（1,529,344 B）。harness 仍是 `bench-path.py`
+旧 loader = 0.0.55；新 loader = 0.0.56 的 `10ae1f44…e8873cc`（1,529,344 B）。harness 仍是 `bench-path.py`
 （warmup 2,000 + 5 轮取最小，每轮 20,000 次）。
 
-| 操作 | 旧 0.0.55 | 新 loader | 提升 |
+| 操作 | 旧 0.0.55 | 新 0.0.56 loader | 提升 |
 |---|---:|---:|---:|
 | `stat` 绝对路径 | 12.52 µs | **2.38 µs** | 5.3× |
 | `stat` 相对路径 | 12.78 µs | **2.44 µs** | 5.2× |
@@ -296,7 +302,7 @@ C 程序 + `CLOCK_MONOTONIC`。两轮绝对值不要互相换算。
 
 `strace -c`，C 程序各 2,000 次（mounts 非空，cache=7）：
 
-| 场景 | 旧 0.0.55 | 新 loader | 核心循环 |
+| 场景 | 旧 0.0.55 | 新 0.0.56 loader | 核心循环 |
 |---|---:|---:|---|
 | `stat` 总数 | 32,365 条 | **2,294 条** | 1 `newfstatat`/op + 1 `statx`/32 |
 | `open`+`close` 总数 | 48,185 条 | **4,258 条** | `openat`+`close` + 1 `statx`/32 |

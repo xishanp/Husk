@@ -7,6 +7,44 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.56] - 2026-12-31
+
+这一版优化路径层缓存，把缓存命中的 `stat` / `lstat` / `open` 热路径再压一轮，属于纯用户态
+loader 改动：不引入 root、内核特性或新挂载，所有 aarch64 机型共用同一份二进制，不按 SoC
+分叉，也不减少任何已有功能。
+
+### 优化
+
+- **去掉每条路径的 `gettid`**：`ident_sync()` 增加无锁快路（`IDENT_PUB == FAKE_ID` 直接返回），
+  `fake_id_update()` 仍走慢路径发布；`owners_on()` 首次解析后缓存结果。
+- **缓存命中不做 rootfd 存活 `fstat`**：新增 `rootfd_ready()` 只查初始化状态；真正把 ROOTFD
+  交给内核的慢路径前仍调用 `rootfd()` 验活（不节流）；`close()` 只在 fd 号撞上 ROOTFD 时复核；
+  `virt_open()` 对非 `/proc`、`/sys` 路径前缀短路。
+- **挂载表真实路径缓存 + 戳检查降频**：`/run/husk/mounts` 的真实宿主路径只解析一次；戳检查默认
+  每 32 次 `mnt_ensure` 做一次（`NR_MNT_STAMP_EVERY=1` 恢复每次检查；其余 `NR_MNT_*` 行为不变）；
+  本进程 mount/umount 仍即时失效。跨进程 mount/umount 的可见性窗口最多 32 次路径解析。
+- **`open` 父目录缓存 / 单组件快路**：仅在非 `O_CREAT` / `O_TMPFILE` / `O_PATH` 且父目录缓存
+  开启时，命中父目录 fd 缓存后直接 `openat(pfd, name, flags | O_NOFOLLOW)`；dirfd 相对单组件
+  直接 `openat`。任何失败或最终段是软链（ELOOP）都回落完整解析，创建 / 软链 / 越界语义不变。
+- **长路径防漏 fd**：缓存键长度 >= 192 B 时不再 `dup` 出无人接收的 fd。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893 / Mali-G77），Ubuntu 24.04 测试 rootfs `r2404`，loader 级：
+  - 通用回归：`01-no-guard` 31/31、`04-path-reliability` 41/41、dirfd 15/15、
+    `03-containment` 0 逃逸、`25-self-exe-exec` 4/4、`dirfd-probe` 41/41；C 并发 / open / fork
+    探针 88,068/88,068（16 线程 `/proc` 合成文件、open 缓存语义 / 软链 / O_NOFOLLOW / dirfd /
+    rename 失效、20 次 fork + `close_range` + exec）。
+  - `identity-init-race` 100 个新鲜进程 fails=0；`rootfd-close-range` 0 失败；Python 冷启动 ×3
+    无 139；长路径（251 B）3,000 次 open+stat 后 fd 41→41 无泄漏。
+  - 同机 A/B（`NR_PERF_CACHE=7`，mounts 非空）：`stat` 12.52→2.38 µs、`lstat` 12.48→2.35 µs、
+    `open`+`close` 17.45→3.53 µs、`stat` 不存在 17.46→8.05 µs；`NR_PERF_CACHE=0`：`stat`
+    17.58→8.09 µs、`open`+`close` 17.30→7.64 µs。`strace -c` 各 2,000 次：`stat` 32,365→2,294
+    条，`open`+`close` 48,185→4,258 条。端到端 `git status`（10k 已修改文件）451–693 ms→
+    150–187 ms；`/bin/true` ×200 无显著变化；`npm ci` 未测（`r2404` 无 npm）。
+  - 口径：本版只发布对 0.0.55 的 loader 级同机 A/B，不提供新的 Husk : PRoot 比例。App 内真实
+    桌面 / WPS / bun 由随包应用替换 loader 后装机回归。
+
 ## [0.0.55] - 2026-12-28
 
 这一版修复内置 Bun 运行时的应用（`bun` CLI、`opencode` 这类 `bun build --compile`
@@ -2475,3 +2513,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.54]: https://github.com/xishanp/Husk/releases/tag/v0.0.54
 [0.0.53]: https://github.com/xishanp/Husk/releases/tag/v0.0.53
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50
+[0.0.55]: https://github.com/xishanp/Husk/releases/tag/v0.0.55
+[0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56

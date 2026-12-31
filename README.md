@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version: 0.0.55" src="https://img.shields.io/badge/version-0.0.55-1D4ED8?style=flat-square">
+  <img alt="Version: 0.0.56" src="https://img.shields.io/badge/version-0.0.56-1D4ED8?style=flat-square">
   <img alt="Runtime: Husk" src="https://img.shields.io/badge/runtime-Husk-111827?style=flat-square">
   <img alt="Userland: glibc" src="https://img.shields.io/badge/userland-glibc-0F766E?style=flat-square">
   <img alt="Ubuntu 24.04" src="https://img.shields.io/badge/Ubuntu-24.04-E95420?style=flat-square&logo=ubuntu&logoColor=white">
@@ -306,9 +306,9 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 当前状态
 
-仓库当前版本为 `0.0.55`（2026-12-28）。这一版修复内置 Bun 运行时的应用（`bun`、`opencode` 等 `bun build --compile` 单文件）打不开的问题：对 Bun 二进制（ELF 头 512 KiB 内的 `BUN_1.` 符号版本串判定）给真实路径视图——`getcwd`/`readlink`/`realpath` 返回 rootfs 真实路径，exec 层把 HOME/XDG_*/TMPDIR 与 argv 中存在的 guest 绝对路径换成真实路径，让绕过 libc 的 raw syscall 与 libc 两条路看到同一个文件系统；其他程序不受影响。此前 0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
+仓库当前版本为 `0.0.56`（2026-12-31）。这一版把路径层缓存与热路径再压一轮：去掉每条路径的 `gettid`，缓存命中不再做 rootfd 存活 `fstat`，挂载表戳检查默认每 32 次一次（`NR_MNT_STAMP_EVERY=1` 恢复每次查），并给非创建 `open` 加父目录缓存/单组件快路；同机 loader 级 A/B 中 `stat` 12.52→2.38 µs、`open`+`close` 17.45→3.53 µs。纯用户态 loader 改动，全机型统一、无 root/新挂载、功能不缩水。此前 0.0.55 的 Bun 真实路径视图、0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
 
-**主线（GNOME，现役）—— 加载器四处修正**
+**主线（GNOME，现役）—— 加载器修正**
 
 - **`openat2` 由加载器模拟。** Android app 域 seccomp 直接拦 `openat2(437)`，GNU tar 的目录 fd
   缓存拿不到，嵌套解包 139；加载器补 `openat2` 入口，读 `struct open_how` 后走既有
@@ -316,9 +316,14 @@ docs/design/evidence/    每个结论对应的设备原始输出
 - **空路径 `realpath` 返回 `ENOENT`**，不再悄悄落到 cwd（`6bf6f4a`）。
 - **根内真实路径 + 软链在根内重新解析**：`..` 与相对软链不再越出容器根（`a11c9dd`，2026-12-08）。
 - **挂载表按「表文件戳」刷新。** `NR_PERF_CACHE=7` 时不再每 32 次路径解析重读整份
-  `/run/husk/mounts`；热路径只做一次 `statx(STATX_MTIME|STATX_SIZE)`，戳没变直接用内存表，
-  先取戳后读文件，取不到戳退回按次数节流。真机（`UKHMMB8PYTGECMNV`，`os.stat × 20000`）：
-  缓存开 `p50=6.8µs / over1ms=0`，缓存关 `p50=35.7µs / over1ms=2`（总账 §117）。
+  `/run/husk/mounts`；0.0.56 起默认每 32 次 `mnt_ensure` 查一次 `statx(STATX_MTIME|STATX_SIZE)`
+  （`NR_MNT_STAMP_EVERY=1` 恢复每次查；本进程 mount/umount 仍即时失效），戳没变直接用内存表，
+  先取戳后读文件，取不到戳退回按次数节流。跨进程 mount/umount 的可见性窗口最多 32 次路径解析。
+- **第二轮快路（0.0.56）。** `ident_sync()` 无锁快路、`rootfd_ready()` 热路径不 fstat、
+  `virt_open()` 前缀短路、`owners_on()` 结果缓存；`open` 非创建分支命中父目录 fd 缓存或
+  dirfd 单组件时直接 `openat`，失败或软链回落完整解析；缓存键 >= 192 B 不入表。真机 loader 级
+  A/B（RMX3357，`r2404`，`NR_PERF_CACHE=7`）：`stat` 12.52→2.38 µs、`open`+`close`
+  17.45→3.53 µs，`strace -c` 核心循环降到每次 `stat` 1 条 `newfstatat`（每 32 次 1 条 `statx`）。
 
 **天玑 GPU 状态（2026-12-28）**
 
@@ -355,7 +360,7 @@ dma-buf 分配器的真机审计、Qt Vulkan swapchain 的 ENOMEM、全黑收敛
 22:04 桌面出画（证据 397）。KDE 灰度壳（`verse` 203）继续走自己的 `f029a47b…`——
 两条线本来就各自成代，不是同一个 loader。
 
-当前宿主壳随包 loader 为 `a81da350…`，1,529,344 B，与 Husk 0.0.55 发行包同一份。
+当前宿主壳随包 loader 为 `10ae1f44…`，1,529,344 B，与 Husk 0.0.56 发行包同一份。
 
 ### 上一版（`0.0.40`，2026-12-06）
 
