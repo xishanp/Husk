@@ -2,6 +2,7 @@
 
 > **口径（2026-12-31）**：本文当前对比数字来自同一次同机、同 rootfs、同脚本的轮转实测，
 > 比较对象只有 **Husk 0.0.58** 与 **PRoot / proot-distro**（不拼接跨代 loader 或历史轮次的数据）。
+> 0.0.59 未改路径层热路径，本文保留 0.0.58 同机实测基线。
 > 原始日志在 `docs/design/evidence/bench-{husk58,proot,proot-distro}-20261231-2113-il.log`、
 > `bench-*-20261231-2121-apt.log`、`bench-loader-path-20261231-2121-il.log`，
 > harness 在 `docs/design/evidence/bench-20261231-v58-harness/`；0.0.56→0.0.57 的 exec A/B 另见

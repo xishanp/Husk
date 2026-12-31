@@ -2650,5 +2650,6 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50
 [0.0.55]: https://github.com/xishanp/Husk/releases/tag/v0.0.55
 [0.0.57]: https://github.com/xishanp/Husk/releases/tag/v0.0.57
+[0.0.59]: https://github.com/xishanp/Husk/releases/tag/v0.0.59
 [0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
