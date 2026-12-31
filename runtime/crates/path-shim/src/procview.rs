@@ -13,9 +13,9 @@
 //! `/proc/<pid>/{root,cwd}` 根本没有入口。现在所有入口都问这一个模块。
 
 use crate::{
-    synth_kernel_release, synth_net_dev, synth_net_route, synth_proc_stat, synth_proc_status,
-    synth_sysctl, synth_sysvipc, syscall4, sysinfo_read, virt_mount_text, vt_load, vt_num, vt_put,
-    SYS_GETPID,
+    synth_kernel_release, synth_net_dev, synth_net_route, synth_proc_diskstats, synth_proc_stat,
+    synth_proc_status, synth_proc_vmstat, synth_sysctl, synth_sysvipc, syscall4, sysinfo_read,
+    virt_mount_text, vt_load, vt_num, vt_put, SYS_GETPID,
 };
 
 /// `/proc/<who>/{exe,cwd,root}` 三种 magic link。
@@ -124,6 +124,8 @@ pub enum Kind {
     Uptime,
     Loadavg,
     Stat,
+    Vmstat,
+    Diskstats,
     Filesystems,
     Locks,
     NetDev,
@@ -173,6 +175,8 @@ pub unsafe fn kind_of(p: &[u8]) -> Option<Kind> {
         b"/proc/uptime" => return Some(Kind::Uptime),
         b"/proc/loadavg" => return Some(Kind::Loadavg),
         b"/proc/stat" => return Some(Kind::Stat),
+        b"/proc/vmstat" => return Some(Kind::Vmstat),
+        b"/proc/diskstats" => return Some(Kind::Diskstats),
         b"/proc/filesystems" => return Some(Kind::Filesystems),
         b"/proc/locks" => return Some(Kind::Locks),
         b"/proc/mounts" => return Some(Kind::Mounts),
@@ -254,6 +258,8 @@ pub unsafe fn write(k: Kind, p: &[u8], at: &mut usize) -> bool {
             None => false,
         },
         Kind::Stat => synth_proc_stat(at),
+        Kind::Vmstat => synth_proc_vmstat(at),
+        Kind::Diskstats => synth_proc_diskstats(at),
         Kind::Filesystems => {
             // What this kernel will actually mount through us; the pseudo list is
             // the one the namespace presents, the disk ones are read from statfs.

@@ -5188,6 +5188,9 @@ struct Sysinfo {
     uptime: u64,
     loads: [u64; 3],
     procs: u16,
+    /// 空闲内存，单位是 `mem_unit` 字节（sysinfo(2) 的约定）。
+    freeram: u64,
+    mem_unit: u32,
 }
 
 unsafe fn sysinfo_read() -> Option<Sysinfo> {
@@ -5203,6 +5206,8 @@ unsafe fn sysinfo_read() -> Option<Sysinfo> {
             rd8u(b.as_ptr().add(24)),
         ],
         procs: u16::from_le_bytes([b[80], b[81]]),
+        freeram: rd8u(b.as_ptr().add(40)) as u64,
+        mem_unit: u32::from_le_bytes([b[104], b[105], b[106], b[107]]),
     })
 }
 
@@ -5300,20 +5305,301 @@ unsafe fn synth_kernel_release(at: &mut usize) -> bool {
     true
 }
 
+// ------------------------------------------------- 容器自己的 CPU / 磁盘计数
+//
+// app 域里内核对 /proc/stat、/proc/diskstats 回 EACCES。能看见的只有同一 uid
+// 的进程自己的 /proc/<pid>/{stat,io}。gnome-system-monitor 的 CPU / 磁盘曲线
+// 要的是累计 counter，这里就把「本命名空间所有可见进程」的 utime+stime、
+// read_bytes+write_bytes 加总来答：数字是量出来的，范围只是这个容器自己。
+//
+// 一次扫描同时喂 /proc/stat 和 /proc/diskstats。200ms 内重复读给缓存——
+// gsm 一秒内会把 /proc/stat 读好几次，每次 40 多个进程的文件太亏。
+
+const PROC_SCAN_TTL_NS: u64 = 200_000_000;
+const CLOCK_MONOTONIC: usize = 1;
+
+static SCAN_AT: AtomicU64 = AtomicU64::new(0);
+static SCAN_USER: AtomicU64 = AtomicU64::new(0);
+static SCAN_SYS: AtomicU64 = AtomicU64::new(0);
+static SCAN_RUN: AtomicU64 = AtomicU64::new(0);
+static SCAN_RB: AtomicU64 = AtomicU64::new(0);
+static SCAN_WB: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn mono_ns() -> u64 {
+    let mut ts = [0u64; 2];
+    if syscall4(
+        SYS_CLOCK_GETTIME,
+        CLOCK_MONOTONIC,
+        ts.as_mut_ptr() as usize,
+        0,
+        0,
+    ) != 0
+    {
+        return 0;
+    }
+    ts[0]
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts[1])
+}
+
+fn proc_parse_u64(b: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &c in b {
+        if c == b' ' || c == b'\t' {
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            break;
+        }
+        v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
+    }
+    v
+}
+
+/// 解析 `/proc/<pid>/stat`：utime / stime 是第 14、15 个字段，状态是第 3 个。
+/// comm 里可能有空格和括号，所以从最后一个 `)` 往后数 token。
+fn parse_pid_stat(buf: &[u8]) -> Option<(u64, u64, u8)> {
+    let mut close = None;
+    let mut i = buf.len();
+    while i > 0 {
+        i -= 1;
+        if buf[i] == b')' {
+            close = Some(i);
+            break;
+        }
+    }
+    let mut i = close? + 1;
+    let mut tok = 0usize;
+    let mut state = 0u8;
+    let mut utime = 0u64;
+    let mut stime = 0u64;
+    while i < buf.len() {
+        while i < buf.len() && (buf[i] == b' ' || buf[i] == b'\n') {
+            i += 1;
+        }
+        if i >= buf.len() {
+            break;
+        }
+        let s = i;
+        while i < buf.len() && buf[i] != b' ' && buf[i] != b'\n' {
+            i += 1;
+        }
+        if tok == 0 {
+            state = buf[s];
+        } else if tok == 11 || tok == 12 {
+            let v = proc_parse_u64(&buf[s..i]);
+            if tok == 11 {
+                utime = v;
+            } else {
+                stime = v;
+            }
+        }
+        if tok >= 12 {
+            break;
+        }
+        tok += 1;
+    }
+    Some((utime, stime, state))
+}
+
+fn parse_io_bytes(buf: &[u8]) -> (u64, u64) {
+    let mut rb = 0u64;
+    let mut wb = 0u64;
+    let mut i = 0usize;
+    while i < buf.len() {
+        let mut e = i;
+        while e < buf.len() && buf[e] != b'\n' {
+            e += 1;
+        }
+        let line = &buf[i..e];
+        i = e + 1;
+        if line.starts_with(b"read_bytes:") {
+            rb = proc_parse_u64(&line[11..]);
+        } else if line.starts_with(b"write_bytes:") {
+            wb = proc_parse_u64(&line[12..]);
+        }
+    }
+    (rb, wb)
+}
+
+/// 扫一遍 /proc/<pid>/{stat,io}，把结果放进 SCAN_* 缓存。
+unsafe fn proc_scan() {
+    let now = mono_ns();
+    let at = SCAN_AT.load(Ordering::Acquire);
+    if at != 0 && now != 0 && now >= at && now - at < PROC_SCAN_TTL_NS {
+        return;
+    }
+    let mut user = 0u64;
+    let mut sys = 0u64;
+    let mut run = 0u64;
+    let mut rb = 0u64;
+    let mut wb = 0u64;
+
+    let dfd = syscall4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        b"/proc\0".as_ptr() as usize,
+        (O_RDONLY0 | O_DIRECTORY | O_CLOEXEC) as usize,
+        0,
+    ) as CInt;
+    if dfd >= 0 {
+        let mut buf = [0u8; 2048];
+        loop {
+            let r = syscall4(
+                SYS_GETDENTS64,
+                dfd as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                0,
+            ) as isize;
+            if r <= 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off + 19 <= r as usize {
+                let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                if reclen < 19 || off + reclen > buf.len() {
+                    break;
+                }
+                let nm = &buf[off + 19..off + reclen];
+                let nlen = nm.iter().position(|c| *c == 0).unwrap_or(nm.len());
+                let nm = &nm[..nlen];
+                off += reclen;
+                if nm.is_empty() || nm.len() > 9 {
+                    continue;
+                }
+                let mut pid = 0u32;
+                let mut numeric = true;
+                for &c in nm {
+                    if !c.is_ascii_digit() {
+                        numeric = false;
+                        break;
+                    }
+                    pid = pid * 10 + (c - b'0') as u32;
+                }
+                if !numeric || pid == 0 {
+                    continue;
+                }
+                // "/proc/<nm>/stat\0"
+                let mut path = [0u8; 32];
+                let mut k = 0usize;
+                for &c in b"/proc/" {
+                    path[k] = c;
+                    k += 1;
+                }
+                for &c in nm {
+                    path[k] = c;
+                    k += 1;
+                }
+                path[k] = b'/';
+                k += 1;
+                let stem = k;
+                for &c in b"stat\0" {
+                    path[k] = c;
+                    k += 1;
+                }
+                let fd = syscall4(
+                    SYS_OPENAT,
+                    AT_FDCWD as usize,
+                    path.as_ptr() as usize,
+                    (O_RDONLY0 | O_CLOEXEC) as usize,
+                    0,
+                ) as CInt;
+                if fd >= 0 {
+                    let mut sb = [0u8; 1024];
+                    let n = syscall4(
+                        SYS_READ,
+                        fd as usize,
+                        sb.as_mut_ptr() as usize,
+                        sb.len(),
+                        0,
+                    ) as isize;
+                    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+                    if n > 0 {
+                        if let Some((u, st, state)) = parse_pid_stat(&sb[..n as usize]) {
+                            user = user.saturating_add(u);
+                            sys = sys.saturating_add(st);
+                            if state == b'R' {
+                                run = run.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                // "/proc/<nm>/io\0"
+                path[stem] = b'i';
+                path[stem + 1] = b'o';
+                path[stem + 2] = 0;
+                let fd = syscall4(
+                    SYS_OPENAT,
+                    AT_FDCWD as usize,
+                    path.as_ptr() as usize,
+                    (O_RDONLY0 | O_CLOEXEC) as usize,
+                    0,
+                ) as CInt;
+                if fd >= 0 {
+                    let mut ib = [0u8; 512];
+                    let n = syscall4(
+                        SYS_READ,
+                        fd as usize,
+                        ib.as_mut_ptr() as usize,
+                        ib.len(),
+                        0,
+                    ) as isize;
+                    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+                    if n > 0 {
+                        let (r1, w1) = parse_io_bytes(&ib[..n as usize]);
+                        rb = rb.saturating_add(r1);
+                        wb = wb.saturating_add(w1);
+                    }
+                }
+            }
+        }
+        syscall4(SYS_CLOSE, dfd as usize, 0, 0, 0);
+    }
+    SCAN_USER.store(user, Ordering::Relaxed);
+    SCAN_SYS.store(sys, Ordering::Relaxed);
+    SCAN_RUN.store(run, Ordering::Relaxed);
+    SCAN_RB.store(rb, Ordering::Relaxed);
+    SCAN_WB.store(wb, Ordering::Relaxed);
+    SCAN_AT.store(now, Ordering::Release);
+}
+
 unsafe fn synth_proc_stat(at: &mut usize) -> bool {
     let up = match sysinfo_read() {
         Some(s) => s.uptime,
         None => return false,
     };
     let mut mask = [0u8; 128];
-    let ncpu = cpu_mask(&mut mask);
+    let ncpu = cpu_mask(&mut mask).max(1);
     let total_ticks = up * USER_HZ * ncpu;
-    // The aggregate line: everything counted as idle. Per-core busy time is not
-    // available to this domain, and a fabricated busy number would be worse than
-    // an honest zero.
-    vt_put(at, b"cpu  0 0 0 ");
-    vt_num(at, total_ticks);
+
+    proc_scan();
+    let mut user = SCAN_USER.load(Ordering::Relaxed);
+    let mut sys = SCAN_SYS.load(Ordering::Relaxed);
+    let run = SCAN_RUN.load(Ordering::Relaxed);
+    // 累计量不可能超过总时长；真的超了（刚开机取样撞上）就先削 sys。
+    let busy = user.saturating_add(sys);
+    if busy > total_ticks {
+        let over = busy - total_ticks;
+        sys = sys.saturating_sub(over);
+        if user.saturating_add(sys) > total_ticks {
+            user = total_ticks.saturating_sub(sys);
+        }
+    }
+    let idle = total_ticks.saturating_sub(user).saturating_sub(sys);
+
+    vt_put(at, b"cpu ");
+    vt_num(at, user);
+    vt_put(at, b" 0 ");
+    vt_num(at, sys);
+    vt_put(at, b" ");
+    vt_num(at, idle);
     vt_put(at, b" 0 0 0 0 0 0\n");
+
+    // 每核拿不到按核的账（/proc/stat 被拒），均分；总量和聚合行对得上。
+    let pc_user = user / ncpu;
+    let pc_sys = sys / ncpu;
+    let pc_idle = idle / ncpu;
     let mut cpu = 0usize;
     let mut b = 0usize;
     while b < mask.len() && cpu < 1024 {
@@ -5322,8 +5608,12 @@ unsafe fn synth_proc_stat(at: &mut usize) -> bool {
             if mask[b] & (1 << bit) != 0 {
                 vt_put(at, b"cpu");
                 vt_num(at, cpu as u64);
-                vt_put(at, b" 0 0 0 ");
-                vt_num(at, up * USER_HZ);
+                vt_put(at, b" ");
+                vt_num(at, pc_user);
+                vt_put(at, b" 0 ");
+                vt_num(at, pc_sys);
+                vt_put(at, b" ");
+                vt_num(at, pc_idle);
                 vt_put(at, b" 0 0 0 0 0 0\n");
                 cpu += 1;
             }
@@ -5338,8 +5628,57 @@ unsafe fn synth_proc_stat(at: &mut usize) -> bool {
     } else {
         vt_put(at, b"0");
     }
-    vt_put(at, b"\nprocesses 0\nprocs_running 1\nprocs_blocked 0\n");
+    vt_put(at, b"\nprocesses 0\nprocs_running ");
+    vt_num(at, run.max(1));
+    vt_put(at, b"\nprocs_blocked 0\n");
     vt_put(at, b"softirq 0 0 0 0 0 0 0 0 0 0\n");
+    true
+}
+
+/// `/proc/vmstat`：内核在 app 域里回 EACCES，命名空间自己作答。
+///
+/// 只有 `nr_free_pages` 是量出来的：sysinfo(2) 的 freeram（和 `/proc/uptime`、
+/// `/proc/loadavg` 同源，跟 `/proc/meminfo` 的 MemFree 对得上）。其余计数在这个
+/// 域里读不到，一律 0 —— 不编造。
+///
+/// `pswpin` / `pswpout` 必须相邻两行：libgtop 的 swap.c 找到 `\npswpin` 之后
+/// 按相邻 token 取 pswpout（glibtop_private.c 的 skip_token 就是这么走的）。
+unsafe fn synth_proc_vmstat(at: &mut usize) -> bool {
+    let s = match sysinfo_read() {
+        Some(s) => s,
+        None => return false,
+    };
+    let unit = if s.mem_unit == 0 { 1 } else { s.mem_unit as u64 };
+    // 4 KiB 页：Android arm64 内核（含这台天玑）都是 4K 页。
+    let free_pages = s.freeram.saturating_mul(unit) / 4096;
+    vt_put(at, b"nr_free_pages ");
+    vt_num(at, free_pages);
+    vt_put(at, b"\n");
+    vt_put(
+        at,
+        b"nr_zone_inactive_anon 0\nnr_zone_active_anon 0\nnr_zone_inactive_file 0\nnr_zone_active_file 0\nnr_zone_unevictable 0\nnr_zone_write_pending 0\nnr_mlock 0\nnr_page_table_pages 0\nnr_kernel_stack 0\nnr_bounce 0\nnr_zspages 0\nnr_free_cma 0\nnr_ioncache_pages 0\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nnr_unevictable 0\nnr_slab_reclaimable 0\nnr_slab_unreclaimable 0\nnr_isolated_anon 0\nnr_isolated_file 0\nworkingset_refault 0\nworkingset_activate 0\nworkingset_restore 0\nworkingset_nodereclaim 0\nnr_anon_pages 0\nnr_mapped 0\nnr_file_pages 0\nnr_dirty 0\nnr_writeback 0\nnr_writeback_temp 0\nnr_shmem 0\nnr_shmem_hugepages 0\nnr_shmem_pmdmapped 0\nnr_anon_transparent_hugepages 0\nnr_unstable 0\nnr_vmscan_write 0\nnr_vmscan_immediate_reclaim 0\nnr_dirtied 0\nnr_written 0\nnr_kernel_misc_reclaimable 0\nnr_unreclaimable_pages 0\nnr_ion_heap 0\nnr_ion_heap_pool 0\nnr_dirty_threshold 0\nnr_dirty_background_threshold 0\npgpgin 0\npgpgout 0\npgpgoutclean 0\npswpin 0\npswpout 0\npgalloc_dma32 0\npgalloc_normal 0\npgalloc_movable 0\nallocstall_dma32 0\nallocstall_normal 0\nallocstall_movable 0\npgskip_dma32 0\npgskip_normal 0\npgskip_movable 0\npgfree 0\npgactivate 0\npgdeactivate 0\npglazyfree 0\npgfault 0\npgmajfault 0\npglazyfreed 0\npgrefill 0\npgsteal_kswapd 0\npgsteal_direct 0\npgscan_kswapd 0\npgscan_direct 0\npgscan_direct_throttle 0\npginodesteal 0\nslabs_scanned 0\nkswapd_inodesteal 0\nkswapd_low_wmark_hit_quickly 0\nkswapd_high_wmark_hit_quickly 0\npageoutrun 0\npgrotated 0\ndrop_pagecache 0\ndrop_slab 0\noom_kill 0\npgmigrate_success 0\npgmigrate_fail 0\ncompact_migrate_scanned 0\ncompact_free_scanned 0\ncompact_isolated 0\ncompact_stall 0\ncompact_fail 0\ncompact_success 0\ncompact_daemon_wake 0\ncompact_daemon_migrate_scanned 0\ncompact_daemon_free_scanned 0\nunevictable_pgs_culled 0\nunevictable_pgs_scanned 0\nunevictable_pgs_rescued 0\nunevictable_pgs_mlocked 0\nunevictable_pgs_munlocked 0\nunevictable_pgs_cleared 0\nunevictable_pgs_stranded 0\nswap_ra 0\nswap_ra_hit 0\nspeculative_pgfault 0\nskipped_rmap_by_lookaround 0\nrmap_not_skipped_by_lookaround 0\n",
+    );
+    true
+}
+
+/// `/proc/diskstats`：内核在 app 域里回 EACCES，`lsblk` 也读不了
+/// `/sys/dev/block`，所以没有哪个真块设备能被诚实地点名。
+///
+/// 给一行 `rootfs` 伪设备，sectors 两列来自所有可见进程
+/// `/proc/<pid>/io` 的 read_bytes / write_bytes —— 是这个容器自己真实的块层
+/// I/O，只是没有真实设备名可挂。libgtop 的 disk.c 只取 sectors 两列（gsm 的
+/// 磁盘曲线）。`lsblk` 空表时它的「虚拟盘过滤」不会砍这一行。
+unsafe fn synth_proc_diskstats(at: &mut usize) -> bool {
+    proc_scan();
+    let rb = SCAN_RB.load(Ordering::Relaxed);
+    let wb = SCAN_WB.load(Ordering::Relaxed);
+    // major minor name reads_completed reads_merged sectors_read time_read
+    // writes_completed writes_merged sectors_written time_write ...
+    vt_put(at, b"   0    0 rootfs 0 0 ");
+    vt_num(at, rb / 512);
+    vt_put(at, b" 0 0 0 ");
+    vt_num(at, wb / 512);
+    vt_put(at, b" 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
     true
 }
 
@@ -5382,6 +5721,39 @@ unsafe fn netif(i: usize, out: &mut [u8; 32]) -> Option<usize> {
     None
 }
 
+/// 读一个 guest root 里的小文件（rootfd 解析到宿主真实路径，原始 syscall）。
+/// O_RDONLY|O_CLOEXEC，最多 buf.len() 字节；读不到就是 None。
+unsafe fn read_guest_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let mut gp = [0u8; PATH_MAX];
+    let n = abs_guest_raw(path.as_ptr() as *const CChar, &mut gp)?;
+    let mut real = [0u8; PATH_MAX];
+    let rn = mnt_real_path(&gp[..n], &mut real)?;
+    real[rn] = 0;
+    let fd = syscall4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        real.as_ptr() as usize,
+        (O_RDONLY0 | O_CLOEXEC) as usize,
+        0,
+    ) as CInt;
+    if fd < 0 {
+        return None;
+    }
+    let r = syscall4(
+        SYS_READ,
+        fd as usize,
+        buf.as_mut_ptr() as usize,
+        buf.len(),
+        0,
+    ) as isize;
+    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+    if r <= 0 {
+        None
+    } else {
+        Some(r as usize)
+    }
+}
+
 unsafe fn synth_net_dev(at: &mut usize) -> bool {
     vt_put(
         at,
@@ -5392,10 +5764,41 @@ unsafe fn synth_net_dev(at: &mut usize) -> bool {
     // `ip addr` cannot disagree about which interfaces exist.
     let mut ifs = [IfEnt::empty(); 8];
     let n = nl_interfaces(&mut ifs);
+    // Android 的 TrafficStats 由运行时每两秒写进 /run/husk/netstats（rx/tx
+    // 各一行字节数）。拿不到就是 0：不编。Android 在这个域里不给 /proc/net/dev
+    // 的计数，netlink 的 IFLA_STATS64 也被过滤掉了，这是唯一真实的来源。
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut have = false;
+    let mut sb = [0u8; 96];
+    if let Some(len) = read_guest_file(b"/run/husk/netstats\0", &mut sb) {
+        for line in sb[..len].split(|c| *c == b'\n') {
+            if line.starts_with(b"rx ") {
+                rx = proc_parse_u64(&line[3..]);
+                have = true;
+            } else if line.starts_with(b"tx ") {
+                tx = proc_parse_u64(&line[3..]);
+                have = true;
+            }
+        }
+    }
+    // gsm 会跳过 loopback，并把所有带地址的接口相加：所以只把总数挂在第一个
+    // 非 lo 接口上，别的接口仍是 0，不会重复计。
+    let mut placed = false;
     for e in ifs.iter().take(n) {
         vt_put(at, b"  ");
         vt_put(at, &e.name[..e.name_len]);
-        vt_put(at, b": 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        let is_lo = e.name_len == 2 && &e.name[..2] == b"lo";
+        if have && !is_lo && !placed {
+            placed = true;
+            vt_put(at, b": ");
+            vt_num(at, rx);
+            vt_put(at, b" 0 0 0 0 0 0 0 ");
+            vt_num(at, tx);
+            vt_put(at, b" 0 0 0 0 0 0 0\n");
+        } else {
+            vt_put(at, b": 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        }
     }
     true
 }
@@ -5441,6 +5844,34 @@ unsafe fn synth_net_route(at: &mut usize) -> bool {
         vt_put(at, b"\t0\t0\t0\n");
     }
     true
+}
+
+/// `/proc/<pid>…` 的属主在 guest 眼里是 `fake_id()`（husk 1000），不是内核
+/// 报的 Android app uid 10315。libgtop 的 glibtop_get_proclist(GLIBTOP_KERN_PROC_UID)
+/// 拿 stat("/proc/<pid>").st_uid 和 getuid() 比 —— 不修这一格，
+/// gnome-system-monitor 默认的「我的进程」永远是空表（实测）。
+unsafe fn proc_owner_patch(st: *mut u8, path: &[u8]) {
+    if path.len() < 7 || &path[..6] != b"/proc/" {
+        return;
+    }
+    let rest = &path[6..];
+    let mut end = 0usize;
+    while end < rest.len() && rest[end] != b'/' {
+        end += 1;
+    }
+    let who = &rest[..end];
+    if who.is_empty() {
+        return;
+    }
+    let pidish = who == b"self"
+        || who == b"thread-self"
+        || who.iter().all(|c| c.is_ascii_digit());
+    if !pidish {
+        return;
+    }
+    let (uid, gid) = fake_id();
+    wr4(st.add(24), uid);
+    wr4(st.add(28), gid);
 }
 
 /// `/proc/<pid>/status` as a guest sees it.
@@ -5630,6 +6061,103 @@ unsafe fn virt_synth(p: &[u8]) -> Option<usize> {
                 return Some(at);
             }
         }
+    }
+/// `/sys/class/net/<if>/statistics/<name>`。
+///
+/// libgtop 的 netload 看到 /sys 存在（has_sysfs()）就只读
+/// `/sys/class/net/<if>/statistics/*`，不再回退 `/proc/net/dev`。guest 的
+/// `/sys/class/net` 里只有 mksys-net.sh 建的 lo 占位、没有 wlan0 的 statistics，
+/// 于是 rx_bytes 直接 ENOENT → gnome-system-monitor 的「网络」曲线永远是 0。
+/// 数值和 `/proc/net/dev` 同一份来源：TrafficStats 由运行时写进
+/// `/run/husk/netstats`（rx/tx 字节）。
+unsafe fn net_sysfs_stat(p: &[u8], at: &mut usize) -> bool {
+    const PFX: &[u8] = b"/sys/class/net/";
+    if p.len() <= PFX.len() || &p[..PFX.len()] != PFX {
+        return false;
+    }
+    let rest = &p[PFX.len()..];
+    const KEY: &[u8] = b"/statistics/";
+    let mut i = 0usize;
+    let mut sep = usize::MAX;
+    while i + KEY.len() <= rest.len() {
+        if &rest[i..i + KEY.len()] == KEY {
+            sep = i;
+            break;
+        }
+        i += 1;
+    }
+    if sep == usize::MAX || sep == 0 {
+        return false;
+    }
+    let iface = &rest[..sep];
+    let stat = &rest[sep + KEY.len()..];
+    let known = matches!(
+        stat,
+        b"rx_bytes"
+            | b"tx_bytes"
+            | b"rx_packets"
+            | b"tx_packets"
+            | b"rx_errors"
+            | b"tx_errors"
+            | b"rx_dropped"
+            | b"tx_dropped"
+            | b"collisions"
+            | b"multicast"
+            | b"rx_compressed"
+            | b"tx_compressed"
+    );
+    if !known {
+        return false;
+    }
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut sb = [0u8; 96];
+    if let Some(len) = read_guest_file(b"/run/husk/netstats\0", &mut sb) {
+        for line in sb[..len].split(|c| *c == b'\n') {
+            if line.starts_with(b"rx ") {
+                rx = proc_parse_u64(&line[3..]);
+            } else if line.starts_with(b"tx ") {
+                tx = proc_parse_u64(&line[3..]);
+            }
+        }
+    }
+    // loopback 是 0：gsm 会给每个带地址的接口求和，lo 也给真值就等于双计。
+    let is_lo = iface == b"lo";
+    let v = match stat {
+        b"rx_bytes" => {
+            if is_lo {
+                0
+            } else {
+                rx
+            }
+        }
+        b"tx_bytes" => {
+            if is_lo {
+                0
+            } else {
+                tx
+            }
+        }
+        _ => 0,
+    };
+    vt_num(at, v);
+    vt_put(at, b"\n");
+    true
+}
+
+    // /sys/class/net/<if>/statistics/*：网络曲线（见 net_sysfs_stat）。
+    if net_sysfs_stat(p, &mut at) {
+        return Some(at);
+    }
+    // libgtop 的 mountlist（gnome-system-monitor「文件系统」页）读 MOUNTED，
+    // 在 glibc 上就是 /etc/mtab。guest rootfs 里它是指向 ../proc/self/mounts
+    // 的软链：宿主内核按 rootfs 解析这个相对链接（rootfs 下没有挂 /proc）→
+    // ENOENT，页签永远是空表。这里按 /proc/mounts 同一份合成内容作答。
+    if p == b"/etc/mtab" {
+        if procview::write(procview::Kind::Mounts, p, &mut at) {
+            return Some(at);
+        }
+        return None;
     }
     // `/proc` 的合成文件只在 procview 一处判定（见 procview.rs）。
     if procview::is_proc(p) {
@@ -5904,7 +6432,12 @@ unsafe fn virt_open(p: &[u8], flags: CInt) -> Option<CInt> {
     // 合成文件只在 /proc、/sys 两棵树里（见 virt_synth）。绝大多数路径是普通
     // 文件：先做前缀判断，省掉每次 stat/open 都去拿 virt_lock（一次 gettid +
     // 原子操作）——这是 stat 热路径上第二条 gettid 的来源。
-    if !(p == b"/proc" || p.starts_with(b"/proc/") || p == b"/sys" || p.starts_with(b"/sys/")) {
+    if !(p == b"/proc"
+        || p.starts_with(b"/proc/")
+        || p == b"/sys"
+        || p.starts_with(b"/sys/")
+        || p == b"/etc/mtab")
+    {
         return None;
     }
     if !virt_lock() {
@@ -7257,13 +7790,17 @@ unsafe fn stat_like_inner(path: *const CChar, st: *mut u8, flags: CInt) -> CInt 
             return r;
         }
         if passthrough(&gp[..n]) {
-            return ret_or_errno(syscall4(
+            let r = ret_or_errno(syscall4(
                 SYS_NEWFSTATAT,
                 AT_FDCWD as usize,
                 gp.as_ptr() as usize,
                 st as usize,
                 flags as usize,
             ));
+            if r == 0 {
+                proc_owner_patch(st, &gp[..n]);
+            }
+            return r;
         }
         // 父目录缓存命中：一条 fstatat，不再逐段走。
         //
