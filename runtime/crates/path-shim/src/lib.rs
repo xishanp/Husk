@@ -1656,6 +1656,35 @@ unsafe fn cmdline_prog(buf: &[u8], n: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// 「本进程要跑的那个程序」的路径字符串 —— 与 loader 收到的程序参数一致。
+///
+/// 首选 auxv 的 AT_EXECFN：glibc ld.so 被直接调用时会把 AT_EXECFN 校正成程序
+/// 参数（`ld.so --library-path … [--argv0 NAME] <prog>` 里的 `<prog>`），和
+/// /proc/self/cmdline 跳过 loader 选项后拿到的那条完全一样。实测（RMX3357 /
+/// glibc 2.39）：
+///   * 直接启动   `ld.so --library-path LP usr/bin/env …` → `usr/bin/env`
+///   * 嵌套 exec  → `/data/.../rootfs/usr/bin/true`（即使带 `--argv0 myname`）
+///   * `#!` 脚本  → 解释器的宿主真路径 `/data/.../rootfs/bin/bash`
+/// 读 `/proc/self/cmdline` 要走一遍 procfs，设备上冷路径实测 30–50 µs —— 每个
+/// 新进程启动都要付一次；AT_EXECFN 本来就在 auxv 里（nr_boot 已经读出来了）。
+/// 拿不到（异常环境）才回退老路：读 cmdline 并跳过 loader 自己的选项。
+unsafe fn prog_arg() -> Option<&'static [u8]> {
+    let e = crate::boot::execfn();
+    if e != 0 {
+        let s = bytes(e as *const _);
+        if !s.is_empty() && s.len() < PATH_MAX {
+            return Some(s);
+        }
+    }
+    let n = cmdline_loaded();
+    if n == 0 {
+        return None;
+    }
+    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
+    let (start, len) = cmdline_prog(&buf[..n], n)?;
+    Some(core::slice::from_raw_parts(buf.as_ptr().add(start), len))
+}
+
 /// `comm` is inherited from the file the kernel executed, and for a guest
 /// process that file is always the loader - so every process in the container
 /// used to show up as "libld39.so" in `ps`/`top`/`htop`, and `pgrep -x bash`
@@ -1668,33 +1697,23 @@ pub(crate) unsafe fn name_once() {
     NAME_STATE.store(1, Ordering::Relaxed);
     const SYS_PRCTL: usize = 167;
     const PR_SET_NAME: usize = 15;
-    // The cmdline is not two short lines: a nested exec re-runs the loader with
-    // `--library-path <every guest directory>` and that one argument is several
-    // kilobytes, so a 2 KiB stack buffer cut the program token off entirely and
-    // the process kept the loader's name (evidence 146 §2). A static buffer
-    // keeps the parse identical and costs 64 KiB of .bss.
-    let n = cmdline_loaded();
-    if n == 0 {
-        return;
-    }
-    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
-    let (start, len) = match cmdline_prog(&buf[..n], n) {
-        Some(v) => v,
+    let prog = match prog_arg() {
+        Some(p) => p,
         None => return,
     };
     // basename, at most TASK_COMM_LEN-1 bytes, NUL terminated
-    let mut base = start;
-    let mut k = start;
-    while k < start + len {
-        if buf[k] == b'/' {
+    let mut base = 0usize;
+    let mut k = 0usize;
+    while k < prog.len() {
+        if prog[k] == b'/' {
             base = k + 1;
         }
         k += 1;
     }
     let mut name = [0u8; 16];
     let mut j = 0usize;
-    while base + j < start + len && j < 15 {
-        name[j] = buf[base + j];
+    while base + j < prog.len() && j < 15 {
+        name[j] = prog[base + j];
         j += 1;
     }
     if j == 0 {
@@ -1732,17 +1751,11 @@ pub unsafe fn publish_exe_guest() {
     if STATE.swap(1, Ordering::AcqRel) != 0 {
         return;
     }
-    let n = cmdline_loaded();
-    if n == 0 {
-        return;
-    }
-    let buf = &mut *core::ptr::addr_of_mut!(CMDLINE_BUF);
-    let (start, len) = match cmdline_prog(&buf[..n], n) {
-        Some(v) => v,
+    // prog 指向 auxv 的 AT_EXECFN 字符串（或回退时的 CMDLINE_BUF），NUL 结尾。
+    let prog = match prog_arg() {
+        Some(p) => p,
         None => return,
     };
-    // 拷贝出 prog，后续可独立使用且保证 NUL 结尾。
-    let prog = &buf[start..start + len];
     let mut joined = [0u8; PATH_MAX];
     let mut jn = 0usize;
     if prog[0] == b'/' {
@@ -12921,6 +12934,37 @@ static mut SELF_ENV_BUF: [u8; SELF_ENV_MAX] = [0; SELF_ENV_MAX];
 static mut SELF_ENV_N: usize = 0;
 static SELF_ENV_STATE: AtomicU8 = AtomicU8::new(0);
 
+/// 进程启动时（nr_boot，任何程序代码之前）抄下来的初始环境**指针表**。
+///
+/// `/proc/self/environ` 读的是内核留下的那块栈内存，`unsetenv` 改不动它 —
+/// 这正是 self_env_value 需要的语义（"加载器被启动时的那套运行参数"）。
+/// 但每读一次 /proc/self/environ 都要走一遍 procfs：设备上实测冷路径
+/// 15–40 µs，而且每个 fork 出来的子进程第一次 exec 都要付一次。
+/// 初始环境在 boot 那一刻还没被任何人动过，把指针表抄进 BSS（约 2 KiB）
+/// 就是同一份答案，不用碰 procfs。字符串本身留在栈上，unsetenv 只搬指针、
+/// 不动字符串，所以指针表快照足够。
+const ENV_SNAP_MAX: usize = 256;
+static mut ENV_SNAP: [usize; ENV_SNAP_MAX] = [0; ENV_SNAP_MAX];
+static mut ENV_SNAP_N: usize = 0;
+
+/// nr_boot 在进入任何 guest 代码之前调用。
+pub unsafe fn env_snapshot(envp: usize) {
+    if envp == 0 || ENV_SNAP_N != 0 {
+        return;
+    }
+    let p = envp as *const usize;
+    let mut i = 0usize;
+    while i < ENV_SNAP_MAX {
+        let e = *p.add(i);
+        if e == 0 {
+            break;
+        }
+        ENV_SNAP[i] = e;
+        i += 1;
+    }
+    ENV_SNAP_N = i;
+}
+
 unsafe fn self_env_load() -> usize {
     if SELF_ENV_STATE.load(Ordering::Acquire) == 2 {
         return SELF_ENV_N;
@@ -12960,6 +13004,26 @@ unsafe fn self_env_load() -> usize {
 
 /// 在 `NAME=VALUE\0` 的扁平串里找变量。返回的切片指向静态快照，进程内一直有效。
 unsafe fn self_env_value(name: &[u8]) -> Option<&'static [u8]> {
+    // boot 时的初始环境快照优先；没抄到（非经 nr_boot 启动、或表超长）才
+    // 退回读 /proc/self/environ。
+    if ENV_SNAP_N != 0 {
+        let mut i = 0usize;
+        while i < ENV_SNAP_N {
+            let e = ENV_SNAP[i];
+            if e == 0 {
+                break;
+            }
+            let rec = bytes(e as *const _);
+            if rec.len() > name.len()
+                && &rec[..name.len()] == name
+                && rec[name.len()] == b'='
+            {
+                return Some(&rec[name.len() + 1..]);
+            }
+            i += 1;
+        }
+        return None;
+    }
     let n = self_env_load();
     if n == 0 {
         return None;

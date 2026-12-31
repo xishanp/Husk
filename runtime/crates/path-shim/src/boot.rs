@@ -369,6 +369,14 @@ struct DynMeta {
     relasz: usize,
     jmprel: usize,
     pltrelsz: usize,
+    // GNU hash 查找所需的几何信息在 obj_meta 里算好一次：每个 extern 符号
+    // 要在多个对象里各探一次，原来每次都重新读表头、算 bloom/bucket/chain
+    // 偏移、做一串 checked_add 和 map.contains 校验。
+    gnu_nbuckets: u32,
+    gnu_symndx: u32,
+    gnu_buckets: usize,
+    gnu_chain: usize,
+    gnu_ok: bool,
 }
 
 const OBJ_META_N: usize = 8;
@@ -391,6 +399,11 @@ const EMPTY_DYN_META: DynMeta = DynMeta {
     relasz: 0,
     jmprel: 0,
     pltrelsz: 0,
+    gnu_nbuckets: 0,
+    gnu_symndx: 0,
+    gnu_buckets: 0,
+    gnu_chain: 0,
+    gnu_ok: false,
 };
 
 const EMPTY_OBJ_META: ObjMeta = ObjMeta {
@@ -492,6 +505,37 @@ unsafe fn obj_meta(l_addr: u64, l_ld: usize) -> usize {
     (*dp).relasz = relasz_raw as usize;
     (*dp).jmprel = norm_dyn(jmprel_raw, l_addr, map);
     (*dp).pltrelsz = pltrelsz_raw as usize;
+    // GNU hash 表几何：nbuckets / symndx / maskwords 都在表头，buckets 与
+    // chain 紧跟在 bloom 之后。校验一次，之后每个符号探测都不必重来。
+    let gh = (*dp).gnu_hash;
+    if gh != 0 && map.contains(gh, 16) {
+        let nbuckets = rd4(gh) as usize;
+        let symndx = rd4(gh + 4) as usize;
+        let maskwords = rd4(gh + 8) as usize;
+        if nbuckets != 0
+            && nbuckets <= (1 << 20)
+            && maskwords <= (1 << 20)
+            && symndx <= (1 << 24)
+        {
+            // 与原来逐次查找时的校验完全一致：任一步溢出都当作没有 GNU hash。
+            let geom = maskwords
+                .checked_mul(8)
+                .zip(nbuckets.checked_mul(4))
+                .and_then(|(bloom, bucket)| {
+                    let buckets = gh.checked_add(16)?.checked_add(bloom)?;
+                    Some((buckets, bucket, buckets.checked_add(bucket)?))
+                });
+            if let Some((buckets, bucket_size, chain)) = geom {
+                if map.contains(buckets, bucket_size) && map.contains(chain, 4) {
+                    (*dp).gnu_nbuckets = nbuckets as u32;
+                    (*dp).gnu_symndx = symndx as u32;
+                    (*dp).gnu_buckets = buckets;
+                    (*dp).gnu_chain = chain;
+                    (*dp).gnu_ok = true;
+                }
+            }
+        }
+    }
     e.state = 1;
     slot
 }
@@ -677,24 +721,144 @@ unsafe fn find_sym_tables(
     }
 }
 
-/// Resolve `name` in one object. Returns an absolute address or 0.
-unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
+/// GNU-hash lookup with the table geometry already validated in obj_meta and
+/// the FNV hash of the name computed once by the caller.
+#[inline(never)]
+unsafe fn find_sym_gnu(
+    l_addr: u64,
+    map: &ObjMap,
+    strtab: usize,
+    symtab: usize,
+    strsz: usize,
+    h: u32,
+    nbuckets: u32,
+    symndx: u32,
+    buckets: usize,
+    chain: usize,
+    name: usize,
+    len: usize,
+) -> u64 {
+    if len == 0 || len > 255 || strtab == 0 || symtab == 0 || strsz == 0 {
+        return 0;
+    }
+    if !map.contains(strtab, strsz) {
+        return 0;
+    }
+    let bucket = match (h as usize % nbuckets as usize).checked_mul(4) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let mut idx = rd4(buckets + bucket) as usize;
+    if idx < symndx as usize {
+        return 0;
+    }
+    let symndx = symndx as usize;
+    let mut guard = 0usize;
+    loop {
+        if guard >= (1 << 20) {
+            return 0;
+        }
+        let chain_off = match (idx - symndx).checked_mul(4) {
+            Some(v) => v,
+            None => return 0,
+        };
+        let cp = match chain.checked_add(chain_off) {
+            Some(v) => v,
+            None => return 0,
+        };
+        if !map.contains(cp, 4) {
+            return 0;
+        }
+        let c = rd4(cp);
+        if (c | 1) == (h | 1) {
+            let sym_off = match idx.checked_mul(24) {
+                Some(v) => v,
+                None => return 0,
+            };
+            let sp = match symtab.checked_add(sym_off) {
+                Some(v) => v,
+                None => return 0,
+            };
+            if !map.contains(sp, 24) {
+                return 0;
+            }
+            let st_name = rd4(sp) as usize;
+            if st_name >= strsz || len >= strsz - st_name {
+                return 0;
+            }
+            let nm = strtab + st_name;
+            if !map.contains(nm, len + 1) {
+                return 0;
+            }
+            if rd1(nm + len) == 0 && mem_eq(nm, name, len) {
+                let st_shndx = rd2(sp + 6);
+                if st_shndx != 0 {
+                    let st_value = rd8(sp + 8);
+                    let st_info = rd1(sp + 4);
+                    let addr = match l_addr.checked_add(st_value) {
+                        Some(v) => v,
+                        None => return 0,
+                    };
+                    if !map.contains(addr as usize, 1) {
+                        return 0;
+                    }
+                    if (st_info & 0xf) == STT_GNU_IFUNC {
+                        if !map.exec_contains(addr as usize, 4) {
+                            return 0;
+                        }
+                        let f: extern "C" fn() -> usize = core::mem::transmute(addr as usize);
+                        return f() as u64;
+                    }
+                    return addr;
+                }
+            }
+        }
+        if c & 1 != 0 {
+            return 0;
+        }
+        idx = match idx.checked_add(1) {
+            Some(v) => v,
+            None => return 0,
+        };
+        guard += 1;
+    }
+}
+
+/// Resolve `name` in one object with the name hash already computed.
+unsafe fn find_sym_h(l_addr: u64, l_ld: usize, name: usize, len: usize, h: u32) -> u64 {
     if OBJ_META_ON != 0 {
         let idx = obj_meta(l_addr, l_ld);
         if idx == usize::MAX {
             return 0;
         }
         let e = &*core::ptr::addr_of!(OBJ_META_CACHE[idx]);
-        return find_sym_tables(
+        if !e.dynm.gnu_ok {
+            return 0;
+        }
+        return find_sym_gnu(
             l_addr,
             &e.map,
             e.dynm.strtab,
             e.dynm.symtab,
-            e.dynm.gnu_hash,
             e.dynm.strsz,
+            h,
+            e.dynm.gnu_nbuckets,
+            e.dynm.gnu_symndx,
+            e.dynm.gnu_buckets,
+            e.dynm.gnu_chain,
             name,
             len,
         );
+    }
+    let _ = h;
+    find_sym(l_addr, l_ld, name, len)
+}
+
+/// Resolve `name` in one object. Returns an absolute address or 0.
+unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
+    if OBJ_META_ON != 0 {
+        let h = gnu_hash(name, len);
+        return find_sym_h(l_addr, l_ld, name, len, h);
     }
     if len == 0 || len > 255 {
         return 0;
@@ -735,6 +899,7 @@ unsafe fn find_sym(l_addr: u64, l_ld: usize, name: usize, len: usize) -> u64 {
 unsafe fn resolve(main_map: usize, name: usize, len: usize) -> u64 {
     let mut l = main_map;
     let mut guard = 0;
+    let h = gnu_hash(name, len);
     while l != 0 && guard < 4096 {
         let l_addr = rd8(l + L_ADDR);
         let l_ld = rd8(l + L_LD) as usize;
@@ -747,7 +912,7 @@ unsafe fn resolve(main_map: usize, name: usize, len: usize) -> u64 {
             say_hex(l_ld);
             say(&[b"\n"]);
         }
-        let a = find_sym(l_addr, l_ld, name, len);
+        let a = find_sym_h(l_addr, l_ld, name, len, h);
         if debug2_on() {
             say(&[b"nr-boot: lookup -> "]);
             say_hex(a as usize);
@@ -902,6 +1067,13 @@ pub unsafe fn envp() -> usize {
     ENVP
 }
 
+/// auxv 的 AT_EXECFN。glibc ld.so 被直接调用时会把这一项校正成「程序参数」
+/// （`ld.so --library-path … [--argv0 NAME] <prog>` 里的 `<prog>`），所以它
+/// 和 /proc/self/cmdline 跳过 loader 选项后得到的那条字符串是同一个值。
+pub unsafe fn execfn() -> usize {
+    EXECFN
+}
+
 static mut EXECFN: usize = 0;
 static mut LOADER_BASE: usize = 0;
 static mut LIBC_BASE: u64 = 0;
@@ -1016,6 +1188,7 @@ pub unsafe extern "C" fn nr_boot(
 
     MAIN_MAP = main_map;
     ENVP = envp;
+    crate::env_snapshot(envp);
     LOADER_BASE = base;
     if AT_RANDOM_WORDS == 0 {
         AT_RANDOM_WORDS = read_at_random(envp);
@@ -1299,7 +1472,7 @@ unsafe fn debug_on() -> bool {
 /// used to linearly scan all of them for every lookup (81 externs + every
 /// relocation). Open addressing keeps lookups O(1) with no allocations and
 /// no external symbols.
-const INTERP_HASH_SIZE: usize = 8192;
+const INTERP_HASH_SIZE: usize = 2048;
 static mut INTERP_HASH: [u16; INTERP_HASH_SIZE] = [0; INTERP_HASH_SIZE];
 static mut INTERP_INDEXED: usize = 0;
 
@@ -1846,12 +2019,10 @@ unsafe fn patch_object_tables(
                 continue;
             }
         };
+        // `map.contains(addr, size)` 已经把整张表圈进了一个 PT_LOAD 区间，
+        // 表内每个 24 字节条目都落在里面，不需要逐条再查一遍。
         let mut p = addr;
         while p < end {
-            if !map.contains(p, 24) {
-                failed += 1;
-                break;
-            }
             let r_offset = rd8(p);
             let r_info = rd8(p + 8);
             let sym = (r_info >> 32) as usize;
