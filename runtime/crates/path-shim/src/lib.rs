@@ -5337,9 +5337,7 @@ unsafe fn mono_ns() -> u64 {
     {
         return 0;
     }
-    ts[0]
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(ts[1])
+    ts[0].wrapping_mul(1_000_000_000).wrapping_add(ts[1])
 }
 
 fn proc_parse_u64(b: &[u8]) -> u64 {
@@ -5507,13 +5505,8 @@ unsafe fn proc_scan() {
                 ) as CInt;
                 if fd >= 0 {
                     let mut sb = [0u8; 1024];
-                    let n = syscall4(
-                        SYS_READ,
-                        fd as usize,
-                        sb.as_mut_ptr() as usize,
-                        sb.len(),
-                        0,
-                    ) as isize;
+                    let n = syscall4(SYS_READ, fd as usize, sb.as_mut_ptr() as usize, sb.len(), 0)
+                        as isize;
                     syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
                     if n > 0 {
                         if let Some((u, st, state)) = parse_pid_stat(&sb[..n as usize]) {
@@ -5538,13 +5531,8 @@ unsafe fn proc_scan() {
                 ) as CInt;
                 if fd >= 0 {
                     let mut ib = [0u8; 512];
-                    let n = syscall4(
-                        SYS_READ,
-                        fd as usize,
-                        ib.as_mut_ptr() as usize,
-                        ib.len(),
-                        0,
-                    ) as isize;
+                    let n = syscall4(SYS_READ, fd as usize, ib.as_mut_ptr() as usize, ib.len(), 0)
+                        as isize;
                     syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
                     if n > 0 {
                         let (r1, w1) = parse_io_bytes(&ib[..n as usize]);
@@ -5648,7 +5636,11 @@ unsafe fn synth_proc_vmstat(at: &mut usize) -> bool {
         Some(s) => s,
         None => return false,
     };
-    let unit = if s.mem_unit == 0 { 1 } else { s.mem_unit as u64 };
+    let unit = if s.mem_unit == 0 {
+        1
+    } else {
+        s.mem_unit as u64
+    };
     // 4 KiB 页：Android arm64 内核（含这台天玑）都是 4K 页。
     let free_pages = s.freeram.saturating_mul(unit) / 4096;
     vt_put(at, b"nr_free_pages ");
@@ -5863,9 +5855,7 @@ unsafe fn proc_owner_patch(st: *mut u8, path: &[u8]) {
     if who.is_empty() {
         return;
     }
-    let pidish = who == b"self"
-        || who == b"thread-self"
-        || who.iter().all(|c| c.is_ascii_digit());
+    let pidish = who == b"self" || who == b"thread-self" || who.iter().all(|c| c.is_ascii_digit());
     if !pidish {
         return;
     }
@@ -6062,88 +6052,88 @@ unsafe fn virt_synth(p: &[u8]) -> Option<usize> {
             }
         }
     }
-/// `/sys/class/net/<if>/statistics/<name>`。
-///
-/// libgtop 的 netload 看到 /sys 存在（has_sysfs()）就只读
-/// `/sys/class/net/<if>/statistics/*`，不再回退 `/proc/net/dev`。guest 的
-/// `/sys/class/net` 里只有 mksys-net.sh 建的 lo 占位、没有 wlan0 的 statistics，
-/// 于是 rx_bytes 直接 ENOENT → gnome-system-monitor 的「网络」曲线永远是 0。
-/// 数值和 `/proc/net/dev` 同一份来源：TrafficStats 由运行时写进
-/// `/run/husk/netstats`（rx/tx 字节）。
-unsafe fn net_sysfs_stat(p: &[u8], at: &mut usize) -> bool {
-    const PFX: &[u8] = b"/sys/class/net/";
-    if p.len() <= PFX.len() || &p[..PFX.len()] != PFX {
-        return false;
-    }
-    let rest = &p[PFX.len()..];
-    const KEY: &[u8] = b"/statistics/";
-    let mut i = 0usize;
-    let mut sep = usize::MAX;
-    while i + KEY.len() <= rest.len() {
-        if &rest[i..i + KEY.len()] == KEY {
-            sep = i;
-            break;
+    /// `/sys/class/net/<if>/statistics/<name>`。
+    ///
+    /// libgtop 的 netload 看到 /sys 存在（has_sysfs()）就只读
+    /// `/sys/class/net/<if>/statistics/*`，不再回退 `/proc/net/dev`。guest 的
+    /// `/sys/class/net` 里只有 mksys-net.sh 建的 lo 占位、没有 wlan0 的 statistics，
+    /// 于是 rx_bytes 直接 ENOENT → gnome-system-monitor 的「网络」曲线永远是 0。
+    /// 数值和 `/proc/net/dev` 同一份来源：TrafficStats 由运行时写进
+    /// `/run/husk/netstats`（rx/tx 字节）。
+    unsafe fn net_sysfs_stat(p: &[u8], at: &mut usize) -> bool {
+        const PFX: &[u8] = b"/sys/class/net/";
+        if p.len() <= PFX.len() || &p[..PFX.len()] != PFX {
+            return false;
         }
-        i += 1;
-    }
-    if sep == usize::MAX || sep == 0 {
-        return false;
-    }
-    let iface = &rest[..sep];
-    let stat = &rest[sep + KEY.len()..];
-    let known = matches!(
-        stat,
-        b"rx_bytes"
-            | b"tx_bytes"
-            | b"rx_packets"
-            | b"tx_packets"
-            | b"rx_errors"
-            | b"tx_errors"
-            | b"rx_dropped"
-            | b"tx_dropped"
-            | b"collisions"
-            | b"multicast"
-            | b"rx_compressed"
-            | b"tx_compressed"
-    );
-    if !known {
-        return false;
-    }
-    let mut rx = 0u64;
-    let mut tx = 0u64;
-    let mut sb = [0u8; 96];
-    if let Some(len) = read_guest_file(b"/run/husk/netstats\0", &mut sb) {
-        for line in sb[..len].split(|c| *c == b'\n') {
-            if line.starts_with(b"rx ") {
-                rx = proc_parse_u64(&line[3..]);
-            } else if line.starts_with(b"tx ") {
-                tx = proc_parse_u64(&line[3..]);
+        let rest = &p[PFX.len()..];
+        const KEY: &[u8] = b"/statistics/";
+        let mut i = 0usize;
+        let mut sep = usize::MAX;
+        while i + KEY.len() <= rest.len() {
+            if &rest[i..i + KEY.len()] == KEY {
+                sep = i;
+                break;
+            }
+            i += 1;
+        }
+        if sep == usize::MAX || sep == 0 {
+            return false;
+        }
+        let iface = &rest[..sep];
+        let stat = &rest[sep + KEY.len()..];
+        let known = matches!(
+            stat,
+            b"rx_bytes"
+                | b"tx_bytes"
+                | b"rx_packets"
+                | b"tx_packets"
+                | b"rx_errors"
+                | b"tx_errors"
+                | b"rx_dropped"
+                | b"tx_dropped"
+                | b"collisions"
+                | b"multicast"
+                | b"rx_compressed"
+                | b"tx_compressed"
+        );
+        if !known {
+            return false;
+        }
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        let mut sb = [0u8; 96];
+        if let Some(len) = read_guest_file(b"/run/husk/netstats\0", &mut sb) {
+            for line in sb[..len].split(|c| *c == b'\n') {
+                if line.starts_with(b"rx ") {
+                    rx = proc_parse_u64(&line[3..]);
+                } else if line.starts_with(b"tx ") {
+                    tx = proc_parse_u64(&line[3..]);
+                }
             }
         }
+        // loopback 是 0：gsm 会给每个带地址的接口求和，lo 也给真值就等于双计。
+        let is_lo = iface == b"lo";
+        let v = match stat {
+            b"rx_bytes" => {
+                if is_lo {
+                    0
+                } else {
+                    rx
+                }
+            }
+            b"tx_bytes" => {
+                if is_lo {
+                    0
+                } else {
+                    tx
+                }
+            }
+            _ => 0,
+        };
+        vt_num(at, v);
+        vt_put(at, b"\n");
+        true
     }
-    // loopback 是 0：gsm 会给每个带地址的接口求和，lo 也给真值就等于双计。
-    let is_lo = iface == b"lo";
-    let v = match stat {
-        b"rx_bytes" => {
-            if is_lo {
-                0
-            } else {
-                rx
-            }
-        }
-        b"tx_bytes" => {
-            if is_lo {
-                0
-            } else {
-                tx
-            }
-        }
-        _ => 0,
-    };
-    vt_num(at, v);
-    vt_put(at, b"\n");
-    true
-}
 
     // /sys/class/net/<if>/statistics/*：网络曲线（见 net_sysfs_stat）。
     if net_sysfs_stat(p, &mut at) {
