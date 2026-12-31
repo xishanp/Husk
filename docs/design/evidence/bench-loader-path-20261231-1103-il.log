@@ -1,0 +1,8 @@
+# loader-level bench-path.py reps=3 runner=husk56 (Husk 0.0.56) date=20261231-1103
+# device=UKHMMB8PYTGECMNV rootfs=/data/local/tmp/r2404 script=/tmp/bench-path.py
+#rep 1 runner=husk56
+loader_bench stat_abs=2.53us stat_rel=2.58us lstat_abs=2.46us stat_missing=8.00us open_close=3.63us stat_dir=2.39us getpid=0.21us
+#rep 2 runner=husk56
+loader_bench stat_abs=2.51us stat_rel=2.57us lstat_abs=2.45us stat_missing=8.13us open_close=3.66us stat_dir=2.40us getpid=0.20us
+#rep 3 runner=husk56
+loader_bench stat_abs=2.49us stat_rel=2.56us lstat_abs=2.46us stat_missing=8.16us open_close=3.67us stat_dir=2.40us getpid=0.21us

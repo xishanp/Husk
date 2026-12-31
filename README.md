@@ -291,22 +291,26 @@ docs/design/evidence/    每个结论对应的设备原始输出
 
 ## 性能基准
 
-2026-11-24 使用同一台手机、同一份 rootfs、同一个 App 沙箱，三个运行器轮转执行 5 轮。下表是
-中位数；Husk 与 PRoot 的差别只来自路径层实现。
+2026-12-31 使用同一台手机（RMX3357 / Android 13）、同一份 Ubuntu 24.04 rootfs，**Husk 0.0.56**、
+PRoot、proot-distro 三个运行器轮转执行 3 轮取中位数。唯一变量是路径层实现；完整总表、
+单次调用成本、冷启动和不利数字见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
-| 工作量 | Husk | PRoot | Husk 相对 PRoot |
-|---|---:|---:|---:|
-| `stat` × 20,000 | 650 ms | 3,734 ms | **5.7×** |
-| `open` + `close` × 20,000 | 1,252 ms | 8,481 ms | **6.8×** |
-| `make -j4`，200 目标链接 | 5,194 ms | 24,182 ms | **4.7×** |
-| 顺序写 256 MB | 1,294 ms | 1,321 ms | **1.0×** |
+| 工作量 | Husk 0.0.56 | PRoot | proot-distro | Husk 相对 PRoot |
+|---|---:|---:|---:|---:|
+| `stat` × 20,000 | 250 ms | 15,431 ms | 9,824 ms | **61.7×** |
+| `open` + `close` × 20,000 | 682 ms | 14,308 ms | 10,709 ms | **21.0×** |
+| `find /usr` | 354 ms | 20,617 ms | 14,853 ms | **58.2×** |
+| `tar` 打包 `/usr/share/doc` | 136 ms | 9,462 ms | 8,216 ms | **69.6×** |
+| `git clone` + `status` | 849 ms | 6,854 ms | 7,244 ms | **8.1×** |
+| `make -j4`，200 目标链接 | 9,005 ms | 12,481 ms | 12,237 ms | **1.4×** |
+| 顺序写 256 MB | 1,209 ms | 1,268 ms | 1,222 ms | **1.0×** |
 
-优势集中在路径和 syscall 密度高的任务；顺序大块 I/O 基本持平。完整八维表、其他运行器、
-热漂移条件、冷启动和不利数字见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+优势集中在路径和 syscall 密度高的任务；顺序大块 I/O 基本持平。纯 fork/exec 循环 PRoot
+反而更快（0.8× / 0.7×），照实写在文档里。
 
 ## 当前状态
 
-仓库当前版本为 `0.0.56`（2026-12-31）。这一版把路径层缓存与热路径再压一轮：去掉每条路径的 `gettid`，缓存命中不再做 rootfd 存活 `fstat`，挂载表戳检查默认每 32 次一次（`NR_MNT_STAMP_EVERY=1` 恢复每次查），并给非创建 `open` 加父目录缓存/单组件快路；同机 loader 级 A/B 中 `stat` 12.52→2.38 µs、`open`+`close` 17.45→3.53 µs。纯用户态 loader 改动，全机型统一、无 root/新挂载、功能不缩水。此前 0.0.55 的 Bun 真实路径视图、0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
+仓库当前版本为 `0.0.56`（2026-12-31）。这一版把路径层缓存与热路径再压一轮：去掉每条路径的 `gettid`，缓存命中不再做 rootfd 存活 `fstat`，挂载表戳检查默认每 32 次一次（`NR_MNT_STAMP_EVERY=1` 恢复每次查），并给非创建 `open` 加父目录缓存/单组件快路；同机性能以 0.0.56 与 PRoot / proot-distro 的轮转对照为准（见下）。纯用户态 loader 改动，全机型统一、无 root/新挂载、功能不缩水。此前 0.0.55 的 Bun 真实路径视图、0.0.54 的 WPS/CEF XWayland 与 SwiftShader ICD 隔离、0.0.53 的 QQ XWayland 兼容、0.0.52 的统一 `/proc` 视图与 0.0.51 的 `/proc/<pid>/exe` 映射继续保留。
 
 **主线（GNOME，现役）—— 加载器修正**
 
