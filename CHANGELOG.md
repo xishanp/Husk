@@ -7,6 +7,49 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.59] - 2026-12-31
+
+这一版补齐 gnome-system-monitor 在容器里的观测面：`/proc` 下的 CPU、磁盘、网络和进程
+属主以前在 app 域里要么被 SELinux 拒、要么只能给出全 0 的合成值，现在按「这个命名空间
+能量到的真数」作答（量不到的一律 0，不编造）。纯用户态 loader 改动，不引入 root、内核
+特性、新挂载，全机型统一，不减少任何已有功能。
+
+### 修复
+
+- **`/proc/stat` 的 CPU 不再恒为 0**：`utime + stime` 从本 uid 可见的 `/proc/<pid>/stat`
+  累加（200 ms 扫描缓存），按核均分；`idle` = 总时长 − busy；`procs_running` 用 R 状态
+  进程数。
+- **合成 `/proc/vmstat`**：`nr_free_pages` 用 `sysinfo(2).freeram / 4096`，其余计数在这个
+  域里读不到，一律 0；`pswpin` / `pswpout` 保持相邻两行（libgtop 的 swap.c 靠相邻 token
+  取 pswpout）。
+- **合成 `/proc/diskstats`**：以 `rootfs` 一行给出，扇区数来自各进程 `/proc/<pid>/io` 的
+  `read_bytes` / `write_bytes`（÷512）。
+- **`/proc/net/dev` 给出真实收发**：app 域里 `/proc/net/dev` 被拒、netlink 的
+  `IFLA_STATS64` 也被过滤；改读运行时写的 `/run/husk/netstats`（Android `TrafficStats`
+  的 rx/tx 字节），挂在第一个非 lo 接口上，其余接口保持 0（不重复计）。
+- **合成 `/sys/class/net/<if>/statistics/*`**：libgtop 的 netload 看到 `/sys` 存在就只读
+  sysfs 的 `rx_bytes` / `tx_bytes` / …，不再回退 `/proc/net/dev`；guest 的
+  `/sys/class/net` 里没有 `wlan0` 的 statistics，于是「网络」曲线永远是 0。数值与
+  `/proc/net/dev` 同源（同一个 `/run/husk/netstats`），loopback 仍为 0。
+- **`/etc/mtab` 按 `/proc/mounts` 合成**：libgtop 的 mountlist 读 `MOUNTED=/etc/mtab`；
+  guest rootfs 里它是指向 `../proc/self/mounts` 的软链，宿主内核按 rootfs 解析（rootfs
+  下没有挂 /proc）→ ENOENT，gnome-system-monitor 的「文件系统」页永远空表。
+- **`/proc/<pid>` 的属主改写成 guest uid（`fake_id()`）**：libgtop 的
+  `glibtop_get_proclist(GLIBTOP_KERN_PROC_UID)` 用 `stat("/proc/<pid>").st_uid` 对
+  `getuid()`；内核报的是 Android app uid（10315），和 guest 的 1000 对不上，进程页默认
+  的「我的进程」永远是空表。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893 / Mali-G77）gnome-system-monitor 46：
+  - 进程页：38+ 个进程，%CPU / 内存 / 磁盘读写列都有数（gnome-shell 7–23 %、Binder 10.9 %）；
+  - 资源页：8 核 CPU 曲线随负载到 64 %，内存 62.4 % / 交换 17.8 %，网络曲线（curl 后
+    出现 20 KiB/s 尖峰，累计 314.8 MiB 收 / 5.3 MiB 发），磁盘曲线（9.0 MiB/s 尖峰，
+    写入 974.8 KiB/s）；
+  - 文件系统页：`/`（f2fs，115.9 GB，76 %）与 `/dev`（devtmpfs）。
+  - loader sha256 `8c01dc1e5b13ec2a69549a25cfa5f351d34b6986d3eefa2059bad79f3cb8c225`，
+    1,529,344 B。
+
 ## [0.0.58] - 2026-12-31
 
 这一版只修 0.0.57 引入的故障：0.0.57 给 `/etc/husk/gpu-env`、`/run/husk/mounts` 加的
