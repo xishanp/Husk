@@ -512,11 +512,7 @@ unsafe fn obj_meta(l_addr: u64, l_ld: usize) -> usize {
         let nbuckets = rd4(gh) as usize;
         let symndx = rd4(gh + 4) as usize;
         let maskwords = rd4(gh + 8) as usize;
-        if nbuckets != 0
-            && nbuckets <= (1 << 20)
-            && maskwords <= (1 << 20)
-            && symndx <= (1 << 24)
-        {
+        if nbuckets != 0 && nbuckets <= (1 << 20) && maskwords <= (1 << 20) && symndx <= (1 << 24) {
             // 与原来逐次查找时的校验完全一致：任一步溢出都当作没有 GNU hash。
             let geom = maskwords
                 .checked_mul(8)

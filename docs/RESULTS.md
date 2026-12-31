@@ -109,9 +109,25 @@ Android 13）上，高通侧另标。
    `91711f0b…`（1,398,272 B，多了 `syscall(437)` 分发）取代；两个包都已重打重发。
 2. GNOME 壳 `Myth-Hades` 203 的 12-13 夜版**已经换上 `91711f0b…`**（包内资产 +
    `LOADER_SHA256` 同步，覆盖安装自愈），22:04 桌面出画 —— 证据 397。当前现役 GNOME 壳已到
-   当前宿主壳（Husk 0.0.56），随包 loader 为 `10ae1f44…`，1,529,344 B。
+   当前宿主壳（Husk 0.0.57），随包 loader 为 `f39c4e84…`，1,529,344 B。
 3. 之前记的「壳里是 `5818d8c1…`、不算交付」已作废。仍然 UNVERIFIED 的是这两条修复的
    **功能复测**（tar 嵌套解包 139）与真机页大小（16K/64K）。
+
+## 0.4b. 0.0.57 验收（2026-12-31）
+
+本版**没有重跑整套门禁 A**；下面是同一台机（`UKHMMB8PYTGECMNV`，RMX3357 / Android 13 / MT6893）、
+同一个测试 rootfs（`r2404`）、loader 级（`libld-0.0.57.so`，sha256
+`f39c4e848783099f47613871fdfa373414558727157e42638e24bb4ce0bfc76b`，1,529,344 B）的实测。
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| loader 级回归 | `01-no-guard` 31/31、`04-path-reliability` 14/14（2 SKIP：探针未装）、`03-containment` 0 逃逸、`25-self-exe-exec` 4/4；comm/sys.executable//proc/self/exe/shebang/bun 1.5.0/env -i 通过；cwd 15 项与 0.0.56 一致 | `bench-20261231-v57-regression.log` |
+| exec A/B（`/usr/bin/true` ×50 ×6 轮） | 0.0.56 4.36 ms/次 → 0.0.57 2.98 ms/次（−31%）；原生 ld.so 2.00 ms/次 | `bench-20261231-v57-exec-ab.log` |
+| loader 级单次路径成本 | `stat` 2.56 µs、`lstat` 2.46 µs、`open`+`close` 3.79 µs、`stat` 不存在 8.48 µs（与 0.0.56 持平） | `bench-loader-path-20261231-1824-il.log` |
+| 轮转基准（3 运行器 × 3 轮，18:26，18:16 复跑一致） | `stat` × 20,000 27.2×、`open`+`close` 17.6×、`find /usr` 21.6×、`tar` 18.7×、`git clone` 9.4×、`make -j4` 3.6×、fork+exec 3.1×、顺序写 1.0× | `bench-{husk57,proot,proot-distro}-20261231-1826-il.log`，`docs/BENCHMARKS.md` |
+
+口径：**App 内真实桌面 / WPS / bun 的端到端回归本轮未做**（设备上现役 App 的随包 loader 仍是
+旧版，替换需随 LinuxHub 应用发布）；以上全部是 loader 级真机验证。
 
 ## 0.5. 天玑 universal PanVK 与用户实机（2026-12-14）
 

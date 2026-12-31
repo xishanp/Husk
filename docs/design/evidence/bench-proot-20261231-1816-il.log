@@ -1,0 +1,97 @@
+# bench runner=proot reps=3 interleaved date=20261231-1816
+# device=UKHMMB8PYTGECMNV model=RMX3357 android=13 rootfs=/data/local/tmp/r2404
+# husk57 loader sha256=f39c4e848783099f47613871fdfa373414558727157e42638e24bb4ce0bfc76b
+# proot sha256=03ec75690868832ad6317877d3da0f0238c283cdc50aad5911cf54e5315405b6 (LinuxHub 2.0 legacy flags)
+#rep 1
+# state before rep 33 345
+cold_start_ms	89
+fork_exec_100	517
+sh_loop_1000	29
+fork_50_true	337
+getpid_20k	123
+stat_20k	2959
+open_close_20k	7670
+find_usr	9651
+tar_doc	2577
+grep_include	1781
+write_256m	1220
+read_256m	206
+small_files	834
+dpkg_l	69
+apt_simulate	4651
+gcc_hello	1097
+make_j4	13821
+python_json	149
+python_numpy	NA
+git_clone	4856
+have_bash	1
+have_git	1
+have_python3	1
+have_gcc	1
+have_make	1
+have_vim	0
+have_node	1
+have_nano	1
+# state after rep 33 349
+#rep 2
+# state before rep 32 354
+cold_start_ms	87
+fork_exec_100	685
+sh_loop_1000	23
+fork_50_true	326
+getpid_20k	107
+stat_20k	2652
+open_close_20k	7867
+find_usr	4986
+tar_doc	2512
+grep_include	1830
+write_256m	1185
+read_256m	228
+small_files	640
+dpkg_l	133
+apt_simulate	3007
+gcc_hello	350
+make_j4	13427
+python_json	179
+python_numpy	NA
+git_clone	3781
+have_bash	1
+have_git	1
+have_python3	1
+have_gcc	1
+have_make	1
+have_vim	0
+have_node	1
+have_nano	1
+# state after rep 32 356
+#rep 3
+# state before rep 32 361
+cold_start_ms	92
+fork_exec_100	589
+sh_loop_1000	31
+fork_50_true	306
+getpid_20k	99
+stat_20k	2776
+open_close_20k	8574
+find_usr	4787
+tar_doc	2489
+grep_include	1821
+write_256m	1179
+read_256m	217
+small_files	581
+dpkg_l	64
+apt_simulate	5262
+gcc_hello	311
+make_j4	13984
+python_json	137
+python_numpy	NA
+git_clone	3409
+have_bash	1
+have_git	1
+have_python3	1
+have_gcc	1
+have_make	1
+have_vim	0
+have_node	1
+have_nano	1
+# state after rep 32 362

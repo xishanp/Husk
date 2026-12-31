@@ -13037,10 +13037,7 @@ unsafe fn self_env_value(name: &[u8]) -> Option<&'static [u8]> {
                 break;
             }
             let rec = bytes(e as *const _);
-            if rec.len() > name.len()
-                && &rec[..name.len()] == name
-                && rec[name.len()] == b'='
-            {
+            if rec.len() > name.len() && &rec[..name.len()] == name && rec[name.len()] == b'=' {
                 return Some(&rec[name.len() + 1..]);
             }
             i += 1;

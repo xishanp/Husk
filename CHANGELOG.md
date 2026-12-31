@@ -7,6 +7,51 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.57] - 2026-12-31
+
+这一版继续压加载器在每次 `exec` 上的固定开销：启动一个进程时目标 ELF 只打开、探测一次，
+加载器的符号查找、重定位、GOT 改写、进程名与环境读取都不再重复读内核文件或线性扫表。
+纯用户态 loader 改动：不引入 root、内核特性或新挂载，所有 aarch64 机型共用同一份二进制，
+不按 SoC 分叉，也不减少任何已有功能。
+
+### 优化
+
+- **每次 exec 只解析、打开目标 ELF 一次**：静态 ELF / 动态解释器 / Bun / Chromium 特征判定
+  共用同一份探测结果（ELF 头 + 一次批量 `pread` 程序头 + `.dynamic`/`.dynstr`），不再为
+  `static_elf` / `bun_elf` / 策略检查 / 正式 `open` 各走一遍 rootfd 路径解析并重复打开目标；
+  Bun 判定只扫 `.dynstr` 的 `BUN_1.`，不再盲扫前 512 KiB；所有失败路径 fail-open。
+- **固定内部文件走 `openat2(RESOLVE_IN_ROOT)`**：`/etc/husk/gpu-env`、`/run/husk/mounts` 用一次
+  内核受限的打开取代逐段 `readlinkat`/`openat` 遍历（内核或 seccomp 不支持时回落原路径）；
+  挂载表戳改对已打开的 fd 做 `statx(AT_EMPTY_PATH)`，省掉再一轮路径解析。
+- **加载器启动（`nr_boot`）**：每个对象只扫一遍 `PT_DYNAMIC`（旧实现按 tag 最多扫 8 遍）；
+  互置符号名表（约 225 个名字）改开放定址哈希 + 预计算 FNV（旧实现每次查找线性扫）；
+  relocation 去掉逐条重复的 `map.contains`；GOT 页 `mprotect` 按页缓存（旧实现每槽一次，
+  每次 exec 约 80–100 次 syscall）；`INTERP_HASH_SIZE` 8192→2048（清表 16 KB→4 KB）。
+- **进程名 / 可执行路径**：优先取 auxv 的 `AT_EXECFN`，不再每个新进程读一次
+  `/proc/self/cmdline`（拿不到时回退原路径）；初始环境指针表在 boot 时抄一份，
+  `self_env_value` 不再每次读 `/proc/self/environ`。
+- **`getcwd(2)` 取代 `readlink(/proc/self/cwd)`**：`host_cwd_into()` 先试 `getcwd`，失败
+  （目录已删、超 `PATH_MAX` 等）回退原实现，边界结果不变。
+
+### 验证
+
+- 真机 RMX3357（Android 13 / MT6893 / Mali-G77），Ubuntu 24.04 测试 rootfs `r2404`，loader 级：
+  - 回归：`01-no-guard` 31/31、`04-path-reliability` 14/14（2 项 SKIP，探针未安装）、
+    `03-containment` 0 逃逸、`25-self-exe-exec` 4/4；`/proc/self/comm`=cat、`sys.executable`
+    =/usr/bin/python3、`realpath /proc/self/exe`=/usr/bin/python3.12、shebang、`env -i`、
+    `env -u NR_ROOTFS`、bun 1.5.0 正常；cwd 15 项（已删目录、深路径、`..`、`env -i` 等）
+    与 0.0.56 逐项一致。
+  - 同机 exec A/B（`/usr/bin/true` × 50 × 6 轮取中位数）：0.0.56 `4.36 ms/次` → 0.0.57
+    `2.98 ms/次`（−1.37 ms，−31%）；无 shim 的原生 `ld.so` 为 `2.00 ms/次`。
+  - 路径层单次成本与 0.0.56 持平（未因本轮退化）：`stat` 2.56 µs、`lstat` 2.46 µs、
+    `open`+`close` 3.79 µs、`stat` 不存在 8.48 µs、`getpid` 0.20 µs。
+  - 同机轮转基准（Husk 0.0.57 vs PRoot / proot-distro，同 rootfs、同脚本，3 轮中位数；
+    2026-12-31 18:26 与 18:16 两轮复跑一致）：`stat` × 20,000 **27.2×**、
+    `open`+`close` × 20,000 **17.6×**、`find /usr` **21.6×**、`tar` 打包 **18.7×**、
+    `git clone`+`status` **9.4×**、`make -j4` **3.6×**、fork+exec × 100 **3.1×**、
+    顺序写 256 MB 1.0×。口径：只与同轮实测对比，不与 0.0.56 那轮（10:46）的数字拼接；
+    完整总表见 `docs/BENCHMARKS.md`。
+
 ## [0.0.56] - 2026-12-31
 
 这一版优化路径层缓存，把缓存命中的 `stat` / `lstat` / `open` 热路径再压一轮，属于纯用户态
@@ -2514,4 +2559,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.53]: https://github.com/xishanp/Husk/releases/tag/v0.0.53
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50
 [0.0.55]: https://github.com/xishanp/Husk/releases/tag/v0.0.55
+[0.0.57]: https://github.com/xishanp/Husk/releases/tag/v0.0.57
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56

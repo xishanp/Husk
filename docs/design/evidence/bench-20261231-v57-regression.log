@@ -1,0 +1,60 @@
+# Husk 0.0.57 loader 级回归（RMX3357 / r2404 / libld-0.0.57.so）
+# 命令: TEST_LD=/data/local/tmp/libld-0.0.57.so /data/local/tmp/bench56/runany.sh husknew "sh /tmp/smoke-opt2.sh"
+--- comm of cat:
+cat
+--- readlink self exe (in python):
+sys.executable /usr/bin/python3
+realpath exe /usr/bin/python3.12
+cwd /root
+--- shebang script:
+shebang ok comm=cat
+--- nested bash -c comm:
+cat
+--- argv0 override:
+1.5.0
+--- addgroup --argv0 path:
+info: Selecting GID from range 100 to 999 ...
+info: Adding group `opt2testgrp' (GID 101) ...
+NOT FOUND
+--- /tmp/01-noguard.sh:
+PASS bigio
+PASS write-read
+#checks=31 fail=0
+--- /tmp/04-path-reliability.sh:
+SKIP faccessat-nofollow -- /path-probe not installed
+SKIP relative-dirfd-contained -- /dirfd-probe not installed
+#checks=14 fail=0
+--- /tmp/03-containment.sh:
+ok host-proc
+ok host-dev-null
+#escapes=0
+--- /tmp/25-self-exe-exec.sh:
+ok   readlink /proc/self/exe 给 guest 绝对路径: /usr/bin/readlink
+ok   选项错误来自程序自己（bash 的 getopt）
+SELF_EXE PASS=4 FAIL=0
+--- env -i:
+clean-env-ok
+cat
+--- env -u NR_ROOTFS:
+unset-ok
+--- sudo:
+/usr/bin/sudo: 2: exec: /usr/sbin/husk-su: not found
+
+# edge-opt2.sh + cwd-opt3.sh（同一 loader）
+1. cd /tmp && pwd: /tmp
+2. symlink cd: /tmp
+3. root: /
+4. python cwd in /usr: /usr
+5. bash $PWD vs shim pwd in /var: /var
+/var
+6. /proc/self/cwd via readlink: /etc
+7. ls -ld /proc/self/cwd: /etc -> /proc/self/cwd
+8. realpath .: /etc/ssl
+9. deleted cwd pwd: /bin/pwd: failed to stat '.': No such file or directory
+10. deleted cwd /proc/self/cwd: /tmp/delme2 (deleted)
+11. deep path: 126
+12. find from subdir: .
+13. cd via ..: /etc
+14. env -i cwd: /tmp
+/tmp
+15. sdcard exists: /storage/emulated/0

@@ -1,0 +1,27 @@
+# Husk 0.0.57 vs 0.0.56 exec A/B (rmx3357 / r2404, /usr/bin/true, n=50/round, 6 rounds)
+# raw = rootfs 自带 ld.so（无 husk shim）; old56 = /data/local/tmp/libld-0.0.56.so; new57 = /data/local/tmp/libld-0.0.57.so
+# 命令: adb shell 'sh /data/local/tmp/bench57/ab57.sh' ×2（每次 3 轮）
+#round 1
+raw total_ms=71 per_us=1431
+old56 total_ms=219 per_us=4397
+new57 total_ms=136 per_us=2732
+#round 2
+raw total_ms=104 per_us=2093
+old56 total_ms=209 per_us=4186
+new57 total_ms=158 per_us=3175
+#round 3
+raw total_ms=107 per_us=2149
+old56 total_ms=227 per_us=4541
+new57 total_ms=139 per_us=2791
+#round 1
+raw total_ms=104 per_us=2086
+old56 total_ms=215 per_us=4317
+new57 total_ms=121 per_us=2433
+#round 2
+raw total_ms=95 per_us=1901
+old56 total_ms=190 per_us=3804
+new57 total_ms=181 per_us=3633
+#round 3
+raw total_ms=95 per_us=1910
+old56 total_ms=253 per_us=5067
+new57 total_ms=209 per_us=4197

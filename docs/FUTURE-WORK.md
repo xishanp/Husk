@@ -240,3 +240,44 @@ warmup 2,000 + 5 轮取最小、每轮 20,000 次）**：
 20 次 fork + `close_range` + exec）；`identity-init-race` 100 个新鲜进程 fails=0；`rootfd-close-range`
 0 失败；Python 冷启动 ×3 无 139；长路径（251 B）3,000 次 open+stat 后 fd 数 41→41 无泄漏。
 **未验证**：App 内真实桌面 / WPS / bun（需替换 App 内 loader 资产后装机验收）、其他 SoC/内核。
+
+---
+
+## 7. exec 热路径与加载器启动（已实现并随 0.0.57 发布；loader 级真机验证）
+
+> 状态：**已实现**（2026-12-31，RMX3357 / MT6893 / Android 13，Ubuntu 24.04 测试 rootfs `r2404`）。
+> 产物：`runtime/target/loader/ubuntu-24.04/libld.so`（1,529,344 B，SHA-256 `f39c4e848783099f47613871fdfa373414558727157e42638e24bb4ce0bfc76b`）。
+> 只替换 loader 资产，不重打 rootfs；已进入 Husk 0.0.57 发行包。
+> 来源：0.0.56 之后 fork+exec 循环里 Husk 的每次 exec 固定开销比 proot 高（旧数字 0.7–0.8×，
+> 见 `docs/BENCHMARKS.md` 的口径说明），拆开后落在「重复探测目标 ELF / 符号查找 / GOT 改写 /
+> 读 /proc」四处。
+
+### 落地结果（2026-12-31）
+
+实现位于 `runtime/crates/path-shim/src/{boot,lib,execpolicy,gpuenv}.rs`：
+
+- **目标 ELF 只打开、探测一次**：`execpolicy` 新增一次 `pread` 批量取程序头 + `.dynamic` /
+  `.dynstr` 的探测结果，`static_elf` / 动态解释器 / `bun_elf` / Chromium 结构特征 / 正式 `open`
+  共用（旧实现各走一遍 rootfd 路径解析并重复打开）。Bun 只在 `.dynstr` 找 `BUN_1.`；
+  `main_is_bun` 直接扫已映射的 `.dynstr`；失败全部 fail-open。
+- **固定内部文件单次内核受限打开**：`open_guest_rooted()` 用 `openat2(RESOLVE_IN_ROOT)` 打开
+  `/etc/husk/gpu-env`、`/run/husk/mounts`（ENOSYS / EINVAL / EPERM 回落旧遍历）；
+  `mnt_stamp_stat_fd()` 对已开 fd 做 `statx(AT_EMPTY_PATH)`。
+- **`nr_boot` 启动开销**：每个对象一次 `PT_DYNAMIC` 扫描（旧实现每个 tag 扫一遍，最多 8 遍）；
+  互置符号名表（约 225 个名字）开放定址哈希 + 预计算 FNV；relocation 去逐条 `map.contains`；
+  GOT 页 `mprotect` 按页缓存（旧实现每槽一次，每次 exec 约 80–100 次 syscall）；
+  `INTERP_HASH_SIZE` 8192→2048；进程名优先取 auxv `AT_EXECFN`；初始环境指针表在 boot 时抄一份。
+- **`getcwd(2)` 取代 `readlink(/proc/self/cwd)`**：`host_cwd_into()` 先试 `getcwd`，失败回退。
+
+### 同机 A/B（RMX3357，`r2404`，`/usr/bin/true` × 50 × 6 轮取中位数）
+
+| 运行方式 | 每次 exec |
+|---|---:|
+| 原生 `ld.so`（基线） | 2.00 ms |
+| Husk 0.0.56 loader | 4.36 ms |
+| Husk 0.0.57 loader | **2.98 ms**（−1.37 ms，−31%） |
+
+路径层单次成本与 0.0.56 持平（未退化）：`stat` 2.56 µs、`lstat` 2.46 µs、`open`+`close` 3.79 µs、
+`stat` 不存在 8.48 µs、`getpid` 0.20 µs。回归：`01-no-guard` 31/31、`04-path-reliability` 14/14
+（2 SKIP，探针未装）、`03-containment` 0 逃逸、`25-self-exe-exec` 4/4，cwd 15 项与 0.0.56 一致。
+原始输出：`docs/design/evidence/bench-20261231-v57-exec-ab.log`、`bench-20261231-v57-regression.log`。
