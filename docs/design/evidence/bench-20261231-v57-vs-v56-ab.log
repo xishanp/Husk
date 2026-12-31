@@ -1,0 +1,20 @@
+# Husk 0.0.56 vs 0.0.57 同时刻同机 A/B（RMX3357 / r2404，2026-12-31 18:45–18:50，3 轮轮转）
+# 命令: TEST_LD=/data/local/tmp/libld-0.0.56.so|libld-0.0.57.so /data/local/tmp/bench56/runany.sh husknew '...'
+# 上半：loader 级 python3 /tmp/bench-path.py；下半：sh /tmp/measure.sh（与轮转基准同一份脚本）
+# 设备状态：电量 28%、未充电、load ≈ 24（后台桌面在跑）
+=== loader 级微基准 bench-path.py（同机同时刻轮转 3 轮）===
+rep1 husk56: loader_bench stat_abs=4.41us stat_rel=4.50us lstat_abs=4.34us stat_missing=14.01us open_close=6.34us stat_dir=4.24us getpid=0.35us
+rep1 husk57: loader_bench stat_abs=4.25us stat_rel=4.41us lstat_abs=4.19us stat_missing=13.66us open_close=6.19us stat_dir=4.14us getpid=0.36us
+rep2 husk56: loader_bench stat_abs=4.44us stat_rel=4.57us lstat_abs=4.46us stat_missing=14.11us open_close=6.19us stat_dir=4.26us getpid=0.36us
+rep2 husk57: loader_bench stat_abs=4.53us stat_rel=4.69us lstat_abs=4.40us stat_missing=14.32us open_close=6.36us stat_dir=4.31us getpid=0.35us
+rep3 husk56: loader_bench stat_abs=4.44us stat_rel=4.55us lstat_abs=4.34us stat_missing=13.78us open_close=6.28us stat_dir=4.24us getpid=0.35us
+rep3 husk57: loader_bench stat_abs=4.56us stat_rel=4.55us lstat_abs=4.40us stat_missing=13.68us open_close=6.08us stat_dir=4.26us getpid=0.35us
+=== 端到端 measure.sh（同机同时刻轮转 3 轮）===
+rep1 husk56: stat_20k=156 open_close_20k=705 find_usr=1215 tar_doc=968 grep_include=1410 fork_exec_100=496 fork_50_true=353 make_j4=6631 git_clone=1406 python_json=99 small_files=161
+rep1 husk57: stat_20k=135 open_close_20k=948 find_usr=325 tar_doc=244 grep_include=213 fork_exec_100=202 fork_50_true=148 make_j4=4550 git_clone=491 python_json=73 small_files=144
+rep2 husk56: stat_20k=155 open_close_20k=935 find_usr=366 tar_doc=247 grep_include=222 fork_exec_100=557 fork_50_true=355 make_j4=6691 git_clone=643 python_json=97 small_files=160
+rep2 husk57: stat_20k=138 open_close_20k=727 find_usr=349 tar_doc=253 grep_include=204 fork_exec_100=201 fork_50_true=150 make_j4=4585 git_clone=527 python_json=72 small_files=143
+rep3 husk56: stat_20k=160 open_close_20k=874 find_usr=363 tar_doc=275 grep_include=226 fork_exec_100=587 fork_50_true=358 make_j4=6640 git_clone=594 python_json=93 small_files=158
+rep3 husk57: stat_20k=131 open_close_20k=930 find_usr=345 tar_doc=235 grep_include=214 fork_exec_100=186 fork_50_true=154 make_j4=4491 git_clone=538 python_json=77 small_files=145
+# 同刻抽查 proot（/data/local/tmp/proot/proot，sha256 03ec7569…，10:32 安装后未变）
+# rep1 proot stat_20k(python 循环，不含启动)=2827ms  rep2=2573ms；husk57 同刻 87/90ms
