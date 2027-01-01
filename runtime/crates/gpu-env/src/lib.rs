@@ -157,24 +157,42 @@ fn add_missing_defaults(existing: &str, required: &[&str]) -> String {
 pub struct ChipPatch {
     /// 归一化后的型号子串（小写、只剩字母数字、去掉 `tm`，如 `adreno825`）
     pub model: &'static str,
+    /// 最低 Android SDK（API level，0 = 不限制）；由 App 写入 `etc/husk/android-sdk`
+    pub min_sdk: u32,
     /// 追加到 `etc/husk/gpu-env` 的行；`!K=V` = 覆盖既有值，`K=V` = 缺失才补
     pub env: &'static [&'static str],
     /// 为什么、以及对应缺陷编号
     pub why: &'static str,
 }
 
-pub const CHIP_PATCHES: &[ChipPatch] = &[ChipPatch {
-    model: "adreno825",
-    // H67：825 的 gmem/sysmem 参数上游与 mesa-tu8 都没在实机上验过，
-    // 横屏 2362x1080 下最左 ~65px 会出现整屏高的半透明脏柱 + 圆角黑块，
-    // 把 dock 整列挡住；关掉 GMEM 平铺（sysmem）后症状完全消失。
-    // 代价是失去 GMEM 加速，所以**只能对 825 生效**。
-    env: &["!TU_DEBUG=sysmem"],
-    why: "H67 825 GMEM 参数未验证：横屏整列脏块挡住 dock（evidence 376）",
-}];
+pub const CHIP_PATCHES: &[ChipPatch] = &[
+    ChipPatch {
+        model: "adreno825",
+        min_sdk: 0,
+        // H67：825 的 gmem/sysmem 参数上游与 mesa-tu8 都没在实机上验过，
+        // 横屏 2362x1080 下最左 ~65px 会出现整屏高的半透明脏柱 + 圆角黑块，
+        // 把 dock 整列挡住；关掉 GMEM 平铺（sysmem）后症状完全消失。
+        // 代价是失去 GMEM 加速，所以**只能对 825 生效**。
+        env: &["!TU_DEBUG=sysmem"],
+        why: "H67 825 GMEM 参数未验证：横屏整列脏块挡住 dock（evidence 376）",
+    },
+    ChipPatch {
+        model: "adreno740",
+        min_sdk: 35,
+        // 骁龙 8 Gen 2（Adreno 740）：Android 15+ 的新固件系统驱动设置了
+        // TPL1_DBG_ECO_CNTL1.TP_UBWC_FLAG_HINT，而 Turnip 对 a740 默认关闭该 hint
+        // （Mesa 为对齐旧 v6xx 系统驱动）。两边不一致时，系统小窗/状态栏等由
+        // Android 合成器参与 GPU 合成的场景会闪屏。开启后与系统驱动对齐。
+        env: &["!FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"],
+        why: "Adreno 740（8 Gen 2）+ Android 15+：TP_UBWC_FLAG_HINT 与系统驱动不一致会导致系统小窗/状态栏闪屏",
+    },
+];
 
 /// App 在初始化时写入的 GPU 型号（Android 侧读 `kgsl-3d0/gpu_model`，guest 内看不到 /sys）
 const GPU_MODEL_FILE: &str = "etc/husk/gpu-model";
+
+/// App 在初始化时写入的 Android API level（`Build.VERSION.SDK_INT`），guest 里读不到 Build。
+const ANDROID_SDK_FILE: &str = "etc/husk/android-sdk";
 
 /// 读 `etc/husk/gpu-model`；缺文件或空行返回 `None`。
 pub fn read_gpu_model(rootfs: &Path) -> Option<String> {
@@ -182,6 +200,13 @@ pub fn read_gpu_model(rootfs: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// 读 `etc/husk/android-sdk`；缺文件或非法数字返回 `None`。
+pub fn read_android_sdk(rootfs: &Path) -> Option<u32> {
+    std::fs::read_to_string(rootfs.join(ANDROID_SDK_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
 }
 
 /// 型号归一化：`Adreno825` / `Adreno (TM) 825` / `adreno-825` 都归到 `adreno825`。
@@ -195,10 +220,13 @@ pub fn normalize_gpu_model(model: &str) -> String {
     out
 }
 
-/// 命中该型号的补丁；没有型号或没命中返回 `None`。
-pub fn chip_patch(model: &str) -> Option<&'static ChipPatch> {
+/// 命中该型号且满足最低 Android SDK 的补丁；没有型号、没命中或 SDK 不满足返回 `None`。
+pub fn chip_patch(model: &str, android_sdk: Option<u32>) -> Option<&'static ChipPatch> {
     let normalized = normalize_gpu_model(model);
-    CHIP_PATCHES.iter().find(|p| normalized.contains(p.model))
+    CHIP_PATCHES.iter().find(|p| {
+        normalized.contains(p.model)
+            && (p.min_sdk == 0 || android_sdk.is_some_and(|sdk| sdk >= p.min_sdk))
+    })
 }
 
 /// 交给 `execve` 的环境行（去掉 `!` / `-` 前缀，那两个前缀只对 guest 环境文件有意义）。
@@ -305,9 +333,10 @@ pub fn build(
     software: bool,
 ) -> Vec<String> {
     let mut env = Vec::new();
-    // 每芯片补丁：只有 `etc/husk/gpu-model` 命中某个 `ChipPatch` 才生效。
+    // 每芯片补丁：只有 `etc/husk/gpu-model` 命中某个 `ChipPatch` 才生效；
+    // Android 15+ 条件由 App 写入的 `etc/husk/android-sdk` 判定。
     let chip: &[&str] = read_gpu_model(rootfs)
-        .and_then(|m| chip_patch(&m))
+        .and_then(|m| chip_patch(&m, read_android_sdk(rootfs)))
         .map(|p| p.env)
         .unwrap_or(&[]);
     if software {
@@ -576,17 +605,31 @@ mod tests {
         for raw in ["Adreno825", "Adreno (TM) 825", "adreno-825", "ADRENO825"] {
             assert_eq!(normalize_gpu_model(raw), "adreno825", "raw={raw}");
         }
+        for raw in ["Adreno740", "Adreno (TM) 740", "adreno-740", "ADRENO740"] {
+            assert_eq!(normalize_gpu_model(raw), "adreno740", "raw={raw}");
+        }
     }
 
     #[test]
-    fn only_a825_matches_a_chip_patch() {
-        assert!(chip_patch("Adreno825").is_some());
-        assert!(chip_patch("Adreno (TM) 825").is_some());
+    fn chip_patches_match_only_the_affected_models() {
+        assert!(chip_patch("Adreno825", None).is_some());
+        assert!(chip_patch("Adreno (TM) 825", Some(34)).is_some());
         // 830 是 lfdevs 正式支持的型号，绝不能吃 825 的 sysmem 补丁
-        assert!(chip_patch("Adreno (TM) 830").is_none());
-        assert!(chip_patch("Adreno 740").is_none());
-        assert!(chip_patch("Mali-G715").is_none());
-        assert!(chip_patch("").is_none());
+        assert!(chip_patch("Adreno (TM) 830", Some(36)).is_none());
+        // Adreno 740（骁龙 8 Gen 2）只在 Android 15+ 命中
+        assert!(chip_patch("Adreno 740", None).is_none());
+        assert!(chip_patch("Adreno (TM) 740", Some(34)).is_none());
+        let a740 = chip_patch("Adreno (TM) 740", Some(35)).expect("a740 on Android 15");
+        assert_eq!(a740.model, "adreno740");
+        assert!(a740
+            .env
+            .iter()
+            .any(|line| line.contains("enable_tp_ubwc_flag_hint=1")));
+        // 其他 Adreno 7xx / Mali 不吃 740 的补丁
+        assert!(chip_patch("Adreno (TM) 750", Some(36)).is_none());
+        assert!(chip_patch("Adreno 730", Some(36)).is_none());
+        assert!(chip_patch("Mali-G715", Some(36)).is_none());
+        assert!(chip_patch("", Some(36)).is_none());
     }
 
     #[test]
@@ -608,15 +651,62 @@ mod tests {
     fn other_adreno_models_do_not_get_the_a825_patch() {
         let root = adreno_root("gpu-a830-no-chip-patch");
         write(&root.join(GPU_MODEL_FILE), b"Adreno (TM) 830\n");
+        write(&root.join(ANDROID_SDK_FILE), b"36\n");
 
         let env = build(&root, false, true, false);
         assert!(
             !env.iter().any(|v| v.starts_with("TU_DEBUG=")),
             "env={env:?}"
         );
+        assert!(
+            !env.iter().any(|v| v.starts_with("FD_DEV_FEATURES=")),
+            "env={env:?}"
+        );
 
         let guest = std::fs::read_to_string(root.join("etc/husk/gpu-env")).unwrap();
         assert!(!guest.contains("TU_DEBUG"), "guest={guest}");
+        assert!(!guest.contains("FD_DEV_FEATURES"), "guest={guest}");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a740_android15_build_persists_chip_patch_into_guest_env() {
+        let root = adreno_root("gpu-a740-sdk35");
+        write(&root.join(GPU_MODEL_FILE), b"Adreno740\n");
+        write(&root.join(ANDROID_SDK_FILE), b"35\n");
+
+        let env = build(&root, false, true, false);
+        // exec 形态不带 `!` 前缀
+        assert!(
+            env.iter()
+                .any(|v| v == "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
+            "env={env:?}"
+        );
+
+        let guest = std::fs::read_to_string(root.join("etc/husk/gpu-env")).unwrap();
+        assert!(
+            guest.contains("!FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
+            "guest={guest}"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a740_android14_does_not_get_the_patch() {
+        let root = adreno_root("gpu-a740-sdk34");
+        write(&root.join(GPU_MODEL_FILE), b"Adreno740\n");
+        write(&root.join(ANDROID_SDK_FILE), b"34\n");
+
+        let env = build(&root, false, true, false);
+        assert!(
+            !env.iter().any(|v| v.starts_with("FD_DEV_FEATURES=")),
+            "env={env:?}"
+        );
+
+        let guest = std::fs::read_to_string(root.join("etc/husk/gpu-env")).unwrap();
+        assert!(!guest.contains("FD_DEV_FEATURES"), "guest={guest}");
 
         std::fs::remove_dir_all(&root).unwrap();
     }

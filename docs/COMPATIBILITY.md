@@ -48,6 +48,7 @@ Gate A `PASS=38 FAIL=0 SKIP=0`、A-hw `PASS=15 FAIL=0`（授权侧 debug 变体�
 | 桌面上屏（WD，高通） | 可用：GNOME 46 + mutter 以 WD 后端在 Adreno 825 上跑 2362×1080 桌面，零回读上屏；真机验收动效流畅、应用秒开 | 376 + HuskWD evidence 376 |
 | 桌面上屏（WD，天玑） | 可用：同一套后端在 Mali-G77 上跑 2400×1080 桌面，首帧上屏、Xwayland 与输入/剪贴板正常、连续 30 分钟 60.69 fps | HuskWD evidence 378–380 |
 | Adreno 825 GMEM 补丁 | 已启用：`CHIP_PATCHES` 只对 `adreno825` 加 `TU_DEBUG=sysmem` | 376、`docs/design/gpu-chip-patches.md` |
+| Adreno 740（骁龙 8 Gen 2）Android 15+ TP_UBWC hint 补丁 | 已启用：`CHIP_PATCHES` 对 `adreno740` 且 `android-sdk >= 35` 加 `FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1` | `docs/design/gpu-chip-patches.md` |
 | 高通 GL 吞吐 | glxgears 328×366、vblank off：607 / 997 / 940 FPS | 371 |
 | 高通壁纸/GL 客户端画面正确性 | 壁纸块状错色消失；GNOME 不再退出 139 | 371 |
 | 高通桌面窗口内容上屏（X11 过渡路径） | **不可用**：宿主 X server 取不到 DRM 渲染节点，`DRI3 error: Could not get DRI3 device`；正式 WD 路径已通过（见上一行），X11 仅保留为历史/过渡边界 | 371 §4、376 |

@@ -210,7 +210,7 @@ evidence 为准。
 | 用户与组管理 | 可用 | `husk-usermgr` / `husk-su` 替代不可用的发行版工具 |
 | 会话级服务监督 | 已实现 | `husk-init` 静态监督器：依赖排序、`always` / `on-failure` / `once`、就绪与健康探针、重启配额与退避、日志轮转、停机超时、单实例锁与原子状态快照 |
 | 中文 locale | 可用 | 默认 `zh_CN.UTF-8`，显式英文设置不会被覆盖 |
-| GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；天玑 universal 新驱动默认，只有 kbase 权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`） |
+| GPU 默认值 | 可用 | loader 从 `/etc/husk/gpu-env` 注入 ICD、Zink 和 GLES 配置；天玑 universal 新驱动默认，只有 kbase 权威 `arch <= 9` 才走旧驱动；按芯片补丁走 `CHIP_PATCHES`（H67：Adreno 825 → `TU_DEBUG=sysmem`；Adreno 740 + Android 15+ → `FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1`） |
 | 桌面会话 | 两芯片可用 | GNOME 46 + mutter 以 WD 后端跑在两条参考机上，合成器在 guest、输出直送 Surface 的 dmabuf。高通 Adreno 825（2362×1080）：动效在 GPU 上、应用秒开；天玑 Mali-G77（2400×1080）：首帧上屏、Xwayland 与鼠标点击、剪贴板、连续 30 分钟 60.69 fps（HuskWD evidence 378–380） |
 | 桌面呈现上屏 | 两芯片可用 | WD 链路零回读；权威 `arch >= 10` 的 Mali 使用宿主线性 AHB 环并保留设置页分辨率/帧率；旧 v9、高通与远程编码器保持原路径；X11 过渡路径仍受宿主 DRI3 限制（可查看[已知限制](#已知限制)） |
 | GPU 直连 | 可用 | 两条独立链，互不覆盖：高通 Adreno（KGSL）经 `/dev/kgsl-3d0` 走源码构建 Turnip + Zink；天玑 Mali（kbase）经 `/dev/mali0` 走 PanVK + Zink，universal 驱动覆盖 v6–v14，按权威 arch 分流 |
