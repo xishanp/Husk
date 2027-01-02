@@ -230,7 +230,8 @@ fn probe_all() {
     // ------------------------------------------------- video codecs -----
     let mut vdec = Row::new("video-decode");
     let mut venc = Row::new("video-encode");
-    match probe_codecs(env) {
+    let codec_summary = probe_codecs(env);
+    match &codec_summary {
         Ok(summary) => {
             let hw_dec_avc = summary
                 .decoders
@@ -274,6 +275,27 @@ fn probe_all() {
     }
     rows.push(vdec);
     rows.push(venc);
+
+    // C8: 把解码器能力（MIME + profileLevels）写成 guest 可读的文件，
+    // va-driver 据此决定报哪些 VA profile。
+    if let Ok(summary) = &codec_summary {
+        let text = render_media_codecs(summary);
+        let canonical = files.join("husk-media-codecs.txt");
+        if let Err(e) = std::fs::write(&canonical, text.as_bytes()) {
+            crate::log(&format!("caps|FAIL|write {}: {e}", canonical.display()));
+        }
+        match crate::guest_rootfs::resolve_path(&files, "run/husk/media-codecs.txt") {
+            Ok(guest) => {
+                if let Some(parent) = guest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(&guest, text.as_bytes()) {
+                    crate::log(&format!("caps|WARN|write {}: {e}", guest.display()));
+                }
+            }
+            Err(e) => crate::log(&format!("caps|WARN|media-codecs guest mirror: {e}")),
+        }
+    }
 
     // ------------------------------------------------------- audio ------
     let mut aout = Row::new("audio-out");
@@ -884,6 +906,10 @@ struct Codec {
     name: String,
     hardware: bool,
     types: Vec<String>,
+    /// 每个视频 MIME 对应的 `MediaCodecInfo.CodecProfileLevel.profile` 列表
+    /// （去重升序）。写给 guest 的 `run/husk/media-codecs.txt`，va-driver 据此
+    /// 决定报哪些 VA profile（C8：按设备能力枚举，不支持就回退软解）。
+    profiles: Vec<(String, Vec<i32>)>,
 }
 
 impl Codec {
@@ -956,6 +982,7 @@ fn probe_codecs(env: &mut JNIEnv) -> R<CodecSummary> {
             }
         };
         let mut types = Vec::new();
+        let mut profiles: Vec<(String, Vec<i32>)> = Vec::new();
         if let Ok(v) = env.call_method(&info, "getSupportedTypes", "()[Ljava/lang/String;", &[]) {
             if let Ok(arr) = v.l() {
                 if !arr.is_null() {
@@ -964,7 +991,14 @@ fn probe_codecs(env: &mut JNIEnv) -> R<CodecSummary> {
                     for i in 0..n {
                         if let Ok(el) = env.get_object_array_element(&arr, i) {
                             if !el.is_null() {
-                                types.push(jstring(env, &el));
+                                let mime = jstring(env, &el);
+                                if mime.starts_with("video/") {
+                                    let list = codec_profiles(env, &info, &mime);
+                                    if !list.is_empty() {
+                                        profiles.push((mime.clone(), list));
+                                    }
+                                }
+                                types.push(mime);
                             }
                         }
                     }
@@ -984,6 +1018,7 @@ fn probe_codecs(env: &mut JNIEnv) -> R<CodecSummary> {
             name,
             hardware,
             types,
+            profiles,
         };
         if is_encoder {
             encoders.push(codec);
@@ -992,6 +1027,93 @@ fn probe_codecs(env: &mut JNIEnv) -> R<CodecSummary> {
         }
     }
     Ok(CodecSummary { decoders, encoders })
+}
+
+/// `MediaCodecInfo.CodecCapabilities.getProfileLevels()` → 去重升序的 profile 整数列表。
+/// 单个 MIME 查不到能力（部分组件会抛）就返回空，不把整轮枚举搞挂。
+fn codec_profiles(env: &mut JNIEnv, info: &JObject, mime: &str) -> Vec<i32> {
+    let Ok(mime_obj) = env.new_string(mime) else {
+        clear(env);
+        return Vec::new();
+    };
+    let caps = match env.call_method(
+        info,
+        "getCapabilitiesForType",
+        "(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;",
+        &[JValue::Object(&mime_obj)],
+    ) {
+        Ok(v) => match v.l() {
+            Ok(obj) if !obj.is_null() => obj,
+            _ => {
+                clear(env);
+                return Vec::new();
+            }
+        },
+        Err(_) => {
+            clear(env);
+            return Vec::new();
+        }
+    };
+    let levels = match env.call_method(
+        &caps,
+        "getProfileLevels",
+        "()[Landroid/media/MediaCodecInfo$CodecProfileLevel;",
+        &[],
+    ) {
+        Ok(v) => match v.l() {
+            Ok(arr) if !arr.is_null() => arr,
+            _ => {
+                clear(env);
+                return Vec::new();
+            }
+        },
+        Err(_) => {
+            clear(env);
+            return Vec::new();
+        }
+    };
+    let levels = jobject_array(levels);
+    let n = env.get_array_length(&levels).unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..n {
+        if let Ok(pl) = env.get_object_array_element(&levels, i) {
+            if pl.is_null() {
+                continue;
+            }
+            if let Ok(v) = env.get_field(&pl, "profile", "I") {
+                if let Ok(p) = v.i() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 写给 guest 的媒体编解码能力文件（`run/husk/media-codecs.txt`）。
+/// 一行一个 (codec, mime)：
+///   `codec\t<mime>\t<decoder|encoder>\t<组件名>\thardware=<0|1>\tprofiles=<p1,p2,...>`
+fn render_media_codecs(summary: &CodecSummary) -> String {
+    let mut out = String::from("# husk-media-codecs v1\n");
+    for (kind, codecs) in [
+        ("decoder", &summary.decoders),
+        ("encoder", &summary.encoders),
+    ] {
+        for c in codecs {
+            for (mime, profiles) in &c.profiles {
+                let list: Vec<String> = profiles.iter().map(|p| p.to_string()).collect();
+                out.push_str(&format!(
+                    "codec\t{mime}\t{kind}\t{}\thardware={}\tprofiles={}\n",
+                    c.name,
+                    if c.hardware { 1 } else { 0 },
+                    list.join(",")
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn heuristic_hardware(name: &str) -> bool {

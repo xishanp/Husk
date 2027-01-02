@@ -7,6 +7,7 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 mod h264;
+mod profiles;
 #[allow(dead_code)]
 mod va_bindings;
 mod video_client;
@@ -18,20 +19,61 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const VENDOR: &[u8] = b"husk\0";
-/// What this driver can actually decode today.
+
+/// Advertised VA profiles, derived from the device's MediaCodec capabilities.
 ///
-/// `VAProfileH264Baseline` (5) is deliberately *not* listed: libva 1.20 has no
-/// name for it and `vainfo` prints "<unknown profile>", which is worse than not
-/// offering it - constrained baseline covers every stream that matters.
-/// HEVC is not listed either: the MTK decoder supports it, but this driver has
-/// no VPS/SPS/PPS synthesis yet, and advertising a profile we cannot decode is
-/// a lie the client only discovers after `vaCreateConfig`. The reference
-/// implementation to port is `tva_bridge.c` (see docs/design/prior-art-video.md).
-const PROFILE_LIST: [VAProfile; 3] = [
-    VAProfile_VAProfileH264Main,
-    VAProfile_VAProfileH264High,
-    VAProfile_VAProfileH264ConstrainedBaseline,
-];
+/// The host enumerates `MediaCodecList` decoders (MIME + profileLevels) and
+/// writes `run/husk/media-codecs.txt`; [profiles] turns that into the list of
+/// profiles this driver can actually decode on *this* device. A device with no
+/// `video/avc` decoder advertises nothing and `vaCreateConfig` fails with
+/// `VA_STATUS_ERROR_UNSUPPORTED_PROFILE`, so players fall back to software
+/// instead of being told a profile we cannot deliver. When the capability file
+/// is absent (host probe has not run yet) the historical default list is kept.
+static PROFILE_LIST: OnceLock<Vec<VAProfile>> = OnceLock::new();
+
+fn profile_list() -> &'static [VAProfile] {
+    PROFILE_LIST.get_or_init(load_profiles).as_slice()
+}
+
+fn load_profiles() -> Vec<VAProfile> {
+    let path = std::env::var_os("HUSK_VA_MEDIA_CODECS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/run/husk/media-codecs.txt"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => {
+            if std::env::var_os("HUSK_VA_TRACE").is_some() {
+                eprintln!(
+                    "HUSK_VA_PROFILES source=default reason=no-capability-file path={}",
+                    path.display()
+                );
+            }
+            return profiles::DEFAULT_PROFILES.to_vec();
+        }
+    };
+    match profiles::profiles_from_capabilities(&text) {
+        Some(list) => {
+            if std::env::var_os("HUSK_VA_TRACE").is_some() {
+                eprintln!(
+                    "HUSK_VA_PROFILES source=capabilities path={} count={} list={:?}",
+                    path.display(),
+                    list.len(),
+                    list
+                );
+            }
+            list
+        }
+        None => {
+            if std::env::var_os("HUSK_VA_TRACE").is_some() {
+                eprintln!(
+                    "HUSK_VA_PROFILES source=default reason=unrecognised-file path={}",
+                    path.display()
+                );
+            }
+            profiles::DEFAULT_PROFILES.to_vec()
+        }
+    }
+}
 const NV12_FORMAT: VAImageFormat = VAImageFormat {
     fourcc: VA_FOURCC_NV12,
     byte_order: VA_LSB_FIRST,
@@ -199,9 +241,10 @@ unsafe extern "C" fn query_profiles(
     if count.is_null() {
         return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
     }
-    *count = PROFILE_LIST.len() as i32;
+    let list = profile_list();
+    *count = list.len() as i32;
     if !profiles.is_null() {
-        for (i, p) in PROFILE_LIST.iter().enumerate() {
+        for (i, p) in list.iter().enumerate() {
             *profiles.add(i) = *p;
         }
     }
@@ -217,7 +260,7 @@ unsafe extern "C" fn query_entrypoints(
     if count.is_null() {
         return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
     }
-    if !PROFILE_LIST.contains(&profile) {
+    if !profile_list().contains(&profile) {
         *count = 0;
         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE as VAStatus;
     }
@@ -279,8 +322,11 @@ unsafe extern "C" fn create_config(
     _count: i32,
     config: *mut VAConfigID,
 ) -> VAStatus {
-    if config.is_null() || !PROFILE_LIST.contains(&_profile) {
+    if config.is_null() {
         return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+    }
+    if !profile_list().contains(&_profile) {
+        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE as VAStatus;
     }
     if _entrypoint != VAEntrypoint_VAEntrypointVLD {
         return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT as VAStatus;
@@ -1531,7 +1577,7 @@ pub unsafe extern "C" fn __vaDriverInit_1_0(ctx: VADriverContextP) -> VAStatus {
     }
     (*ctx).version_major = 1;
     (*ctx).version_minor = 20;
-    (*ctx).max_profiles = PROFILE_LIST.len() as i32;
+    (*ctx).max_profiles = profile_list().len() as i32;
     (*ctx).max_entrypoints = 1;
     (*ctx).max_attributes = 8;
     (*ctx).max_image_formats = 1;
@@ -1653,7 +1699,7 @@ pub fn self_test() -> i32 {
         println!("INIT_FAIL status={rc}");
         return 1;
     }
-    let mut profiles = [0; PROFILE_LIST.len()];
+    let mut profiles = vec![0; profile_list().len()];
     let mut count = profiles.len() as i32;
     let rc = unsafe {
         (vtable.vaQueryConfigProfiles.unwrap())(&mut ctx, profiles.as_mut_ptr(), &mut count)

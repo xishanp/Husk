@@ -519,10 +519,10 @@ _va_install() {
 }
 _va_install "$HERE/guest/dri/husk_drv_video.so" \
     "$DEST/usr/lib/aarch64-linux-gnu/dri/husk_drv_video.so" 755 \
-    c8e9a7348f049381d6205e5a17aeda30630e4a0a2bc6e9c18958e11d2fd16567
+    5f4b0b673d1d328d981a786928963a0a5387a835ca71ff02fa76827ea4d1d82e
 _va_install "$HERE/guest/libva_node_shim.so" \
     "$DEST/usr/lib/aarch64-linux-gnu/libva_node_shim.so" 755 \
-    b0e2df3319034dbaa82727dd7794521c8a48c54156890a20ab806fc7ddfe57e0
+    356941936418239a8b41bc5d54ef8b6b44e8f01cc14967aa0032abab83dc16f0
 _va_install "$HERE/guest/gstreamer-1.0/libgstvaapi.so" \
     "$DEST/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstvaapi.so" 644 \
     1a62d20f205cbf02b6c5499639a0f22f9b04f42c0ea34b47607663df006cdbcb

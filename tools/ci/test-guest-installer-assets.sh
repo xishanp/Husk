@@ -14,7 +14,7 @@ sha256_file() {
 }
 
 actual=$(sha256_file vendor/va/husk_drv_video.so)
-expected=c8e9a7348f049381d6205e5a17aeda30630e4a0a2bc6e9c18958e11d2fd16567
+expected=5f4b0b673d1d328d981a786928963a0a5387a835ca71ff02fa76827ea4d1d82e
 [ "$actual" = "$expected" ] || {
     echo "guest installer assets: husk_drv_video.so is $actual, expected $expected" >&2
     exit 1

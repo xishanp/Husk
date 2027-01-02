@@ -206,7 +206,7 @@ fn main() {
         send_line(
             &mut stream,
             &format!(
-                "OPEN mime=video/avc width={width} height={height} codec=c2.mtk.avc.decoder csd0={} csd1={}",
+                "OPEN mime=video/avc width={width} height={height} codec=auto csd0={} csd1={}",
                 hex_encode(&csd0),
                 hex_encode(&csd1)
             ),

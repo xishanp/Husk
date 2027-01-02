@@ -7,6 +7,27 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.64] - 2027-01-02
+
+这一版把 VA-API 硬解的能力上报从写死改成按设备真实解码能力枚举，避免向应用谎报设备不支持的
+H.264 profile。loader 与 0.0.63 相同（sha256 `9cff32bd33d690155753b9324e9f67e4c90bc108993ece5a5538c4dd48c74142`，1,529,344 B）；
+`husk_drv_video.so` sha256 `5f4b0b673d1d328d981a786928963a0a5387a835ca71ff02fa76827ea4d1d82e`（619,168 B），
+`libva_node_shim.so` sha256 `356941936418239a8b41bc5d54ef8b6b44e8f01cc14967aa0032abab83dc16f0`（436,488 B），
+`husk-bridges` sha256 `e7cf5c840739f5569a03b130575c4150e3f0bb3870c371fab7d4cfd4a967ced9`（679,336 B）。
+
+### 新增
+
+- **VA-API profile 按设备能力枚举**：`va-driver` 新增 `profiles.rs`，从 `/run/husk/media-codecs.txt`
+  （`HUSK_VA_MEDIA_CODECS` 可覆盖路径）解析设备声明的 `video/avc` 解码器 profile；只上报
+  「设备声明支持且本驱动能解」的 H.264 profile（Constrained Baseline / Main / High），
+  设备没有 `video/avc` 解码器时报空列表，`vaCreateConfig` 返回 `VA_STATUS_ERROR_UNSUPPORTED_PROFILE`
+  让应用回退软解；能力文件缺失或无法识别时才退回旧的默认列表。
+- **解码器按 MIME 自动选择**：`video_client` 与 `video-bridge` 里写死的 `codec=c2.mtk.avc.decoder`
+  改为 `codec=auto`，由宿主按 MIME 选解码器，不再绑定联发科组件名。
+- **宿主上报解码能力**：`app-rs` 的 `caps.rs` 通过 `MediaCodecList` 的
+  `getCapabilitiesForType` / `getProfileLevels` 枚举每个解码器的 profile，写入
+  `files/husk-media-codecs.txt` 并镜像到 guest 的 `run/husk/media-codecs.txt`。
+
 ## [0.0.63] - 2027-01-02
 
 这一版补齐容器内的网络状态视图与切换网络后的刷新链路，并给 Chromium/Electron 增加可选的
@@ -2773,3 +2794,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
 [0.0.63]: https://github.com/xishanp/Husk/releases/tag/v0.0.63
+[0.0.64]: https://github.com/xishanp/Husk/releases/tag/v0.0.64

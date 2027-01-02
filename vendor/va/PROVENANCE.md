@@ -8,8 +8,8 @@
 
 | 文件 | 来源 | SHA-256 |
 |---|---|---|
-| `husk_drv_video.so` | 本仓库 `runtime/crates/va-driver`（`cargo build --release -p husk-va-driver`，产物 `libhusk_va_driver.so` 按 libva 命名规则改名） | `c8e9a7348f049381d6205e5a17aeda30630e4a0a2bc6e9c18958e11d2fd16567` |
-| `libva_node_shim.so` | 本仓库 `runtime/crates/va-node-shim` | `b0e2df3319034dbaa82727dd7794521c8a48c54156890a20ab806fc7ddfe57e0` |
+| `husk_drv_video.so` | 本仓库 `runtime/crates/va-driver`（`cargo build --release -p husk-va-driver`，产物 `libhusk_va_driver.so` 按 libva 命名规则改名） | `5f4b0b673d1d328d981a786928963a0a5387a835ca71ff02fa76827ea4d1d82e` |
+| `libva_node_shim.so` | 本仓库 `runtime/crates/va-node-shim` | `356941936418239a8b41bc5d54ef8b6b44e8f01cc14967aa0032abab83dc16f0` |
 | `libgstvaapi.so` | Ubuntu 24.04 `gstreamer1.0-vaapi` 的插件（该包不在离线清单里，故随包发） | `1a62d20f205cbf02b6c5499639a0f22f9b04f42c0ea34b47607663df006cdbcb` |
 | `vainfo` | Ubuntu 24.04 `vainfo`（同上，不在离线清单里） | `db14307a3723b8b1a86e173a649688cddd9ffc0035f241da1d9878b6198103b3` |
 
