@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2027-01-02（CST）· 对应 `0.0.62`（loader 在 exec 时解析 `DT_RUNPATH` / `DT_RPATH` 及 `DT_NEEDED` 闭包，不再依赖 `/etc/ld.so.husk-path` 索引；真机 RMX3357 无索引下 gnome-software 启动通过）
+最后核验：2027-01-02（CST）· 对应 `0.0.63`（假 netlink 输出 IPv4+IPv6 地址/路由与 `/proc/net/if_inet6`、`/proc/net/ipv6_route`；poll/ppoll 检测 network.conf 变化并推送默认路由变化，GLib `GNetworkMonitorNetlink` 切网后自动刷新；`LINUXHUB_CHROMIUM_GPU=1` 可关闭 `--disable-gpu` 注入，默认不变；0.0.62 的 loader RUNPATH/RPATH 解析继续保留）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页

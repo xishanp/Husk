@@ -5814,16 +5814,80 @@ unsafe fn vt_hex8(at: &mut usize, v: u32) {
     vt_put(at, &out);
 }
 
-/// /proc/net/route: the connected routes of every interface that has one.
-/// Static routes and a default gateway are not visible in this domain, so they
-/// are absent rather than invented.
+/// Lower-case hex helpers for /proc/net/if_inet6 and /proc/net/ipv6_route.
+unsafe fn vt_hex_byte_lower(at: &mut usize, v: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let out = [HEX[(v >> 4) as usize], HEX[(v & 15) as usize]];
+    vt_put(at, &out);
+}
+
+unsafe fn vt_hex_u32_lower(at: &mut usize, v: u32) {
+    vt_hex_byte_lower(at, (v >> 24) as u8);
+    vt_hex_byte_lower(at, (v >> 16) as u8);
+    vt_hex_byte_lower(at, (v >> 8) as u8);
+    vt_hex_byte_lower(at, v as u8);
+}
+
+unsafe fn vt_hex_bytes(at: &mut usize, bytes: &[u8]) {
+    for &b in bytes {
+        vt_hex_byte_lower(at, b);
+    }
+}
+
+/// /proc/net/route: IPv4 routes, taken from the live Android snapshot when it is
+/// available. Older containers fall back to the ioctl-only connected view.
 unsafe fn synth_net_route(at: &mut usize) -> bool {
     vt_put(
         at,
         b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n",
     );
+    let conf = load_netconf();
     let mut ifs = [IfEnt::empty(); 8];
     let n = nl_interfaces(&mut ifs);
+    if conf.ok && conf.nroute > 0 {
+        for ri in 0..conf.nroute {
+            let r = &conf.routes[ri];
+            if r.family != 4 {
+                continue;
+            }
+            let mut name = [0u8; 16];
+            let mut nlen = 0usize;
+            for ii in 0..conf.nif {
+                if conf.ifs[ii].index == r.ifindex {
+                    name = conf.ifs[ii].name;
+                    nlen = conf.ifs[ii].name_len;
+                    break;
+                }
+            }
+            if nlen == 0 {
+                continue;
+            }
+            let dst = u32::from_be_bytes([r.dst[0], r.dst[1], r.dst[2], r.dst[3]]);
+            let mask = if r.prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - r.prefix as u32)
+            };
+            let net = dst & mask;
+            let gw = if r.has_gw {
+                u32::from_be_bytes([r.gw[0], r.gw[1], r.gw[2], r.gw[3]])
+            } else {
+                0
+            };
+            vt_put(at, &name[..nlen]);
+            vt_put(at, b"\t");
+            vt_hex8(at, net.swap_bytes());
+            vt_put(at, b"\t");
+            vt_hex8(at, gw.swap_bytes());
+            vt_put(at, if r.has_gw { b"\t0003\t" } else { b"\t0001\t" });
+            vt_put(at, b"0\t0\t");
+            vt_num(at, r.metric as u64);
+            vt_put(at, b"\t");
+            vt_hex8(at, mask.swap_bytes());
+            vt_put(at, b"\t0\t0\t0\n");
+        }
+        return true;
+    }
     for e in ifs.iter().take(n) {
         if !e.have_ip {
             continue;
@@ -5836,6 +5900,101 @@ unsafe fn synth_net_route(at: &mut usize) -> bool {
         vt_put(at, b"\t00000000\t0001\t0\t0\t0\t");
         vt_hex8(at, e.mask.swap_bytes());
         vt_put(at, b"\t0\t0\t0\n");
+    }
+    true
+}
+
+/// /proc/net/if_inet6: loopback ::1 plus every IPv6 address in the snapshot.
+unsafe fn synth_net_if_inet6(at: &mut usize) -> bool {
+    let conf = load_netconf();
+    let mut ifs = [IfEnt::empty(); 8];
+    let n = nl_interfaces(&mut ifs);
+    let mut lo_index = 1i32;
+    for i in 0..n {
+        if ifs[i].flags & IFF_LOOPBACK != 0 {
+            lo_index = ifs[i].index;
+            break;
+        }
+    }
+    vt_put(at, b"00000000000000000000000000000001 ");
+    vt_hex_byte_lower(at, lo_index as u8);
+    vt_put(at, b" 80 10 80 ");
+    vt_put(at, b"lo\n");
+    for ai in 0..conf.naddr {
+        let a = &conf.addrs[ai];
+        if a.family != 6 {
+            continue;
+        }
+        vt_hex_bytes(at, &a.addr);
+        vt_put(at, b" ");
+        vt_hex_byte_lower(at, a.ifindex as u8);
+        vt_put(at, b" ");
+        vt_hex_byte_lower(at, a.prefix);
+        vt_put(at, b" ");
+        let (is_lo, is_ll) = (a.addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            a.addr[0] == 0xfe && (a.addr[1] & 0xc0) == 0x80);
+        let scope: u8 = if is_lo { 0x10 } else if is_ll { 0x20 } else { 0x00 };
+        vt_hex_byte_lower(at, scope);
+        vt_put(at, b" 80 ");
+        vt_put(at, &a.ifname[..a.ifname_len]);
+        vt_put(at, b"\n");
+    }
+    true
+}
+
+/// /proc/net/ipv6_route: loopback + snapshot IPv6 routes. Apps that read the
+/// proc table instead of netlink get the same picture as `ip -6 route`.
+unsafe fn synth_net_ipv6_route(at: &mut usize) -> bool {
+    let conf = load_netconf();
+    let mut ifs = [IfEnt::empty(); 8];
+    let n = nl_interfaces(&mut ifs);
+    let mut lo_index = 1i32;
+    for i in 0..n {
+        if ifs[i].flags & IFF_LOOPBACK != 0 {
+            lo_index = ifs[i].index;
+            break;
+        }
+    }
+    // ::1/128 dev lo
+    vt_put(at, b"00000000000000000000000000000001 80 ");
+    vt_put(at, b"00000000000000000000000000000000 00 ");
+    vt_put(at, b"00000000000000000000000000000000 ");
+    vt_put(at, b"00000400 00000000 00000000 80000001 ");
+    vt_put(at, b"lo\n");
+    for ri in 0..conf.nroute {
+        let r = &conf.routes[ri];
+        if r.family != 6 {
+            continue;
+        }
+        let mut name = [0u8; 16];
+        let mut nlen = 0usize;
+        for ii in 0..conf.nif {
+            if conf.ifs[ii].index == r.ifindex {
+                name = conf.ifs[ii].name;
+                nlen = conf.ifs[ii].name_len;
+                break;
+            }
+        }
+        if nlen == 0 {
+            continue;
+        }
+        vt_hex_bytes(at, &r.dst);
+        vt_put(at, b" ");
+        vt_hex_byte_lower(at, r.prefix);
+        vt_put(at, b" ");
+        vt_put(at, b"00000000000000000000000000000000 00 ");
+        if r.has_gw {
+            vt_hex_bytes(at, &r.gw);
+        } else {
+            vt_put(at, b"00000000000000000000000000000000");
+        }
+        vt_put(at, b" ");
+        let metric: u32 = if r.metric != 0 { r.metric } else { 1024 };
+        vt_hex_u32_lower(at, metric);
+        vt_put(at, b" 00000000 00000000 ");
+        vt_put(at, if r.has_gw { b"00000003 " } else { b"00000001 " });
+        vt_put(at, &name[..nlen]);
+        vt_put(at, b"\n");
     }
     true
 }
@@ -22513,6 +22672,8 @@ struct NlSlot {
     proto: CInt,
     seq: u32,
     ack: u8,
+    /// Last network.conf token this slot saw; 0 means "not sampled yet".
+    net_token: u64,
 }
 
 static mut NL_SLOTS: [NlSlot; NL_MAX] = [NlSlot {
@@ -22523,6 +22684,7 @@ static mut NL_SLOTS: [NlSlot; NL_MAX] = [NlSlot {
     proto: -1,
     seq: 0,
     ack: 0,
+    net_token: 0,
 }; NL_MAX];
 static NL_LOCKW: AtomicU8 = AtomicU8::new(0);
 /// Number of live fake netlink sockets. Zero on every ordinary program, which
@@ -22645,6 +22807,7 @@ unsafe fn nl_forget(fd: CInt) {
         proto: -1,
         seq: 0,
         ack: 0,
+        net_token: 0,
     };
     let c = NL_COUNT.load(Ordering::Relaxed);
     NL_COUNT.store(c.saturating_sub(1), Ordering::Relaxed);
@@ -22676,6 +22839,7 @@ unsafe fn nl_install(
                 proto,
                 seq: 0,
                 ack: 0,
+                net_token: 0,
             };
             NL_COUNT.store(NL_COUNT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             ok = true;
@@ -23900,6 +24064,261 @@ pub unsafe extern "C" fn recvmsg(fd: CInt, msg: *mut u8, flags: CInt) -> Ssize {
     r
 }
 
+// ------------------------------------------- netlink change notification ---
+//
+// Android's default-network callback rewrites network.conf; the fake netlink
+// socket is a socketpair that never spontaneously becomes readable. Applications
+// that keep a netlink watch (GLib's GNetworkMonitor, Chromium's AddressTracker,
+// NetworkManager clients) therefore never learn that Wi-Fi <-> mobile changed.
+//
+// poll/ppoll are interposed and, when the poll set contains a fake netlink fd,
+// poll in short slices. If the network.conf token changed, an unsolicited
+// RTM_NEWLINK is written to the shim's peer end and the fd is reported readable.
+// The client then re-queries (dump) and gets the new routes/addresses.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFdR {
+    fd: CInt,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+struct TimespecR {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+unsafe fn mono_ms() -> u64 {
+    let mut ts = TimespecR {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if syscall4(
+        SYS_CLOCK_GETTIME_R,
+        CLOCK_MONOTONIC_R,
+        &mut ts as *mut TimespecR as usize,
+        0,
+        0,
+    ) == 0
+    {
+        (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+    } else {
+        0
+    }
+}
+
+unsafe fn poll_raw(fds: *mut u8, nfds: usize, timeout_ms: CInt) -> CInt {
+    let r = if timeout_ms < 0 {
+        syscall5(SYS_PPOLL_R, fds as usize, nfds, 0, 0, 0)
+    } else {
+        let ts = TimespecR {
+            tv_sec: (timeout_ms / 1000) as i64,
+            tv_nsec: ((timeout_ms % 1000) as i64) * 1_000_000,
+        };
+        syscall5(
+            SYS_PPOLL_R,
+            fds as usize,
+            nfds,
+            &ts as *const TimespecR as usize,
+            0,
+            0,
+        )
+    };
+    ret_or_errno(r)
+}
+
+unsafe fn poll_has_nl(fds: *mut u8, nfds: usize) -> bool {
+    if NL_COUNT.load(Ordering::Relaxed) == 0 || fds.is_null() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < nfds {
+        let fd = core::ptr::read_unaligned(fds.add(i * 8) as *const CInt);
+        if nl_is_fake(fd) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Push one unsolicited default-route change so route monitors notice that
+/// network.conf changed. GLib's GNetworkMonitorNetlink (gnome-software, gio)
+/// only accepts RTM_NEWROUTE / RTM_DELROUTE after its initial dump; any other
+/// message type makes it abort its watch ("unexpected netlink message 16").
+/// A NEWROUTE for 0.0.0.0/0 makes it re-dump the table, which reads our
+/// synthesised routes and flips network_available; DELROUTE when the snapshot
+/// has no default route reports the loss.
+unsafe fn nl_push_change_notice(slot: usize) {
+    let peer = NL_SLOTS[slot].peer;
+    if peer < 0 {
+        return;
+    }
+    let conf = load_netconf();
+    let mut def_fam = 0u8;
+    let mut def_ifindex = 0i32;
+    let mut def_has_gw = false;
+    let mut def_gw = [0u8; 16];
+    let mut i = 0usize;
+    while i < conf.nroute {
+        let r = &conf.routes[i];
+        if r.prefix == 0 && (r.family == 4 || r.family == 6) {
+            def_fam = if r.family == 6 { 10u8 } else { 2u8 };
+            def_ifindex = r.ifindex;
+            def_has_gw = r.has_gw;
+            def_gw = r.gw;
+            if r.family == 4 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    let mut out = [0u8; 256];
+    let mut at = 0usize;
+    if def_fam != 0 {
+        let alen = if def_fam == 10 { 16 } else { 4 };
+        let hdr = nl_begin(&mut out, &mut at, RTM_NEWROUTE, 0, 0);
+        nl_push(&mut out, &mut at, &[def_fam, 0, 0, 0]);
+        nl_push(
+            &mut out,
+            &mut at,
+            &[RT_TABLE_MAIN, RTPROT_STATIC, RT_SCOPE_UNIVERSE, RTN_UNICAST],
+        );
+        nl_push_u32(&mut out, &mut at, 0);
+        nl_attr(&mut out, &mut at, RTA_OIF, &(def_ifindex as u32).to_ne_bytes());
+        if def_has_gw {
+            nl_attr(&mut out, &mut at, RTA_GATEWAY, &def_gw[..alen]);
+        }
+        nl_close_msg(&mut out, hdr, at);
+    } else {
+        let hdr = nl_begin(&mut out, &mut at, RTM_DELROUTE, 0, 0);
+        nl_push(&mut out, &mut at, &[2u8, 0, 0, 0]);
+        nl_push(
+            &mut out,
+            &mut at,
+            &[RT_TABLE_MAIN, RTPROT_STATIC, RT_SCOPE_UNIVERSE, RTN_UNICAST],
+        );
+        nl_push_u32(&mut out, &mut at, 0);
+        nl_attr(&mut out, &mut at, RTA_OIF, &1u32.to_ne_bytes());
+        nl_close_msg(&mut out, hdr, at);
+    }
+    let _ = syscall4(SYS_WRITE, peer as usize, out.as_ptr() as usize, at, 0);
+}
+
+unsafe fn poll_nl_loop(fds: *mut u8, nfds: usize, timeout_ms: CInt) -> CInt {
+    let started = mono_ms();
+    let mut first = true;
+    loop {
+        let cur = netconf_token();
+        let mut notified = 0i32;
+        let mut i = 0usize;
+        while i < nfds {
+            let p = fds.add(i * 8);
+            let fd = core::ptr::read_unaligned(p as *const CInt);
+            if nl_is_fake(fd) {
+                if let Some(slot) = nl_slot(fd) {
+                    let last = NL_SLOTS[slot].net_token;
+                    if last == 0 {
+                        NL_SLOTS[slot].net_token = cur;
+                    } else if cur != last {
+                        NL_SLOTS[slot].net_token = cur;
+                        nl_push_change_notice(slot);
+                        core::ptr::write_unaligned(p.add(6) as *mut i16, POLLIN_R);
+                        notified += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if notified > 0 {
+            let mut k = 0usize;
+            while k < nfds {
+                let p = fds.add(k * 8);
+                let fd = core::ptr::read_unaligned(p as *const CInt);
+                if !nl_is_fake(fd) {
+                    core::ptr::write_unaligned(p.add(6) as *mut i16, 0);
+                }
+                k += 1;
+            }
+            return notified;
+        }
+        // The first pass must always probe the descriptors, even when the
+        // caller asked for timeout=0. Returning 0 without a syscall made GLib's
+        // main loop think none of its fds were ready and froze gnome-shell.
+        let slice: CInt = if timeout_ms < 0 {
+            500
+        } else if first {
+            timeout_ms
+        } else {
+            let elapsed = mono_ms().saturating_sub(started) as i64;
+            let left = timeout_ms as i64 - elapsed;
+            if left <= 0 {
+                return 0;
+            }
+            if left < 500 {
+                left as CInt
+            } else {
+                500
+            }
+        };
+        let r = poll_raw(fds, nfds, slice);
+        first = false;
+        if r != 0 {
+            return r;
+        }
+        if timeout_ms >= 0 {
+            let elapsed = mono_ms().saturating_sub(started) as i64;
+            if elapsed >= timeout_ms as i64 {
+                return 0;
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn poll(fds: *mut u8, nfds: usize, timeout: CInt) -> CInt {
+    if !poll_has_nl(fds, nfds) {
+        return poll_raw(fds, nfds, timeout);
+    }
+    poll_nl_loop(fds, nfds, timeout)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ppoll(
+    fds: *mut u8,
+    nfds: usize,
+    tmo: *const u8,
+    sigmask: *const u8,
+) -> CInt {
+    if !poll_has_nl(fds, nfds) || !sigmask.is_null() {
+        let r = syscall5(
+            SYS_PPOLL_R,
+            fds as usize,
+            nfds,
+            tmo as usize,
+            sigmask as usize,
+            0,
+        );
+        return ret_or_errno(r);
+    }
+    let timeout_ms: CInt = if tmo.is_null() {
+        -1
+    } else {
+        let sec = core::ptr::read_unaligned(tmo as *const i64);
+        let nsec = core::ptr::read_unaligned(tmo.add(8) as *const i64);
+        if sec < 0 {
+            -1
+        } else {
+            sec.saturating_mul(1000)
+                .saturating_add(nsec / 1_000_000)
+                .min(i32::MAX as i64) as CInt
+        }
+    };
+    poll_nl_loop(fds, nfds, timeout_ms)
+}
+
 // --------------------------------------------------------------- if_*index ---
 //
 // glibc's own if_nametoindex(3) and if_indextoname(3) go through an internal
@@ -23984,6 +24403,7 @@ pub unsafe extern "C" fn if_indextoname(index: u32, buf: *mut u8) -> *mut u8 {
 const RTM_NEWLINK: u16 = 16;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETLINK: u16 = 18;
 const RTM_GETADDR: u16 = 22;
 const RTM_GETROUTE: u16 = 26;
@@ -24008,6 +24428,8 @@ const RTA_PREFSRC: u16 = 7;
 
 const RT_TABLE_MAIN: u8 = 254;
 const RTPROT_KERNEL: u8 = 2;
+const RTPROT_STATIC: u8 = 4;
+const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 const RT_SCOPE_HOST: u8 = 254;
 const RTN_UNICAST: u8 = 1;
@@ -24095,6 +24517,401 @@ unsafe fn if_ioctl(sock: CInt, name: &[u8], req: usize, out: &mut [u8; 40]) -> b
     r >= 0
 }
 
+// ---------------------------------------------------- network.conf input ---
+//
+// HuskNetworkConfig (Kotlin) writes a snapshot of Android's active
+// LinkProperties to NR_NETWORK_CONFIG. That path is a *host* path inside the
+// app's private directory, so it has to be read with raw syscalls (the shim's
+// own openat would translate it as a guest path and fail). The file is tiny
+// (< 2 KB) and only read on netlink / /proc/net queries.
+//
+// Format (v1):
+//   # husk-network-v1
+//   I  <name> <index> <flags> <mtu> <hwtype> <mac|->
+//   A4 <iface> <8-hex> <prefix>
+//   A6 <iface> <32-hex> <prefix>
+//   R4 <iface> <8-hex> <prefix> <gw8-hex|-> <metric>
+//   R6 <iface> <32-hex> <prefix> <gw32-hex|-> <metric>
+
+const NETCONF_MAX: usize = 4096;
+const NETCONF_MAX_IF: usize = 8;
+const NETCONF_MAX_ADDR: usize = 24;
+const NETCONF_MAX_ROUTE: usize = 16;
+
+#[derive(Clone, Copy)]
+struct NIface {
+    name: [u8; 16],
+    name_len: usize,
+    index: i32,
+    flags: u32,
+    mtu: i32,
+    hwtype: u16,
+    hwaddr: [u8; 6],
+}
+
+#[derive(Clone, Copy)]
+struct NAddr {
+    ifindex: i32,
+    ifname: [u8; 16],
+    ifname_len: usize,
+    family: u8, // 4 or 6
+    addr: [u8; 16],
+    prefix: u8,
+}
+
+#[derive(Clone, Copy)]
+struct NRoute {
+    ifindex: i32,
+    family: u8, // 4 or 6
+    dst: [u8; 16],
+    prefix: u8,
+    gw: [u8; 16],
+    has_gw: bool,
+    metric: u32,
+}
+
+#[derive(Clone, Copy)]
+struct NetConf {
+    ok: bool,
+    nif: usize,
+    ifs: [NIface; NETCONF_MAX_IF],
+    naddr: usize,
+    addrs: [NAddr; NETCONF_MAX_ADDR],
+    nroute: usize,
+    routes: [NRoute; NETCONF_MAX_ROUTE],
+}
+
+impl NIface {
+    const fn empty() -> Self {
+        NIface {
+            name: [0; 16],
+            name_len: 0,
+            index: 0,
+            flags: 0,
+            mtu: 1500,
+            hwtype: ARPHRD_ETHER,
+            hwaddr: [0; 6],
+        }
+    }
+}
+
+impl NAddr {
+    const fn empty() -> Self {
+        NAddr {
+            ifindex: 0,
+            ifname: [0; 16],
+            ifname_len: 0,
+            family: 0,
+            addr: [0; 16],
+            prefix: 0,
+        }
+    }
+}
+
+impl NRoute {
+    const fn empty() -> Self {
+        NRoute {
+            ifindex: 0,
+            family: 0,
+            dst: [0; 16],
+            prefix: 0,
+            gw: [0; 16],
+            has_gw: false,
+            metric: 0,
+        }
+    }
+}
+
+impl NetConf {
+    const fn empty() -> Self {
+        NetConf {
+            ok: false,
+            nif: 0,
+            ifs: [NIface::empty(); NETCONF_MAX_IF],
+            naddr: 0,
+            addrs: [NAddr::empty(); NETCONF_MAX_ADDR],
+            nroute: 0,
+            routes: [NRoute::empty(); NETCONF_MAX_ROUTE],
+        }
+    }
+}
+
+const SYS_READ_R: usize = 63;
+const SYS_PPOLL_R: usize = 73;
+const SYS_CLOCK_GETTIME_R: usize = 113;
+const CLOCK_MONOTONIC_R: usize = 1;
+const POLLIN_R: i16 = 0x1;
+
+fn nc_hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse `nbytes` bytes from the first `nbytes * 2` hex characters.
+fn nc_parse_hex(text: &[u8], out: &mut [u8]) -> bool {
+    if out.len() < 1 || text.len() < out.len() * 2 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < out.len() {
+        let hi = match nc_hex_digit(text[i * 2]) {
+            Some(v) => v,
+            None => return false,
+        };
+        let lo = match nc_hex_digit(text[i * 2 + 1]) {
+            Some(v) => v,
+            None => return false,
+        };
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    true
+}
+
+fn nc_parse_dec(text: &[u8]) -> Option<u32> {
+    if text.is_empty() || text.len() > 10 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &c in text {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+unsafe fn nc_read_file(nul_path: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let fd = syscall4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        nul_path.as_ptr() as usize,
+        (O_RDONLY0 | O_CLOEXEC) as usize,
+        0,
+    ) as CInt;
+    if fd < 0 {
+        return None;
+    }
+    let r = syscall4(
+        SYS_READ_R,
+        fd as usize,
+        buf.as_mut_ptr() as usize,
+        buf.len(),
+        0,
+    ) as isize;
+    syscall4(SYS_CLOSE, fd as usize, 0, 0, 0);
+    if r <= 0 {
+        None
+    } else {
+        Some(r as usize)
+    }
+}
+
+fn nc_find_if(conf: &NetConf, name: &[u8]) -> Option<usize> {
+    for i in 0..conf.nif {
+        let e = &conf.ifs[i];
+        if e.name_len == name.len() && &e.name[..e.name_len] == name {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn nc_ensure_if(conf: &mut NetConf, name: &[u8]) -> Option<usize> {
+    if let Some(i) = nc_find_if(conf, name) {
+        return Some(i);
+    }
+    if conf.nif >= NETCONF_MAX_IF || name.is_empty() || name.len() > 15 {
+        return None;
+    }
+    let i = conf.nif;
+    let mut e = NIface::empty();
+    e.name[..name.len()].copy_from_slice(name);
+    e.name_len = name.len();
+    conf.ifs[i] = e;
+    conf.nif += 1;
+    Some(i)
+}
+
+fn nc_ifindex(conf: &NetConf, name: &[u8]) -> i32 {
+    match nc_find_if(conf, name) {
+        Some(i) => conf.ifs[i].index,
+        None => 0,
+    }
+}
+
+fn parse_netconf(text: &[u8], conf: &mut NetConf) {
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let end = match text[pos..].iter().position(|&c| c == b'\n') {
+            Some(i) => pos + i,
+            None => text.len(),
+        };
+        let mut line = &text[pos..end];
+        pos = end + 1;
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let mut toks = [&b""[..]; 8];
+        let mut nt = 0usize;
+        let mut i = 0usize;
+        while i < line.len() && nt < toks.len() {
+            while i < line.len() && line[i] == b' ' {
+                i += 1;
+            }
+            if i >= line.len() {
+                break;
+            }
+            let s = i;
+            while i < line.len() && line[i] != b' ' {
+                i += 1;
+            }
+            toks[nt] = &line[s..i];
+            nt += 1;
+        }
+        if nt == 0 || toks[0][0] == b'#' {
+            continue;
+        }
+        match toks[0] {
+            b"I" if nt >= 7 => {
+                if let Some(idx) = nc_ensure_if(conf, toks[1]) {
+                    let mut e = conf.ifs[idx];
+                    e.index = nc_parse_dec(toks[2]).unwrap_or(0) as i32;
+                    e.flags = nc_parse_dec(toks[3]).unwrap_or(0);
+                    e.mtu = nc_parse_dec(toks[4]).unwrap_or(1500) as i32;
+                    e.hwtype = nc_parse_dec(toks[5]).unwrap_or(ARPHRD_ETHER as u32) as u16;
+                    if toks[6] != b"-" && toks[6].len() >= 12 {
+                        let mut mac = [0u8; 6];
+                        if nc_parse_hex(toks[6], &mut mac) {
+                            e.hwaddr = mac;
+                        }
+                    }
+                    conf.ifs[idx] = e;
+                }
+            }
+            b"A4" if nt >= 4 => {
+                if conf.naddr < NETCONF_MAX_ADDR {
+                    if let Some(idx) = nc_ensure_if(conf, toks[1]) {
+                        let mut a = NAddr::empty();
+                        a.family = 4;
+                        a.ifindex = conf.ifs[idx].index;
+                        a.ifname = conf.ifs[idx].name;
+                        a.ifname_len = conf.ifs[idx].name_len;
+                        if nc_parse_hex(toks[2], &mut a.addr[..4]) {
+                            a.prefix = nc_parse_dec(toks[3]).unwrap_or(32).min(32) as u8;
+                            conf.addrs[conf.naddr] = a;
+                            conf.naddr += 1;
+                        }
+                    }
+                }
+            }
+            b"A6" if nt >= 4 => {
+                if conf.naddr < NETCONF_MAX_ADDR {
+                    if let Some(idx) = nc_ensure_if(conf, toks[1]) {
+                        let mut a = NAddr::empty();
+                        a.family = 6;
+                        a.ifindex = conf.ifs[idx].index;
+                        a.ifname = conf.ifs[idx].name;
+                        a.ifname_len = conf.ifs[idx].name_len;
+                        if nc_parse_hex(toks[2], &mut a.addr) {
+                            a.prefix = nc_parse_dec(toks[3]).unwrap_or(128).min(128) as u8;
+                            conf.addrs[conf.naddr] = a;
+                            conf.naddr += 1;
+                        }
+                    }
+                }
+            }
+            b"R4" if nt >= 6 => {
+                if conf.nroute < NETCONF_MAX_ROUTE {
+                    if let Some(_idx) = nc_ensure_if(conf, toks[1]) {
+                        let mut r = NRoute::empty();
+                        r.family = 4;
+                        r.ifindex = nc_ifindex(conf, toks[1]);
+                        r.prefix = nc_parse_dec(toks[3]).unwrap_or(0).min(32) as u8;
+                        r.metric = nc_parse_dec(toks[5]).unwrap_or(0);
+                        if nc_parse_hex(toks[2], &mut r.dst[..4]) {
+                            if toks[4] != b"-" && toks[4].len() >= 8 {
+                                r.has_gw = nc_parse_hex(toks[4], &mut r.gw[..4]);
+                            }
+                            conf.routes[conf.nroute] = r;
+                            conf.nroute += 1;
+                        }
+                    }
+                }
+            }
+            b"R6" if nt >= 6 => {
+                if conf.nroute < NETCONF_MAX_ROUTE {
+                    if let Some(_idx) = nc_ensure_if(conf, toks[1]) {
+                        let mut r = NRoute::empty();
+                        r.family = 6;
+                        r.ifindex = nc_ifindex(conf, toks[1]);
+                        r.prefix = nc_parse_dec(toks[3]).unwrap_or(0).min(128) as u8;
+                        r.metric = nc_parse_dec(toks[5]).unwrap_or(0);
+                        if nc_parse_hex(toks[2], &mut r.dst) {
+                            if toks[4] != b"-" && toks[4].len() >= 32 {
+                                r.has_gw = nc_parse_hex(toks[4], &mut r.gw);
+                            }
+                            conf.routes[conf.nroute] = r;
+                            conf.nroute += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read and parse the current `NR_NETWORK_CONFIG` snapshot. `ok == false` means
+/// the variable is absent or the file could not be read; callers fall back to
+/// the historical ioctl-only view.
+unsafe fn load_netconf() -> NetConf {
+    let mut conf = NetConf::empty();
+    let env = match env_lookup(b"NR_NETWORK_CONFIG") {
+        Some(v) => v,
+        None => return conf,
+    };
+    let mut pbuf = [0u8; 512];
+    let n = env.len().min(pbuf.len() - 1);
+    pbuf[..n].copy_from_slice(&env[..n]);
+    pbuf[n] = 0;
+    let mut text = [0u8; NETCONF_MAX];
+    if let Some(len) = nc_read_file(&pbuf[..n + 1], &mut text) {
+        parse_netconf(&text[..len], &mut conf);
+        conf.ok = true;
+    }
+    conf
+}
+
+/// FNV-1a of the current snapshot; used to notice changes while a client is
+/// blocked in poll() on its netlink socket.
+unsafe fn netconf_token() -> u64 {
+    let env = match env_lookup(b"NR_NETWORK_CONFIG") {
+        Some(v) => v,
+        None => return 0,
+    };
+    let mut pbuf = [0u8; 512];
+    let n = env.len().min(pbuf.len() - 1);
+    pbuf[..n].copy_from_slice(&env[..n]);
+    pbuf[n] = 0;
+    let mut text = [0u8; NETCONF_MAX];
+    let len = match nc_read_file(&pbuf[..n + 1], &mut text) {
+        Some(l) => l,
+        None => return 0,
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &text[..len] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// Interface table from the kernel, through the ioctls this domain is allowed
 /// to use. Returns how many entries were filled.
 unsafe fn nl_interfaces(out: &mut [IfEnt; 8]) -> usize {
@@ -24178,6 +24995,84 @@ unsafe fn nl_interfaces(out: &mut [IfEnt; 8]) -> usize {
         off += 40;
     }
     syscall4(SYS_CLOSE, sock as usize, 0, 0, 0);
+
+    // Merge the live Android snapshot. It knows about IPv6-only interfaces and
+    // the real address list, which SIOCGIFCONF cannot express.
+    let conf = load_netconf();
+    if conf.ok {
+        for ci in 0..conf.nif {
+            let c = &conf.ifs[ci];
+            if c.name_len == 0 {
+                continue;
+            }
+            let mut found = None;
+            for i in 0..n {
+                if out[i].name_len == c.name_len
+                    && &out[i].name[..c.name_len] == &c.name[..c.name_len]
+                {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let idx = match found {
+                Some(i) => i,
+                None => {
+                    if n >= out.len() {
+                        continue;
+                    }
+                    let mut e = IfEnt::empty();
+                    e.name = c.name;
+                    e.name_len = c.name_len;
+                    e.index = c.index;
+                    e.flags = c.flags;
+                    e.mtu = c.mtu;
+                    e.hwtype = c.hwtype;
+                    e.hwaddr = c.hwaddr;
+                    e.ip = 0;
+                    e.mask = 0;
+                    e.have_ip = false;
+                    out[n] = e;
+                    n += 1;
+                    n - 1
+                }
+            };
+            if found.is_some() {
+                out[idx].index = c.index;
+                out[idx].flags = c.flags;
+                out[idx].mtu = c.mtu;
+                out[idx].hwtype = c.hwtype;
+                if !placeholder_mac(&c.hwaddr) {
+                    out[idx].hwaddr = c.hwaddr;
+                }
+            }
+            if out[idx].flags & IFF_UP != 0
+                && out[idx].flags & IFF_RUNNING != 0
+                && out[idx].flags & IFF_LOOPBACK == 0
+            {
+                out[idx].flags |= IFF_LOWER_UP;
+            }
+        }
+        // The primary IPv4 address (first A4 per interface) for legacy callers
+        // that only look at IfEnt.ip/mask.
+        for ai in 0..conf.naddr {
+            let a = &conf.addrs[ai];
+            if a.family != 4 {
+                continue;
+            }
+            for i in 0..n {
+                if out[i].index == a.ifindex && !out[i].have_ip {
+                    out[i].ip = u32::from_be_bytes([a.addr[0], a.addr[1], a.addr[2], a.addr[3]]);
+                    out[i].mask = if a.prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - a.prefix as u32)
+                    };
+                    out[i].have_ip = true;
+                    break;
+                }
+            }
+        }
+    }
     n
 }
 
@@ -24294,15 +25189,79 @@ unsafe fn nl_put_route(
     ifindex: i32,
     src: u32,
     seq: u32,
+    proto: u8,
 ) {
     let hdr = nl_begin(buf, at, RTM_NEWROUTE, NLM_F_MULTI, seq);
     nl_push(buf, at, &[2u8, prefix, 0, 0]); // family, dst_len, src_len, tos
-    nl_push(buf, at, &[RT_TABLE_MAIN, RTPROT_KERNEL, scope, RTN_UNICAST]);
+    nl_push(buf, at, &[RT_TABLE_MAIN, proto, scope, RTN_UNICAST]);
     nl_push_u32(buf, at, 0); // flags
-    nl_attr(buf, at, RTA_DST, &dst.to_be_bytes());
+    if dst != 0 {
+        nl_attr(buf, at, RTA_DST, &dst.to_be_bytes());
+    }
     nl_attr(buf, at, RTA_OIF, &(ifindex as u32).to_ne_bytes());
     if src != 0 {
         nl_attr(buf, at, RTA_PREFSRC, &src.to_be_bytes());
+    }
+    nl_close_msg(buf, hdr, *at);
+}
+
+const RTA_GATEWAY: u16 = 5;
+const RTA_PRIORITY: u16 = 6;
+
+unsafe fn nl_put_addr_conf(buf: &mut [u8], at: &mut usize, a: &NAddr, seq: u32) {
+    if a.family == 4 {
+        let hdr = nl_begin(buf, at, RTM_NEWADDR, NLM_F_MULTI, seq);
+        let scope = if a.addr[0] == 127 { RT_SCOPE_HOST } else { RT_SCOPE_LINK };
+        nl_push(buf, at, &[2u8, a.prefix, 0, scope]);
+        nl_push_u32(buf, at, a.ifindex as u32);
+        nl_attr(buf, at, IFA_ADDRESS, &a.addr[..4]);
+        nl_attr(buf, at, IFA_LOCAL, &a.addr[..4]);
+        if a.ifname_len > 0 {
+            nl_attr(buf, at, IFA_LABEL, &a.ifname[..a.ifname_len + 1]);
+        }
+        nl_close_msg(buf, hdr, *at);
+        return;
+    }
+    let hdr = nl_begin(buf, at, RTM_NEWADDR, NLM_F_MULTI, seq);
+    let loopback = a.addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_scope = if loopback {
+        RT_SCOPE_HOST
+    } else if a.addr[0] == 0xfe && (a.addr[1] & 0xc0) == 0x80 {
+        RT_SCOPE_LINK
+    } else {
+        RT_SCOPE_UNIVERSE
+    };
+    nl_push(buf, at, &[10u8, a.prefix, 0, v6_scope]);
+    nl_push_u32(buf, at, a.ifindex as u32);
+    nl_attr(buf, at, IFA_ADDRESS, &a.addr);
+    if a.ifname_len > 0 {
+        nl_attr(buf, at, IFA_LABEL, &a.ifname[..a.ifname_len + 1]);
+    }
+    nl_close_msg(buf, hdr, *at);
+}
+
+unsafe fn nl_put_route_conf(
+    buf: &mut [u8],
+    at: &mut usize,
+    r: &NRoute,
+    seq: u32,
+) {
+    let fam = if r.family == 6 { 10u8 } else { 2u8 };
+    let alen = if r.family == 6 { 16 } else { 4 };
+    let scope = if r.has_gw { RT_SCOPE_UNIVERSE } else { RT_SCOPE_LINK };
+    let hdr = nl_begin(buf, at, RTM_NEWROUTE, NLM_F_MULTI, seq);
+    nl_push(buf, at, &[fam, r.prefix, 0, 0]);
+    nl_push(buf, at, &[RT_TABLE_MAIN, RTPROT_STATIC, scope, RTN_UNICAST]);
+    nl_push_u32(buf, at, 0); // flags
+    if r.prefix != 0 {
+        nl_attr(buf, at, RTA_DST, &r.dst[..alen]);
+    }
+    nl_attr(buf, at, RTA_OIF, &(r.ifindex as u32).to_ne_bytes());
+    if r.has_gw {
+        nl_attr(buf, at, RTA_GATEWAY, &r.gw[..alen]);
+    }
+    if r.metric != 0 {
+        nl_attr(buf, at, RTA_PRIORITY, &r.metric.to_ne_bytes());
     }
     nl_close_msg(buf, hdr, *at);
 }
@@ -24365,6 +25324,7 @@ unsafe fn nl_handle(fd: CInt, req: *const u8, len: usize) -> Ssize {
         let mut handled = true;
         let mut ifs = [IfEnt::empty(); 8];
         let nif = nl_interfaces(&mut ifs);
+        let conf = load_netconf();
         match mtype {
             RTM_GETLINK => {
                 // ifi_index 0 means "not specified": `ip link show lo` sends a
@@ -24420,9 +25380,41 @@ unsafe fn nl_handle(fd: CInt, req: *const u8, len: usize) -> Ssize {
                 }
             }
             RTM_GETADDR => {
-                for i in 0..nif {
-                    if ifs[i].have_ip {
-                        nl_put_addr(&mut out, &mut at, &ifs[i], seq);
+                // struct ifaddrmsg starts right after nlmsghdr (16 bytes).
+                let want_family = if mlen >= 17 { *req.add(off + 16) } else { 0 };
+                if conf.ok {
+                    for ai in 0..conf.naddr {
+                        let a = &conf.addrs[ai];
+                        let fam = if a.family == 6 { 10u8 } else { 2u8 };
+                        if want_family != 0 && want_family != fam {
+                            continue;
+                        }
+                        nl_put_addr_conf(&mut out, &mut at, a, seq);
+                    }
+                    if want_family == 0 || want_family == 2 {
+                        for i in 0..nif {
+                            if !ifs[i].have_ip {
+                                continue;
+                            }
+                            let mut covered = false;
+                            for ai in 0..conf.naddr {
+                                if conf.addrs[ai].family == 4
+                                    && conf.addrs[ai].ifindex == ifs[i].index
+                                {
+                                    covered = true;
+                                    break;
+                                }
+                            }
+                            if !covered {
+                                nl_put_addr(&mut out, &mut at, &ifs[i], seq);
+                            }
+                        }
+                    }
+                } else if want_family == 0 || want_family == 2 {
+                    for i in 0..nif {
+                        if ifs[i].have_ip {
+                            nl_put_addr(&mut out, &mut at, &ifs[i], seq);
+                        }
                     }
                 }
             }
@@ -24437,31 +25429,126 @@ unsafe fn nl_handle(fd: CInt, req: *const u8, len: usize) -> Ssize {
                     off += (mlen + 3) & !3;
                     continue;
                 }
-                for i in 0..nif {
-                    if !ifs[i].have_ip {
-                        continue;
+                // struct rtmsg family is the first byte after nlmsghdr.
+                let want_family = if mlen >= 17 { *req.add(off + 16) } else { 0 };
+                let need_v4 = want_family == 0 || want_family == 2;
+                let need_v6 = want_family == 0 || want_family == 10;
+                let mut has_v4_lo = false;
+                let mut has_v4_default = false;
+                let mut has_v6_lo = false;
+                if conf.ok {
+                    for ri in 0..conf.nroute {
+                        let r = &conf.routes[ri];
+                        let fam = if r.family == 6 { 10u8 } else { 2u8 };
+                        if want_family != 0 && want_family != fam {
+                            continue;
+                        }
+                        if r.family == 4 && r.prefix == 0 {
+                            has_v4_default = true;
+                        }
+                        if r.family == 4 && r.prefix == 8 && r.dst[0] == 127 {
+                            has_v4_lo = true;
+                        }
+                        if r.family == 6 && r.prefix == 128 && r.dst[15] == 1 {
+                            has_v6_lo = true;
+                        }
+                        nl_put_route_conf(&mut out, &mut at, r, seq);
                     }
-                    let prefix = if ifs[i].mask == 0 {
-                        0
-                    } else {
-                        (!ifs[i].mask).leading_zeros() as u8
-                    };
-                    let net = ifs[i].ip & ifs[i].mask;
-                    let scope = if ifs[i].ip & 0xff == 127 {
-                        RT_SCOPE_HOST
-                    } else {
-                        RT_SCOPE_LINK
-                    };
-                    nl_put_route(
-                        &mut out,
-                        &mut at,
-                        net,
-                        prefix,
-                        scope,
-                        ifs[i].index,
-                        ifs[i].ip,
-                        seq,
-                    );
+                }
+                if need_v4 && !conf.ok {
+                    for i in 0..nif {
+                        if !ifs[i].have_ip {
+                            continue;
+                        }
+                        let prefix = if ifs[i].mask == 0 {
+                            0
+                        } else {
+                            (!ifs[i].mask).leading_zeros() as u8
+                        };
+                        let net = ifs[i].ip & ifs[i].mask;
+                        let scope = if ifs[i].flags & IFF_LOOPBACK != 0 {
+                            RT_SCOPE_HOST
+                        } else {
+                            RT_SCOPE_LINK
+                        };
+                        nl_put_route(
+                            &mut out,
+                            &mut at,
+                            net,
+                            prefix,
+                            scope,
+                            ifs[i].index,
+                            ifs[i].ip,
+                            seq,
+                            RTPROT_KERNEL,
+                        );
+                    }
+                }
+                if need_v4 && !has_v4_lo {
+                    // Always expose 127.0.0.0/8 dev lo. Android's LinkProperties
+                    // omits the implicit loopback route, and a few GLib/Python
+                    // helpers inspect the local table.
+                    for i in 0..nif {
+                        if ifs[i].have_ip && ifs[i].flags & IFF_LOOPBACK != 0 {
+                            let prefix = if ifs[i].mask == 0 {
+                                0
+                            } else {
+                                (!ifs[i].mask).leading_zeros() as u8
+                            };
+                            nl_put_route(
+                                &mut out,
+                                &mut at,
+                                ifs[i].ip & ifs[i].mask,
+                                prefix,
+                                RT_SCOPE_HOST,
+                                ifs[i].index,
+                                ifs[i].ip,
+                                seq,
+                                RTPROT_KERNEL,
+                            );
+                            break;
+                        }
+                    }
+                }
+                if need_v4 && !has_v4_default {
+                    // A default route is what "the network is up" means to
+                    // everyone who asks the kernel instead of probing: GLib's
+                    // GNetworkMonitorNetlink only sets network-available when
+                    // the dump contains a prefix-0 route (gnome-software shows
+                    // "offline" without it). Keep the fallback for snapshots
+                    // that do not carry one (VPNs, unusual OEMs).
+                    for i in 0..nif {
+                        if !ifs[i].have_ip || ifs[i].flags & IFF_LOOPBACK != 0 {
+                            continue;
+                        }
+                        nl_put_route(
+                            &mut out,
+                            &mut at,
+                            0,
+                            0,
+                            RT_SCOPE_UNIVERSE,
+                            ifs[i].index,
+                            0,
+                            seq,
+                            RTPROT_STATIC,
+                        );
+                        break;
+                    }
+                }
+                if need_v6 && !has_v6_lo {
+                    let mut lo_idx = 1i32;
+                    for i in 0..nif {
+                        if ifs[i].flags & IFF_LOOPBACK != 0 {
+                            lo_idx = ifs[i].index;
+                            break;
+                        }
+                    }
+                    let mut local = NRoute::empty();
+                    local.family = 6;
+                    local.ifindex = lo_idx;
+                    local.prefix = 128;
+                    local.dst[15] = 1;
+                    nl_put_route_conf(&mut out, &mut at, &local, seq);
                 }
             }
             _ => {

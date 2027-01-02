@@ -13,7 +13,8 @@
 //! `/proc/<pid>/{root,cwd}` 根本没有入口。现在所有入口都问这一个模块。
 
 use crate::{
-    synth_kernel_release, synth_net_dev, synth_net_route, synth_proc_diskstats, synth_proc_stat,
+    synth_kernel_release, synth_net_dev, synth_net_if_inet6, synth_net_ipv6_route, synth_net_route,
+    synth_proc_diskstats, synth_proc_stat,
     synth_proc_status, synth_proc_vmstat, synth_sysctl, synth_sysvipc, syscall4, sysinfo_read,
     virt_mount_text, vt_load, vt_num, vt_put, SYS_GETPID,
 };
@@ -130,6 +131,8 @@ pub enum Kind {
     Locks,
     NetDev,
     NetRoute,
+    NetIfInet6,
+    NetIpv6Route,
     NetTcpHeader,
     NetUnixHeader,
     SysvipcShm,
@@ -145,6 +148,8 @@ fn net_kind(rest: &[u8]) -> Option<Kind> {
     match rest {
         b"/dev" => Some(Kind::NetDev),
         b"/route" => Some(Kind::NetRoute),
+        b"/if_inet6" => Some(Kind::NetIfInet6),
+        b"/ipv6_route" => Some(Kind::NetIpv6Route),
         b"/tcp" | b"/udp" | b"/tcp6" | b"/udp6" => Some(Kind::NetTcpHeader),
         b"/unix" => Some(Kind::NetUnixHeader),
         _ => None,
@@ -274,6 +279,8 @@ nodev\tbpf\nnodev\tfusectl\nnodev\tramfs\n\text4\n\tf2fs\n",
         Kind::Locks => true,
         Kind::NetDev => synth_net_dev(at),
         Kind::NetRoute => synth_net_route(at),
+        Kind::NetIfInet6 => synth_net_if_inet6(at),
+        Kind::NetIpv6Route => synth_net_ipv6_route(at),
         Kind::NetTcpHeader => {
             vt_put(
                 at,

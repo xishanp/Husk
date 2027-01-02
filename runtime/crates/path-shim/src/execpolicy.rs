@@ -1404,7 +1404,12 @@ unsafe fn chromium_like(guest_path: &[u8], probe: &TargetProbe) -> bool {
 /// `--version` 正常，但创建 BrowserWindow 时 network service 子进程仍会崩溃并
 /// 触发 SIGTRAP。Chromium 的 utility/zygote 路径未必把全局开关完整复制给
 /// `/proc/self/exe` 的 re-exec，因此这里对主/子进程都做幂等补齐。
-unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8], probe: &TargetProbe) -> ExecArgs {
+unsafe fn chromium(
+    argv: *const *const CChar,
+    guest_path: &[u8],
+    probe: &TargetProbe,
+    gpu_accel: bool,
+) -> ExecArgs {
     let Some(n) = argv_len(argv) else {
         return ExecArgs::none();
     };
@@ -1444,8 +1449,12 @@ unsafe fn chromium(argv: *const *const CChar, guest_path: &[u8], probe: &TargetP
     }
     // This Mesa/ANGLE combination has no usable Chromium EGL config. A plain
     // launch without --disable-gpu can exit before the workbench is interactive.
-    // Keep hardware experiments available by respecting --disable-gpu/--use-gl.
-    if !argv_has(argv, n, DISABLE_GPU) && argv_find_prefix(argv, n, USE_GL_PREFIX).is_none() {
+    // Keep hardware experiments available by respecting --disable-gpu/--use-gl,
+    // and by the app-side A/B switch LINUXHUB_CHROMIUM_GPU=1 (default off).
+    if !gpu_accel
+        && !argv_has(argv, n, DISABLE_GPU)
+        && argv_find_prefix(argv, n, USE_GL_PREFIX).is_none()
+    {
         extra[extra_len] = DISABLE_GPU;
         extra_len += 1;
     }
@@ -1556,7 +1565,13 @@ pub unsafe fn ensure_args(
         exec_log(&[b"skip", b"chromium", b"electron-run-as-node", guest_path]);
         return ExecArgs::none();
     }
-    let direct = chromium(argv, guest_path, probe);
+    // B6：App 端 "Chromium 硬件加速（实验）" 开关通过这个环境变量下发。
+    // 默认（0/未设置）仍然注入 --disable-gpu，保持已验证路径。
+    let chromium_gpu_accel = matches!(
+        crate::env_lookup_list(envp, b"LINUXHUB_CHROMIUM_GPU"),
+        Some(v) if v == b"1" || v == b"true" || v == b"yes" || v == b"on"
+    );
+    let direct = chromium(argv, guest_path, probe, chromium_gpu_accel);
     if !direct.ptrs.is_null() {
         return direct;
     }
@@ -1581,7 +1596,7 @@ pub unsafe fn ensure_args(
                     ]);
                     return ExecArgs::none();
                 }
-                let resolved_args = chromium(argv, &resolved[..n], &rp);
+                let resolved_args = chromium(argv, &resolved[..n], &rp, chromium_gpu_accel);
                 if !resolved_args.ptrs.is_null() {
                     return resolved_args;
                 }

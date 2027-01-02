@@ -7,6 +7,26 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.63] - 2027-01-02
+
+这一版补齐容器内的网络状态视图与切换网络后的刷新链路，并给 Chromium/Electron 增加可选的
+GPU 开关。loader sha256 `9cff32bd33d690155753b9324e9f67e4c90bc108993ece5a5538c4dd48c74142`（1,529,344 B）。
+
+### 新增
+
+- **假 netlink 读取 network.conf 快照（IPv4 + IPv6）**：`RTM_GETADDR` 按 family 返回配置里的
+  v4/v6 地址，`RTM_GETROUTE` 返回 v4/v6 路由（含默认路由），接口表合并快照里的接口；
+  另外合成 `/proc/net/if_inet6` 与 `/proc/net/ipv6_route`。`ip addr` / `ip -6 route` /
+  `/proc/net/route` 与真实网络一致。
+- **网络变化主动通知（poll/ppoll 拦截）**：poll 集合含假 netlink fd 时按 500ms 切片轮询，
+  `network.conf` 的 token 变化后向客户端写一条默认路由变化消息（有默认路由发
+  `RTM_NEWROUTE`，没有发 `RTM_DELROUTE`）。GLib `GNetworkMonitorNetlink` 收到后重新 dump
+  路由并刷新 `network_available`，gnome-software 等不再需要重启才看到网络恢复。
+  注意：不能推 `RTM_NEWLINK`——GLib 只认路由消息，收到 16 会报
+  `unexpected netlink message 16` 并把自己的监听源销毁。
+- **Chromium/Electron GPU 开关（实验，默认关）**：`execpolicy` 读取 `LINUXHUB_CHROMIUM_GPU=1`
+  时不再注入 `--disable-gpu`，允许 Chromium 尝试宿主 GPU；默认行为不变。
+
 ## [0.0.62] - 2027-01-02
 
 这一版修掉「装完新包，私有库目录就找不到」的根因：loader 在执行程序时自己读目标 ELF 的
@@ -2752,3 +2772,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.59]: https://github.com/xishanp/Husk/releases/tag/v0.0.59
 [0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
+[0.0.63]: https://github.com/xishanp/Husk/releases/tag/v0.0.63
