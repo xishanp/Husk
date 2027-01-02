@@ -7,6 +7,34 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.62] - 2027-01-02
+
+这一版修掉「装完新包，私有库目录就找不到」的根因：loader 在执行程序时自己读目标 ELF 的
+`DT_RUNPATH` / `DT_RPATH`，沿 `DT_NEEDED` 闭包把 guest 声明的绝对目录加进加载器的
+`--library-path`，不再依赖 `/etc/ld.so.husk-path` 这份安装后就会过期的索引。loader sha256
+`86aadaaf75f2ce78c47ad94107544c33266ad8d3dfb823ff7be322ee60bba0a0`（1,529,344 B）。
+
+### 修复
+
+- **exec 时解析 `DT_RUNPATH` / `DT_RPATH`（根修，不再依赖 RUNPATH 索引）**：
+  glibc 的 `DT_RUNPATH` 在 loader 内部解析，路径拦截钩不到；过去靠
+  `husk-ldconfig --library-path-file /etc/ld.so.husk-path` 预先把整棵树的 RUNPATH 目录
+  写进索引，安装新包（如 gnome-software 的 `/usr/lib/aarch64-linux-gnu/gnome-software`）
+  之后索引过期，程序报 `libgnomesoftware.so.20: cannot open shared object file`。
+  path-shim 现在在 `execve` 钩子里直接打开即将执行的 ELF：读 `PT_DYNAMIC` 的
+  `DT_RUNPATH`（优先）/ `DT_RPATH`，沿 `DT_NEEDED` 闭包（深度 ≤ 6、最多 96 个对象）
+  找到子对象声明的目录，把 guest 绝对目录加上 root 前缀后追加到 `--library-path`
+  （`$ORIGIN` 类项不动，留给 loader 自己展开）。真机 RMX3357：删掉
+  `/etc/ld.so.husk-path`、只给基础库目录，exec `gnome-software --version` 输出
+  `gnome-software 46.0`、rc=0。
+- 旧 launcher 写下的 `/etc/ld.so.husk-path` 存在时仍会合并（兼容旧容器）；新容器不再需要它。
+
+### 已知限制
+
+- **dlopen 的动态模块仍靠索引兜底**：`dlopen` 进来的模块（如 GIO 的 `libgiolibproxy.so` →
+  `libproxy.so.1` → `libpxbackend-1.0.so`）自己的 `DT_RUNPATH` 目录不在 exec 闭包里。
+  索引在场时照旧可用；索引缺失时只有该模块加载失败（打印一行警告），进程继续运行。
+
 ## [0.0.61] - 2027-01-02
 
 这一版补上 Deepin 包名兼容垫片，让星火商店里按 Deepin 打包的 `.deb`（如有道词典）在
@@ -2720,6 +2748,7 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.57]: https://github.com/xishanp/Husk/releases/tag/v0.0.57
 [0.0.60]: https://github.com/xishanp/Husk/releases/tag/v0.0.60
 [0.0.61]: https://github.com/xishanp/Husk/releases/tag/v0.0.61
+[0.0.62]: https://github.com/xishanp/Husk/releases/tag/v0.0.62
 [0.0.59]: https://github.com/xishanp/Husk/releases/tag/v0.0.59
 [0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56

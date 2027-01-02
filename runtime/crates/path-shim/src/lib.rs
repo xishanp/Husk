@@ -15,6 +15,8 @@ mod procview;
 // The loader's own `ld.so.cache` read, redirected at the guest's copy; see the
 // module header for why it cannot be done as an interposed symbol.
 mod rootcache;
+// DT_RUNPATH / DT_RPATH discovery for the exec hook (0.0.62).
+mod runpath;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{
@@ -14443,7 +14445,7 @@ pub unsafe extern "C" fn execve(
     // fail with "cannot open shared object file". The launcher exports the
     // exact path it gave the loader; the fallback keeps direct device tests
     // working when they use only NR_ROOTFS/NR_LD.
-    if exec_library_path(root, envp, &mut lib).is_none() {
+    if exec_library_path(root, envp, &tgt, &mut lib).is_none() {
         return set_errno(36);
     }
 
@@ -14597,9 +14599,15 @@ unsafe fn argv_alloc(n: usize) -> *mut *const CChar {
 /// absolute host paths the top-level loader received. It is optional for
 /// callers that only set the documented NR_ROOTFS/NR_LD pair; in that case we
 /// derive the same multiarch/private directories below the guest root.
+///
+/// Whatever the base list is, the RUNPATH/RPATH directories of the ELF about
+/// to run (and of its DT_NEEDED closure) are appended here — see `runpath.rs`.
+/// That is what makes a freshly installed package work without regenerating
+/// any index: the loader asks the binary itself, at exec time.
 unsafe fn exec_library_path(
     root: &[u8],
     envp: *const *const CChar,
+    target: &[u8],
     out: &mut [u8; PATH_MAX],
 ) -> Option<usize> {
     let env = if envp.is_null() {
@@ -14607,51 +14615,52 @@ unsafe fn exec_library_path(
     } else {
         envp
     };
+    let mut n = 0usize;
+    let mut from_env = false;
     if let Some(p) = env_lookup_list(env, b"NR_LIBRARY_PATH") {
         if !p.is_empty() && p.len() < PATH_MAX {
             out[..p.len()].copy_from_slice(p);
-            out[p.len()] = 0;
-            return Some(p.len());
+            n = p.len();
+            from_env = true;
         }
     }
-    let mut n = 0usize;
-    let mut i = 0usize;
-    while i < DEFAULT_LIBRARY_DIRS.len() {
-        if i != 0 {
-            if n >= PATH_MAX {
+    if !from_env {
+        let mut i = 0usize;
+        while i < DEFAULT_LIBRARY_DIRS.len() {
+            if i != 0 {
+                if n >= PATH_MAX {
+                    return None;
+                }
+                out[n] = b':';
+                n += 1;
+            }
+            let dir = DEFAULT_LIBRARY_DIRS[i];
+            if root.len() + 1 + dir.len() + 1 > PATH_MAX {
                 return None;
             }
-            out[n] = b':';
+            out[n..n + root.len()].copy_from_slice(root);
+            n += root.len();
+            out[n] = b'/';
             n += 1;
+            out[n..n + dir.len()].copy_from_slice(dir);
+            n += dir.len();
+            i += 1;
         }
-        let dir = DEFAULT_LIBRARY_DIRS[i];
-        if root.len() + 1 + dir.len() + 1 > PATH_MAX {
-            return None;
-        }
-        out[n..n + root.len()].copy_from_slice(root);
-        n += root.len();
-        out[n] = b'/';
-        n += 1;
-        out[n..n + dir.len()].copy_from_slice(dir);
-        n += dir.len();
-        i += 1;
     }
-    // The launcher normally hands us its list, which already contains every
-    // directory the guest's own binaries declare in DT_RUNPATH (evidence 141).
-    // Without it the fixed list above was the whole answer, and a child then
-    // lost private directories: /usr/bin/sudo is linked against
-    // /usr/libexec/sudo/libsudo_util.so.0, so `sudo` typed inside a shell said
-    // "cannot open shared object file" while the same command as the session's
-    // first program worked. Read the declaration the guest wrote instead of
-    // guessing.
-    let mut gp = [0u8; PATH_MAX];
+    // Legacy compatibility: an older launcher may still have written
+    // /etc/ld.so.husk-path (evidence 141). Merging it is harmless — the
+    // directories that matter are re-derived below, so a stale or absent file
+    // changes nothing.
     if root.len() + DECLARED_REL.len() < PATH_MAX {
+        let mut gp = [0u8; PATH_MAX];
         gp[..root.len()].copy_from_slice(root);
         gp[root.len()..root.len() + DECLARED_REL.len()].copy_from_slice(DECLARED_REL);
         let gl = root.len() + DECLARED_REL.len();
         gp[gl] = 0;
         n = exec_declared_dirs(out, n, root, gp.as_ptr() as *const CChar);
     }
+    // Ask the ELF that is about to run where its private libraries live.
+    n = crate::runpath::append_runpath_dirs(root, target, out, n);
     if n >= PATH_MAX {
         return None;
     }
