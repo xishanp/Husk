@@ -7,6 +7,44 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.60] - 2027-01-02
+
+这一版新增一枚按芯片限定的 GPU 默认值补丁、一个 rtnetlink 接口 flags 的修正，并与
+LinuxHub 2.0 的通用系统集成兼容层配套发布。loader sha256
+`ef5a6d9a884f9c02261501c505d3f8703d27dc6b3b69067dcadbd5b4cc34c659`（1,529,344 B），
+不引入 root、内核特性或新挂载。
+
+### 修复
+
+- **rtnetlink `RTM_GETLINK` 的接口 flags 补上 `IFF_LOWER_UP`**：path-shim 合成 netlink
+  回包时只按 `SIOCGIFFLAGS` 的 16 位旧 ABI 回填 `ifi_flags`，`IFF_LOWER_UP`（0x10000）
+  永远出不来。Electron / Chromium 的 `AddressTrackerLinux` 要同时看到
+  `IFF_UP | IFF_RUNNING | IFF_LOWER_UP` 才把网卡判成在线，于是容器里 `net.isOnline()`
+  恒为 false——星火商城日志里写 `[UpdateCenter] 预刷新跳过：当前离线`，15 秒后的自动
+  `aptss ssupdate` 从不执行，表现成「能下载应用，安装时却报 `NO_PACKAGE_FILE_FOUND`」。
+  现在对非 `lo` 且同时 UP + RUNNING 的接口在 netlink 回包里补上 `IFF_LOWER_UP`。
+  纯用户态、全机型统一、不改路径层热路径。真机 RMX3357：`ip -o link` 输出
+  `wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP>`；删掉 `/var/lib/aptss/lists` 索引后启动
+  星火商城，日志 `[UpdateCenter] pre-refresh done: { aptss: 'ok', apm: 'ok' }`，
+  `*_InRelease` / `*_Packages` 自动重建。
+
+### 新增
+
+- **Adreno 740（骁龙 8 Gen 2）+ Android 15+ 的 TP_UBWC hint 补丁**：`CHIP_PATCHES` 增加
+  `min_sdk` 条件；归一化型号命中 `adreno740` 且 `Build.VERSION.SDK_INT >= 35` 时注入
+  `FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1`，让 Turnip 的
+  `TPL1_DBG_ECO_CNTL1.TP_UBWC_FLAG_HINT` 与 Android 15+ 系统驱动一致，修复系统小窗、状态栏等
+  由系统合成器参与 GPU 合成的场景闪屏。App 把 `Build.VERSION.SDK_INT` 写入
+  `etc/husk/android-sdk`，文件缺失或非法时按不满足处理；其他 GPU 与旧 Android 不命中。
+- **LinuxHub 2.0 侧随包安装的通用系统集成兼容层（非 loader 代码，任何内核通吃、不依赖 root）**：
+  - `pkexec` 兼容壳转交 `husk-su`（支持 `--user` / `--keep-cwd` /
+    `--disable-internal-agent` 等参数，不依赖 polkitd）；
+  - `systemctl` / `loginctl` / `who` / `systemd-detect-virt` / `policy-rc.d` 用户态兼容壳；
+  - `/run/user/<uid>` 标准运行时目录桥：会话总线同时监听
+    `unix:path=/run/user/<uid>/bus`，`wayland-0`、`pulse` 以相对软链桥接；guest 内以 fake root
+    启动 `polkitd` 并确认 `org.freedesktop.PolicyKit1` owner。
+
+
 ## [0.0.59] - 2026-12-31
 
 这一版补齐 gnome-system-monitor 在容器里的观测面：`/proc` 下的 CPU、磁盘、网络和进程
@@ -2650,6 +2688,7 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.50]: https://github.com/xishanp/Husk/releases/tag/v0.0.50
 [0.0.55]: https://github.com/xishanp/Husk/releases/tag/v0.0.55
 [0.0.57]: https://github.com/xishanp/Husk/releases/tag/v0.0.57
+[0.0.60]: https://github.com/xishanp/Husk/releases/tag/v0.0.60
 [0.0.59]: https://github.com/xishanp/Husk/releases/tag/v0.0.59
 [0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56

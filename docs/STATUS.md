@@ -1,6 +1,6 @@
 # 当前状态
 
-最后核验：2026-12-31（CST）· 对应 `0.0.59`（补齐 gnome-system-monitor 的 `/proc` 观测面；loader 级 + App 内真实桌面已验证）
+最后核验：2027-01-02（CST）· 对应 `0.0.60`（Adreno 740 + Android 15+ TP_UBWC hint 补丁；rtnetlink `IFF_LOWER_UP` 修正；LinuxHub 侧通用系统集成兼容层；真机复测通过）
 参考设备（两条 GPU 链各自的参考机）：
 
 - MediaTek：RMX3357 / MT6893 / Mali-G77 MC9 / Android 13 / kernel 4.19.191 / arm64 / 4 KiB 页
@@ -77,6 +77,7 @@ socket”两件事上，不是硬件坏了：
 | 路径层缓存 | 已验证（0.0.40） | 三层（cwd / fd→路径 / 父目录 fd）+ 挂载表节流，位掩码 `NR_PERF_CACHE`；`stat` × 20,000 本机复测 23.63 → 13.39 µs（1.76×，RMX3357 出厂 loader）、22.73 → 15.67 µs（PLE110）；12-03 记的 5.1× 同机未复现。默认 0，宿主预热后发 7 |
 | 路径层缓存第二轮 | 已验证（0.0.56，loader 级） | 去每条路径 `gettid`、热路径不 fstat、挂载表戳每 32 次一查、非创建 `open` 父目录缓存/单组件快路；RMX3357 `r2404` 同机 A/B `stat` 12.52→2.38 µs、`lstat` 12.48→2.35 µs、`open`+`close` 17.45→3.53 µs；通用回归与 88,068 项 C 探针全过。App 内真实桌面 / WPS / bun 随 V3 回归 |
 | exec 热路径与加载器启动 | 已验证（0.0.57，loader 级；0.0.58 保留） | 目标 ELF 一次打开/一次探测复用给静态 ELF / 解释器 / Bun / Chromium；`nr_boot` 单次 `PT_DYNAMIC`、互置名表哈希化、GOT 页缓存、`AT_EXECFN`、环境表快照、`getcwd(2)`；RMX3357 `r2404` 同机 A/B `/bin/true` 单次 exec 4.36→2.98 ms（−31%，原生 2.00 ms）；路径层单次成本持平（0.0.58 实测 `stat` 2.51 µs、`open`+`close` 3.69 µs）；回归 `01-no-guard` 31/31、`04-path-reliability` 14/14、`03-containment` 0 逃逸、`25-self-exe-exec` 4/4 |
+| 0.0.60 GPU 芯片补丁、rtnetlink 修正与系统集成兼容层 | 已验证（0.0.60，App 内真实桌面 / 真机 RMX3357） | `gpu-env` 新增 `adreno740` + Android 15+ 的 `FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1`；path-shim 的 rtnetlink `RTM_GETLINK` 对非 `lo` 且 UP + RUNNING 的接口补 `IFF_LOWER_UP`，Electron/Chromium `net.isOnline()` 不再恒 false（星火商城自动 `aptss ssupdate` 重建 `/var/lib/aptss/lists` 索引）；LinuxHub 随包安装 `pkexec` / `systemctl` / `loginctl` / `who` / `systemd-detect-virt` / `policy-rc.d` 用户态兼容壳，桥接 `/run/user/<uid>` 的 D-Bus path / wayland-0 / pulse，并在 guest 内以 fake root 启动 `polkitd`、确认 `org.freedesktop.PolicyKit1` owner。 |
 | 0.0.59 系统监视器观测面 | 已验证（0.0.59，App 内真实桌面） | 补齐 `/proc/stat`、`/proc/vmstat`、`/proc/diskstats`、`/proc/net/dev`、`/sys/class/net/*/statistics`、`/etc/mtab` 与 `/proc/<pid>` 属主视图；gnome-system-monitor 的进程、CPU、内存、交换、网络、磁盘、文件系统页可出数 |
 | 0.0.58 `SIGSYS` 修复（撤回 `openat2` 快路） | 已验证（0.0.58，App 内真实桌面） | 撤回 `/etc/husk/gpu-env`、`/run/husk/mounts` 的 `openat2(RESOLVE_IN_ROOT)` 快路（Android app 域 seccomp 下 `SIGSYS`：屏蔽信号线程被内核直接杀，退出码 159；handler 无条件 `pc+4` 跳过一条指令把 ROOTFD 关掉 → 全盘 `EBADF`、`/bin/sh` 126）；handler 只在 `pc` 指向 `svc #0` 时才 +4；真机装机后 `gvfs-udisks2-volume-monitor` rc=0、`gvfsd-trash` 存活、GNOME 稳定、点回收站/任务管理器正常；轮转基准（0.0.58 vs proot，3 轮中位数）`stat` 30.1×、`find /usr` 26.5×、`open`+`close` 21.7×、`tar` 16.0×、`git clone` 10.1×、`make -j4` 3.9×、fork+exec 3.9×、顺序写 1.1× |
 | exec 策略注入 | 已验证（0.0.40） | `execpolicy.rs` 在 `execve` 注入沙箱 / Firefox 参数，按 `--type=` 判幂等；`env -i` 清空环境后子进程不再被 seccomp 打死 |
