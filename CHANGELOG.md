@@ -7,6 +7,27 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.66] - 2027-01-02
+
+这一版修 0.0.62 的 RUNPATH 解析在真实容器里被缓冲区耗尽抵消的问题：`NR_LIBRARY_PATH` 本身
+已有约 2.3 KiB（与 `/etc/ld.so.husk-path` 的 20 行是同一批目录），loader 再把索引原样合并
+一遍，4 KiB 缓冲只剩几十字节，随后追加目标 ELF 的 RUNPATH 目录（gnome-software 需要 119 B）
+时直接失败，程序和 0.0.62 之前一样报 `libgnomesoftware.so.20: cannot open shared object file`。
+loader 是这一版唯一变化的二进制，sha256 `bce71d7211580694d718aab8fb174a4ec089c2428883080ae1c20127aa11f870`
+（1,529,344 B）；`husk_drv_video.so` / `libva_node_shim.so` / `husk-bridges` 与 0.0.65 相同。
+
+### 修复
+
+- **exec 的库搜索路径：先 RUNPATH、索引去重**：`exec_library_path()` 先调用
+  `append_runpath_dirs()`，把目标 ELF 及 `DT_NEEDED` 闭包声明的私有库目录放进
+  `--library-path`，再合并旧的 `/etc/ld.so.husk-path`；`exec_declared_dirs()` 跳过 `out` 里
+  已有的目录（`runpath::out_has_dir`），不再把同一批目录写两遍。`dlopen` 的动态模块仍由索引
+  兜底，语义不变。
+- 真机 PLE110 / Android 16 / kernel 6.6.118：同一个容器里 `NR_LIBRARY_PATH` 2274 B、索引
+  20 行。旧 loader（0.0.65）下 `gnome-software --version` 报
+  `libgnomesoftware.so.20: cannot open shared object file`；换新 loader 后同一环境输出
+  `gnome-software 46.0`、rc=0；删掉索引时同样通过（RUNPATH 单独生效）。
+
 ## [0.0.65] - 2027-01-02
 
 这一版给静态链接的 ELF 补上路径翻译：只对静态 ELF 的进程子树用 ptrace 做系统调用级路径改写，
@@ -2831,4 +2852,5 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
 [0.0.63]: https://github.com/xishanp/Husk/releases/tag/v0.0.63
 [0.0.64]: https://github.com/xishanp/Husk/releases/tag/v0.0.64
+[0.0.66]: https://github.com/xishanp/Husk/releases/tag/v0.0.66
 [0.0.65]: https://github.com/xishanp/Husk/releases/tag/v0.0.65

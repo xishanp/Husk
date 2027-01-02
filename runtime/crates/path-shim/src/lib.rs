@@ -14825,11 +14825,23 @@ unsafe fn exec_library_path(
             i += 1;
         }
     }
+    // Ask the ELF that is about to run where its private libraries live FIRST.
+    // NR_LIBRARY_PATH is already ~2.3 KiB on a real container (the launcher
+    // builds it from the same declaration file below), so appending the legacy
+    // declaration first filled PATH_MAX with duplicates and left no room for
+    // the RUNPATH directories: gnome-software still failed with
+    // libgnomesoftware.so.20 missing although the ELF names its own directory
+    // (measured on PLE110 2027-01-02). Keep the ELF-derived dirs ahead of the
+    // optional legacy index; the index only fills gaps they do not cover.
+    n = crate::runpath::append_runpath_dirs(root, target, out, n);
+    if n >= PATH_MAX {
+        return None;
+    }
     // Legacy compatibility: an older launcher may still have written
-    // /etc/ld.so.husk-path (evidence 141). Merging it is harmless — the
-    // directories that matter are re-derived below, so a stale or absent file
-    // changes nothing.
-    if root.len() + DECLARED_REL.len() < PATH_MAX {
+    // /etc/ld.so.husk-path (evidence 141). Its lines are usually duplicates of
+    // NR_LIBRARY_PATH now, so exec_declared_dirs skips entries that are already
+    // present instead of spending the remaining buffer on copies.
+    if root.len() + DECLARED_REL.len() + 1 < PATH_MAX {
         let mut gp = [0u8; PATH_MAX];
         gp[..root.len()].copy_from_slice(root);
         gp[root.len()..root.len() + DECLARED_REL.len()].copy_from_slice(DECLARED_REL);
@@ -14837,8 +14849,6 @@ unsafe fn exec_library_path(
         gp[gl] = 0;
         n = exec_declared_dirs(out, n, root, gp.as_ptr() as *const CChar);
     }
-    // Ask the ELF that is about to run where its private libraries live.
-    n = crate::runpath::append_runpath_dirs(root, target, out, n);
     if n >= PATH_MAX {
         return None;
     }
@@ -14888,7 +14898,14 @@ unsafe fn exec_declared_dirs(
             continue;
         }
         // The file lists guest absolute directories; the loader wants host ones.
-        if n + 1 + root.len() + line.len() > PATH_MAX - 8 {
+        // NR_LIBRARY_PATH is built from this very file by the launcher, so most
+        // (on a normal container: all) lines are already in `out`. Skip them:
+        // a blind append used to consume the whole buffer and silently dropped
+        // every RUNPATH directory that followed.
+        if n != 0 && crate::runpath::out_has_dir(&out[..n], root, line) {
+            continue;
+        }
+        if n + 1 + root.len() + line.len() + 1 >= PATH_MAX {
             break;
         }
         if n != 0 {

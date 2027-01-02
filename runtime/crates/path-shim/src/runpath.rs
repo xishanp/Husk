@@ -196,7 +196,7 @@ pub unsafe fn append_runpath_dirs(
 }
 
 /// Is `root + dir` already one of the colon-separated entries in `existing`?
-unsafe fn out_has_dir(existing: &[u8], root: &[u8], d: &[u8]) -> bool {
+pub(crate) unsafe fn out_has_dir(existing: &[u8], root: &[u8], d: &[u8]) -> bool {
     let need = root.len() + d.len();
     let mut start = 0usize;
     let mut i = 0usize;
