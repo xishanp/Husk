@@ -5931,9 +5931,17 @@ unsafe fn synth_net_if_inet6(at: &mut usize) -> bool {
         vt_put(at, b" ");
         vt_hex_byte_lower(at, a.prefix);
         vt_put(at, b" ");
-        let (is_lo, is_ll) = (a.addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            a.addr[0] == 0xfe && (a.addr[1] & 0xc0) == 0x80);
-        let scope: u8 = if is_lo { 0x10 } else if is_ll { 0x20 } else { 0x00 };
+        let (is_lo, is_ll) = (
+            a.addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            a.addr[0] == 0xfe && (a.addr[1] & 0xc0) == 0x80,
+        );
+        let scope: u8 = if is_lo {
+            0x10
+        } else if is_ll {
+            0x20
+        } else {
+            0x00
+        };
         vt_hex_byte_lower(at, scope);
         vt_put(at, b" 80 ");
         vt_put(at, &a.ifname[..a.ifname_len]);
@@ -24187,7 +24195,12 @@ unsafe fn nl_push_change_notice(slot: usize) {
             &[RT_TABLE_MAIN, RTPROT_STATIC, RT_SCOPE_UNIVERSE, RTN_UNICAST],
         );
         nl_push_u32(&mut out, &mut at, 0);
-        nl_attr(&mut out, &mut at, RTA_OIF, &(def_ifindex as u32).to_ne_bytes());
+        nl_attr(
+            &mut out,
+            &mut at,
+            RTA_OIF,
+            &(def_ifindex as u32).to_ne_bytes(),
+        );
         if def_has_gw {
             nl_attr(&mut out, &mut at, RTA_GATEWAY, &def_gw[..alen]);
         }
@@ -24909,7 +24922,11 @@ unsafe fn netconf_token() -> u64 {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    if h == 0 { 1 } else { h }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 /// Interface table from the kernel, through the ioctls this domain is allowed
@@ -25211,7 +25228,11 @@ const RTA_PRIORITY: u16 = 6;
 unsafe fn nl_put_addr_conf(buf: &mut [u8], at: &mut usize, a: &NAddr, seq: u32) {
     if a.family == 4 {
         let hdr = nl_begin(buf, at, RTM_NEWADDR, NLM_F_MULTI, seq);
-        let scope = if a.addr[0] == 127 { RT_SCOPE_HOST } else { RT_SCOPE_LINK };
+        let scope = if a.addr[0] == 127 {
+            RT_SCOPE_HOST
+        } else {
+            RT_SCOPE_LINK
+        };
         nl_push(buf, at, &[2u8, a.prefix, 0, scope]);
         nl_push_u32(buf, at, a.ifindex as u32);
         nl_attr(buf, at, IFA_ADDRESS, &a.addr[..4]);
@@ -25240,15 +25261,14 @@ unsafe fn nl_put_addr_conf(buf: &mut [u8], at: &mut usize, a: &NAddr, seq: u32) 
     nl_close_msg(buf, hdr, *at);
 }
 
-unsafe fn nl_put_route_conf(
-    buf: &mut [u8],
-    at: &mut usize,
-    r: &NRoute,
-    seq: u32,
-) {
+unsafe fn nl_put_route_conf(buf: &mut [u8], at: &mut usize, r: &NRoute, seq: u32) {
     let fam = if r.family == 6 { 10u8 } else { 2u8 };
     let alen = if r.family == 6 { 16 } else { 4 };
-    let scope = if r.has_gw { RT_SCOPE_UNIVERSE } else { RT_SCOPE_LINK };
+    let scope = if r.has_gw {
+        RT_SCOPE_UNIVERSE
+    } else {
+        RT_SCOPE_LINK
+    };
     let hdr = nl_begin(buf, at, RTM_NEWROUTE, NLM_F_MULTI, seq);
     nl_push(buf, at, &[fam, r.prefix, 0, 0]);
     nl_push(buf, at, &[RT_TABLE_MAIN, RTPROT_STATIC, scope, RTN_UNICAST]);

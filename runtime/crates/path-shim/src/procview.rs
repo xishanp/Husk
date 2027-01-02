@@ -14,9 +14,8 @@
 
 use crate::{
     synth_kernel_release, synth_net_dev, synth_net_if_inet6, synth_net_ipv6_route, synth_net_route,
-    synth_proc_diskstats, synth_proc_stat,
-    synth_proc_status, synth_proc_vmstat, synth_sysctl, synth_sysvipc, syscall4, sysinfo_read,
-    virt_mount_text, vt_load, vt_num, vt_put, SYS_GETPID,
+    synth_proc_diskstats, synth_proc_stat, synth_proc_status, synth_proc_vmstat, synth_sysctl,
+    synth_sysvipc, syscall4, sysinfo_read, virt_mount_text, vt_load, vt_num, vt_put, SYS_GETPID,
 };
 
 /// `/proc/<who>/{exe,cwd,root}` 三种 magic link。
