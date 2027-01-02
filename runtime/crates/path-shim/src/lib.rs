@@ -24060,6 +24060,16 @@ const SIOCGIFNETMASK: usize = 0x891b;
 const SIOCGIFMTU: usize = 0x8921;
 const SIOCGIFHWADDR: usize = 0x8927;
 const SIOCGIFINDEX: usize = 0x8933;
+const IFF_UP: u32 = 0x1;
+const IFF_RUNNING: u32 = 0x40;
+const IFF_LOOPBACK: u32 = 0x8;
+/// The kernel reports carrier-up as IFF_LOWER_UP (0x10000) in rtnetlink.
+/// SIOCGIFFLAGS uses the legacy 16-bit ifreq ABI and can never carry it, so
+/// synthesize it from the carrier state (UP + RUNNING) on non-loopback
+/// interfaces. Chromium/Electron's AddressTrackerLinux requires all of
+/// UP, RUNNING and LOWER_UP before it marks an interface online; without it
+/// Electron's net.isOnline() stays false even though sockets work.
+const IFF_LOWER_UP: u32 = 0x10000;
 
 /// One `ifreq` buffer, `name` at 0 and the union at 16.
 unsafe fn if_ioctl(sock: CInt, name: &[u8], req: usize, out: &mut [u8; 40]) -> bool {
@@ -24114,6 +24124,13 @@ unsafe fn nl_interfaces(out: &mut [IfEnt; 8]) -> usize {
             let mut buf = [0u8; 40];
             if if_ioctl(sock, name, SIOCGIFFLAGS, &mut buf) {
                 e.flags = u16::from_ne_bytes([buf[16], buf[17]]) as u32;
+                if e.flags & IFF_UP != 0
+                    && e.flags & IFF_RUNNING != 0
+                    && e.flags & IFF_LOOPBACK == 0
+                    && name != b"lo"
+                {
+                    e.flags |= IFF_LOWER_UP;
+                }
             }
             if if_ioctl(sock, name, SIOCGIFINDEX, &mut buf) {
                 e.index = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
