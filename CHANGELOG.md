@@ -7,6 +7,42 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.65] - 2027-01-02
+
+这一版给静态链接的 ELF 补上路径翻译：只对静态 ELF 的进程子树用 ptrace 做系统调用级路径改写，
+动态程序（桌面、浏览器、日常应用）完全不进 ptrace、零额外开销。loader 是这一版唯一变化的
+二进制，sha256 `22f0645da7c67b1a84d33608a96b9ef1aa121e1557ee75da95efce396cd86695`
+（1,529,344 B）；`husk_drv_video.so` / `libva_node_shim.so` / `husk-bridges` 与 0.0.64 相同。
+
+### 新增
+
+- **静态 ELF 的 ptrace 路径翻译（D12）**：`path-shim` 新增 `trace.rs`。静态链接的程序不经过
+  loader，路径原样进内核；现在 `execve` 命中静态 ELF 时改为 `fork` + `PTRACE_TRACEME` 只跟进
+  这一个子树（不 attach、不依赖 Yama、不依赖 seccomp-notify，3.x / 4.19 内核可用；寄存器走
+  `PTRACE_GETREGSET(NT_PRSTATUS)`，改系统调用号走 `NT_ARM_SYSTEM_CALL`（arm64 上改 x8 无效），
+  子进程内存走 `process_vm_readv/writev`，失败退回 `PTRACE_PEEKDATA/POKEDATA`），在系统调用
+  入口把 guest 路径改写成 rootfs 真实路径。没有可写缓冲时注入一次 `mmap(64 KiB)`，并把 pc 拨回
+  `svc` 指令让原系统调用用改好的寄存器重新执行。
+- **覆盖的系统调用**：`openat`、`openat2`（改写成 `openat`，避开 Android 13 app 域 seccomp 击杀）、
+  `newfstatat`、`statx`、`faccessat`/`faccessat2`、`mkdirat`/`mknodat`/`unlinkat`、`symlinkat`、
+  `linkat`、`renameat`/`renameat2`、`fchmodat`/`fchmodat2`、`fchownat`、`utimensat`、`statfs`、
+  `truncate`、`chdir`、`chroot`、`inotify_add_watch`、`readlinkat`（出口把带 root 前缀的结果
+  折回 guest 路径）、`getcwd`（同上）、`execve`/`execveat`。
+- **exec 分流**：静态 ELF 只把路径换成真实路径、继续被 trace；动态 ELF 改写成
+  `<loader> --library-path <…> --argv0 <argv0> <真实路径>` 后 detach（之后完全不经过 ptrace）；
+  `#!` 脚本先解析 shebang，再按解释器是静态还是动态分别落到上面两条路。被 trace 进程的
+  fork/vfork/clone 子进程继承 trace，exec 成功后重置 scratch（地址空间已换）。
+- **开关**：环境变量 `NR_STATIC_TRACE=0`（或 `off`）关掉这一层，退回旧行为（静态程序用
+  「真实路径视图」环境变量直接跑）。
+
+### 验证
+
+- RMX3357 / Android 13 / kernel 4.19.191：静态测试程序（Rust musl，无 `PT_INTERP`）逐项通过 ——
+  `stat /etc/passwd`、读 `/etc/hostname`、`readdir /usr/bin`、`readlink /proc/self/exe` 折回
+  `/tmp/d12_static`、`getcwd`、写/读/rename/mkdir/rmdir/unlink、`chdir /etc` 后读相对路径、
+  动态子进程 `/bin/echo`、`#!/bin/sh` 脚本子进程、静态子进程（fork+exec 自己）rc=0；
+  `NR_STATIC_TRACE=0` 时旧行为不变；动态程序（sh / ls / head）不受影响。
+
 ## [0.0.64] - 2027-01-02
 
 这一版把 VA-API 硬解的能力上报从写死改成按设备真实解码能力枚举，避免向应用谎报设备不支持的
@@ -2795,3 +2831,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
 [0.0.63]: https://github.com/xishanp/Husk/releases/tag/v0.0.63
 [0.0.64]: https://github.com/xishanp/Husk/releases/tag/v0.0.64
+[0.0.65]: https://github.com/xishanp/Husk/releases/tag/v0.0.65

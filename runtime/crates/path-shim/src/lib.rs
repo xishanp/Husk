@@ -17,6 +17,8 @@ mod procview;
 mod rootcache;
 // DT_RUNPATH / DT_RPATH discovery for the exec hook (0.0.62).
 mod runpath;
+// D12: 静态 ELF 的路径翻译（只 trace 静态 ELF 进程子树）。
+mod trace;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{
@@ -14366,6 +14368,7 @@ pub unsafe extern "C" fn execve(
     } else {
         execpolicy::wps_cef_icd_override(&gp[..n], argv)
     };
+    let orig_envp = envp;
     let augmented_env = ExecEnv::prepare(envp, static_target, bun_target, &gp[..n], cef_icd);
     let envp = augmented_env.as_ptr(envp);
     if n < PATH_MAX {
@@ -14528,44 +14531,52 @@ pub unsafe extern "C" fn execve(
     };
 
     if !dynamic {
-        if !is_script {
-            return ret_or_errno(syscall4(
-                SYS_EXECVE,
-                tgt.as_ptr() as usize,
-                argv as usize,
-                envp as usize,
-                0,
-            ));
-        }
-        let argc = argv_len(argv);
-        let sargs = argv_alloc(argc + 4);
-        if sargs.is_null() {
-            return -1;
-        }
-        let mut k = 0usize;
-        *sargs.add(k) = tgt.as_ptr() as *const CChar;
-        k += 1;
-        if shebang_arg_len > 0 {
-            *sargs.add(k) = shebang_arg.as_ptr() as *const CChar;
+        // D12：静态 ELF 的路径翻译。把要跑的 argv 先备好（脚本解释器是静态的
+        // 时候就是上面那套 sargs），然后交给 ptrace tracer 只跟进这一个子树；
+        // 环境用「非静态」版本（去掉 static real-path 视图，路径由 tracer 翻）。
+        let mock_argv: *const *const CChar = if is_script {
+            let argc = argv_len(argv);
+            let sargs = argv_alloc(argc + 4);
+            if sargs.is_null() {
+                return -1;
+            }
+            let mut k = 0usize;
+            *sargs.add(k) = tgt.as_ptr() as *const CChar;
             k += 1;
-        }
-        *sargs.add(k) = as_given.as_ptr() as *const CChar;
-        k += 1;
-        let mut i = 1usize;
-        while i < argc {
-            *sargs.add(k) = *argv.add(i);
+            if shebang_arg_len > 0 {
+                *sargs.add(k) = shebang_arg.as_ptr() as *const CChar;
+                k += 1;
+            }
+            *sargs.add(k) = as_given.as_ptr() as *const CChar;
             k += 1;
-            i += 1;
+            let mut i = 1usize;
+            while i < argc {
+                *sargs.add(k) = *argv.add(i);
+                k += 1;
+                i += 1;
+            }
+            sargs as *const *const CChar
+        } else {
+            argv
+        };
+        if trace::enabled() {
+            let traced_env = ExecEnv::prepare(orig_envp, false, false, &gp[..n], None);
+            let te = traced_env.as_ptr(orig_envp);
+            let tl = tgt.iter().position(|c| *c == 0).unwrap_or(0);
+            if tl > 0 && tl + 1 < PATH_MAX && trace::try_exec_traced(&tgt[..tl + 1], mock_argv, te)
+            {
+                // 成功不会返回；返回即没跑起来 → 回落旧路径。
+            }
         }
         let r = syscall4(
             SYS_EXECVE,
             tgt.as_ptr() as usize,
-            sargs as usize,
+            mock_argv as usize,
             envp as usize,
             0,
         );
-        if r < 0 && r > -4096 {
-            free(sargs as *mut u8);
+        if is_script && r < 0 && r > -4096 {
+            free(mock_argv as *mut u8);
         }
         return ret_or_errno(r);
     }
