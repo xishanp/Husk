@@ -1393,6 +1393,99 @@ unsafe fn chromium_like(guest_path: &[u8], probe: &TargetProbe) -> bool {
     false
 }
 
+/// 内嵌 Chromium 的辅助进程（CEF / QtWebEngine）。
+///
+/// 这批进程不在 `chromium_like()` 的名字表里：`promecefpluginhost` 是 WPS 的
+/// CEF 助手，`QtWebEngineProcess` 是 QtWebEngine 的渲染/GPU 进程。它们同样按
+/// Chromium 的规则解析沙箱开关，但容器里没有 user namespace / setuid sandbox，
+/// 沙箱初始化必失败：轻则网页永远「加载中」，重则子进程被 Android seccomp 打死。
+/// 所以 CEF / QtWebEngine 进程一律补 `--no-sandbox`，并带上
+/// `--disable-gpu-sandbox`、`--disable-dev-shm-usage`（容器里 /dev/shm 很小），
+/// 跟 chrome/electron 同一套通吃规则。
+const CEF_HELPERS: [&[u8]; 2] = [b"promecefpluginhost", b"QtWebEngineProcess"];
+const CEF_MARKERS: [&[u8]; 4] = [
+    b"libcef.so",
+    b"icudtl.dat",
+    b"v8_context_snapshot.bin",
+    b"snapshot_blob.bin",
+];
+const DISABLE_GPU_SANDBOX: &[u8] = b"--disable-gpu-sandbox";
+const DISABLE_DEV_SHM: &[u8] = b"--disable-dev-shm-usage";
+
+/// 这个二进制是不是 CEF / QtWebEngine 的 Chromium 子进程。
+unsafe fn cef_like(guest_path: &[u8], probe: &TargetProbe) -> bool {
+    let given_base = basename(guest_path);
+    let base = if probe.resolved_name.is_empty() {
+        given_base
+    } else {
+        probe.resolved_name
+    };
+    for b in CEF_HELPERS.iter() {
+        if base == *b || given_base == *b {
+            return true;
+        }
+    }
+    // 结构特征：同目录有 CEF 的运行时文件。只有 ELF 才算，避免把脚本/包装器
+    // 的参数当 Chromium 开关。
+    for marker in CEF_MARKERS.iter() {
+        if entry_exists(probe.dirfd, guest_path, marker) {
+            let is_target_elf = match probe.is_elf {
+                Some(v) => v,
+                None => is_elf(guest_path),
+            };
+            if is_target_elf {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// CEF / QtWebEngine 子进程：幂等补齐 `--no-sandbox` 等开关。
+unsafe fn cef_helper(
+    argv: *const *const CChar,
+    guest_path: &[u8],
+    probe: &TargetProbe,
+) -> ExecArgs {
+    let Some(n) = argv_len(argv) else {
+        return ExecArgs::none();
+    };
+    if !cef_like(guest_path, probe) {
+        return ExecArgs::none();
+    }
+    let mut extra: [&[u8]; 3] = [b""; 3];
+    let mut extra_len = 0usize;
+    if !argv_has(argv, n, NO_SANDBOX) {
+        extra[extra_len] = NO_SANDBOX;
+        extra_len += 1;
+    }
+    if !argv_has(argv, n, DISABLE_GPU_SANDBOX) {
+        extra[extra_len] = DISABLE_GPU_SANDBOX;
+        extra_len += 1;
+    }
+    if !argv_has(argv, n, DISABLE_DEV_SHM) {
+        extra[extra_len] = DISABLE_DEV_SHM;
+        extra_len += 1;
+    }
+    if extra_len == 0 {
+        exec_log(&[b"skip", b"cef", b"already-configured", guest_path]);
+        return ExecArgs::none();
+    }
+    let out = prepend(argv, n, &extra[..extra_len]);
+    if out.ptrs.is_null() {
+        exec_log(&[b"skip", b"cef", b"alloc-failed", guest_path]);
+    } else {
+        exec_log(&[
+            b"inject",
+            b"cef",
+            b"--no-sandbox,--disable-gpu-sandbox,--disable-dev-shm-usage",
+            guest_path,
+        ]);
+    }
+    out
+}
+
 /// Chromium 系：每一次 exec 都必须带 `--no-sandbox`。
 ///
 /// 为什么：这些发行版带一个 setuid 的 `chrome-sandbox` 辅助程序，启动时先检查
@@ -1571,6 +1664,10 @@ pub unsafe fn ensure_args(
         crate::env_lookup_list(envp, b"LINUXHUB_CHROMIUM_GPU"),
         Some(v) if v == b"1" || v == b"true" || v == b"yes" || v == b"on"
     );
+    let cef = cef_helper(argv, guest_path, probe);
+    if !cef.ptrs.is_null() {
+        return cef;
+    }
     let direct = chromium(argv, guest_path, probe, chromium_gpu_accel);
     if !direct.ptrs.is_null() {
         return direct;

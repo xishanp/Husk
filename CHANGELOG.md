@@ -7,6 +7,25 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.67] - 2027-01-02
+
+这一版把 Chromium 系沙箱绕过从「按名字认 chrome/electron」扩到所有内嵌 Chromium 子进程：
+CEF（`promecefpluginhost`）与 QtWebEngine（`QtWebEngineProcess`）现在一律补
+`--no-sandbox --disable-gpu-sandbox --disable-dev-shm-usage`，不再只看 `chrome-sandbox`
+文件或固定名字。真机症状是 WPS 的「新建文档 / 云文档」一直转圈「加载中」。
+loader 是这一版唯一变化的二进制，sha256 `60e00636f27337f416fb08774e0185ec0475a0be94cb0942304f6c8d0996ee08`
+（1,529,344 B）；其余二进制与 0.0.66 相同。
+
+### 修复
+
+- **内嵌 Chromium（CEF / QtWebEngine）统一沙箱绕过**：`execpolicy.rs` 新增
+  `cef_like()` / `cef_helper()`。认两类目标：basename 是 `promecefpluginhost` /
+  `QtWebEngineProcess`，或同目录存在 CEF 运行时文件（`libcef.so`、`icudtl.dat`、
+  `v8_context_snapshot.bin`、`snapshot_blob.bin`）且目标是 ELF。命中后幂等补
+  `--no-sandbox`、`--disable-gpu-sandbox`、`--disable-dev-shm-usage`（容器里没有 user
+  namespace / setuid sandbox，`/dev/shm` 也很小）。
+- 不针对 WPS 写特判：WPS、QQ、VSCode 系以及任何带 CEF / QtWebEngine 的应用同一条规则。
+
 ## [0.0.66] - 2027-01-02
 
 这一版修 0.0.62 的 RUNPATH 解析在真实容器里被缓冲区耗尽抵消的问题：`NR_LIBRARY_PATH` 本身
@@ -2852,5 +2871,6 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
 [0.0.63]: https://github.com/xishanp/Husk/releases/tag/v0.0.63
 [0.0.64]: https://github.com/xishanp/Husk/releases/tag/v0.0.64
+[0.0.67]: https://github.com/xishanp/Husk/releases/tag/v0.0.67
 [0.0.66]: https://github.com/xishanp/Husk/releases/tag/v0.0.66
 [0.0.65]: https://github.com/xishanp/Husk/releases/tag/v0.0.65
