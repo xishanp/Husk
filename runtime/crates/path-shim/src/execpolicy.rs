@@ -36,6 +36,7 @@
 //! | basename ∈ {chrome, chromium, electron, brave, msedge, …} | `chromium_like()` 规则 2 | 补 `--no-sandbox` |
 //! | guest 路径 == `/opt/firefox/firefox-bin[.real]` **且非子进程** | `ensure_args()` | 补 `-profile /opt/firefox/doro-profile` |
 //! | guest 路径 == `/opt/QQ/qq` | `chromium()` | 用 `--ozone-platform=x11`（QQ 快捷登录窗口在无 DRM render node 的 Wayland 下不映射） |
+//! | basename ∈ {promecefpluginhost, QtWebEngineProcess} 或同目录有 `libcef.so`（非 Electron） | `cef_like()` | 补 `--no-sandbox`、`--disable-gpu-sandbox`、`--disable-dev-shm-usage` |
 //! | 其余（含 Claude Code 这类单文件 ELF、纯 CLI） | — | **不注入**，只记日志 |
 //!
 //! 日志：`<rootfs>/tmp/nr-execpolicy.log`，一行一条
@@ -1402,13 +1403,15 @@ unsafe fn chromium_like(guest_path: &[u8], probe: &TargetProbe) -> bool {
 /// 所以 CEF / QtWebEngine 进程一律补 `--no-sandbox`，并带上
 /// `--disable-gpu-sandbox`、`--disable-dev-shm-usage`（容器里 /dev/shm 很小），
 /// 跟 chrome/electron 同一套通吃规则。
+///
+/// 结构识别只能认 CEF 独有的 `libcef.so`。`icudtl.dat` / `snapshot_blob.bin` /
+/// `v8_context_snapshot.bin` 是 Chromium、Electron、CEF 共用的运行时文件，
+/// 拿它们当 CEF 特征会把星火商城、写作（以及任何 Electron 应用）误判成 CEF，
+/// 从而绕过 `chromium()` 的 `--disable-gpu` / `--in-process-gpu` /
+/// `--ozone-platform=wayland` 注入，直接表现为 Electron 窗口空白。
 const CEF_HELPERS: [&[u8]; 2] = [b"promecefpluginhost", b"QtWebEngineProcess"];
-const CEF_MARKERS: [&[u8]; 4] = [
-    b"libcef.so",
-    b"icudtl.dat",
-    b"v8_context_snapshot.bin",
-    b"snapshot_blob.bin",
-];
+const CEF_RUNTIME_MARKER: &[u8] = b"libcef.so";
+const ELECTRON_APP_MARKER: &[u8] = b"resources/app.asar";
 const DISABLE_GPU_SANDBOX: &[u8] = b"--disable-gpu-sandbox";
 const DISABLE_DEV_SHM: &[u8] = b"--disable-dev-shm-usage";
 
@@ -1425,21 +1428,27 @@ unsafe fn cef_like(guest_path: &[u8], probe: &TargetProbe) -> bool {
             return true;
         }
     }
-    // 结构特征：同目录有 CEF 的运行时文件。只有 ELF 才算，避免把脚本/包装器
-    // 的参数当 Chromium 开关。
-    for marker in CEF_MARKERS.iter() {
-        if entry_exists(probe.dirfd, guest_path, marker) {
-            let is_target_elf = match probe.is_elf {
-                Some(v) => v,
-                None => is_elf(guest_path),
-            };
-            if is_target_elf {
-                return true;
-            }
-            break;
+    // Electron / Chromium 自身（chrome-sandbox、resources/app.asar、Chromium 名字）
+    // 绝不能走 CEF 分支：它们要走完整 chromium() 参数集。
+    for b in CHROME_BINARIES.iter() {
+        if base == *b || given_base == *b {
+            return false;
         }
     }
-    false
+    if !entry_exists(probe.dirfd, guest_path, CEF_RUNTIME_MARKER) {
+        return false;
+    }
+    if entry_exists(probe.dirfd, guest_path, CHROME_SANDBOX_NAME)
+        || entry_exists(probe.dirfd, guest_path, ELECTRON_APP_MARKER)
+    {
+        return false;
+    }
+    // 同目录有 libcef.so 且目标本身是 ELF 才算 CEF 助手；只有 ELF 才算，
+    // 避免把脚本/包装器的参数当 Chromium 开关。
+    match probe.is_elf {
+        Some(v) => v,
+        None => is_elf(guest_path),
+    }
 }
 
 /// CEF / QtWebEngine 子进程：幂等补齐 `--no-sandbox` 等开关。

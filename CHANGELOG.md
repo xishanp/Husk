@@ -7,6 +7,30 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.69] - 2027-01-02
+
+这一版修 0.0.67 引入的 CEF 识别误判：0.0.67 把 `icudtl.dat`、`snapshot_blob.bin`、
+`v8_context_snapshot.bin` 当成 CEF 运行时特征，但这些文件 Chromium / Electron / CEF 共用。
+星火商城、写作这类没有叫 `chrome`/`electron` 的 Electron 应用因此被 `cef_helper()` 提前截走，
+只拿到 `--no-sandbox` 等 CEF 参数，漏掉 `chromium()` 的 `--disable-gpu`、`--in-process-gpu`、
+`--ozone-platform=wayland` 与 `--password-store=basic`；真机表现为星火商城打开一片空白，
+日志里 GPU 进程反复 `exit_code=11`、EGL `Requested version is not supported`。
+loader 是这一版唯一变化的二进制，sha256
+`37dff008115bfd9bd84fa68b1ee49d7ee8c34c6875355ab4d813638647d0434e`（1,529,344 B）。
+
+### 修复
+
+- **CEF 结构识别只认 CEF 独有的 `libcef.so`**：`execpolicy.rs` 的 `cef_like()` 不再把
+  `icudtl.dat` / `snapshot_blob.bin` / `v8_context_snapshot.bin` 当作 CEF 特征。仍按名字认
+  `promecefpluginhost`（WPS）和 `QtWebEngineProcess`，同目录有 `libcef.so` 且是非 Electron
+  的 ELF 时才走 CEF 分支；显式排除 Chromium 名字、同目录 `chrome-sandbox` 和
+  `resources/app.asar`，确保 Electron 永远走完整的 `chromium()` 参数集。
+- **同步消除其它 Electron 误判面**：设备上还有写作（`/opt/xiezuo`）同样带 Electron 运行时
+  快照，微信 WMPF 运行时目录也有 `icudtl.dat`；它们不再命中 CEF。星火商城 / 写作恢复
+  `inject|chromium|--ozone-platform=wayland|--no-sandbox,--in-process-gpu,--password-store=basic,--disable-gpu`。
+- WPS 的 `promecefpluginhost`、QtWebEngine 的 `QtWebEngineProcess`、`addons/cef` 下的
+  CEF 运行时仍走原 CEF 分支，WPS 新建文档 / 云文档的修复不受影响。
+
 ## [0.0.68] - 2027-01-02
 
 这一版修 `ppoll` 的 `sigsetsize` 参数：aarch64 的 `ppoll` 系统调用第 5 个参数是 sigsetsize，
@@ -2894,3 +2918,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.66]: https://github.com/xishanp/Husk/releases/tag/v0.0.66
 [0.0.65]: https://github.com/xishanp/Husk/releases/tag/v0.0.65
 [0.0.68]: https://github.com/xishanp/Husk/releases/tag/v0.0.68
+[0.0.69]: https://github.com/xishanp/Husk/releases/tag/v0.0.69
