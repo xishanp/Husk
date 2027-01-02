@@ -7,6 +7,25 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.68] - 2027-01-02
+
+这一版修 `ppoll` 的 `sigsetsize` 参数：aarch64 的 `ppoll` 系统调用第 5 个参数是 sigsetsize，
+`sigmask` 非空时内核要求它等于 `sizeof(kernel sigset_t)`（arm64 `_NSIG=64` → 8），
+而 path-shim 的 `ppoll` 互置一直传 0。带 sigmask 调 `ppoll` 的进程因此一律拿到 `EINVAL`：
+Chromium/CEF 的 zygote（`content/zygote/zygote_linux.cc` 的 `ppoll(&pfd, 1, timeout, &ppoll_sigmask)`）
+直接 `FATAL` 退出，GPU 进程跟着「GPU process isn't usable. Goodbye.」，WPS 的「新建文档 /
+云文档」页面永远停在「加载中」。真机日志（PLE110 / Android 16）：
+`FATAL:zygote_linux.cc(153)] Check failed: . : 无效的参数 (22)`。
+loader 是这一版唯一变化的二进制，sha256
+`114e743f642c8ef4d735b15fd49a0c7468bcca5a888586abad90f85c985ce530`（1,529,344 B）。
+
+### 修复
+
+- **`ppoll` 传对 sigsetsize**：`path-shim/src/lib.rs` 的 `ppoll` 互置在 `sigmask` 非空时把
+  第 5 个参数传 8（空 sigmask 仍传 0，内核忽略）。`poll_raw` / `poll` 那条路径本来就是
+  sigmask=NULL，不受影响；`poll/ppoll` 对假 netlink fd 的分片轮询逻辑不变。
+- **不改任何应用逻辑**：Chromium / CEF / QtWebEngine / 其它用 `ppoll` 的程序同一条修正。
+
 ## [0.0.67] - 2027-01-02
 
 这一版把 Chromium 系沙箱绕过从「按名字认 chrome/electron」扩到所有内嵌 Chromium 子进程：
@@ -2874,3 +2893,4 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.67]: https://github.com/xishanp/Husk/releases/tag/v0.0.67
 [0.0.66]: https://github.com/xishanp/Husk/releases/tag/v0.0.66
 [0.0.65]: https://github.com/xishanp/Husk/releases/tag/v0.0.65
+[0.0.68]: https://github.com/xishanp/Husk/releases/tag/v0.0.68

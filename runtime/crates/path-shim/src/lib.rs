@@ -24334,13 +24334,18 @@ pub unsafe extern "C" fn ppoll(
     sigmask: *const u8,
 ) -> CInt {
     if !poll_has_nl(fds, nfds) || !sigmask.is_null() {
+        // aarch64 的 ppoll 系统调用第 5 个参数是 sigsetsize：内核要求
+        // sigmask 非空时必须等于 sizeof(kernel sigset_t)（arm64 _NSIG=64 → 8），
+        // 传 0 会直接 EINVAL。Chromium/CEF 的 zygote 正是带 sigmask 调 ppoll，
+        // 以前这里传 0，导致 CEF 子进程在 zygote 里 FATAL 退出、页面永远「加载中」。
+        let sigsetsize: usize = if sigmask.is_null() { 0 } else { 8 };
         let r = syscall5(
             SYS_PPOLL_R,
             fds as usize,
             nfds,
             tmo as usize,
             sigmask as usize,
-            0,
+            sigsetsize,
         );
         return ret_or_errno(r);
     }
