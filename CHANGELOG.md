@@ -7,6 +7,36 @@
 **每条结论都带证据编号**，原始输出在 `docs/design/evidence/`。0.0.1 之前的工程日记（36 条，
 按时间顺序）在 [`docs/design/DEVLOG.md`](docs/design/DEVLOG.md)。
 
+## [0.0.61] - 2027-01-02
+
+这一版补上 Deepin 包名兼容垫片，让星火商店里按 Deepin 打包的 `.deb`（如有道词典）在
+Ubuntu 24.04 容器里能正常解析依赖。loader 与 0.0.60 相同（sha256
+`ef5a6d9a884f9c02261501c505d3f8703d27dc6b3b69067dcadbd5b4cc34c659`，1,529,344 B），
+不引入 root、内核特性或新挂载。
+
+### 修复
+
+- **Deepin 包名兼容垫片 `linuxhub-compat-deepin`（LinuxHub 2.0 侧随包安装，非 loader 代码）**：
+  星火商店里不少包按 Deepin 打包，依赖名也是 Deepin 的（如有道词典声明
+  `Depends: libqt5qml-graphicaleffects`）。Ubuntu 24.04 没有这个名字的包，真正带
+  `QtGraphicalEffects` QML 模块的是 `qml-module-qtgraphicaleffects`，也没有任何包
+  `Provides` 旧名——apt 于是报「依赖: libqt5qml-graphicaleffects 但无法安装它」，
+  `ssinstall` 的 dry-run 失败后放弃安装（界面上那句「可尝试安装对应的 APM 版本应用」
+  只是 ssinstall 的固定提示，不代表走了 APM）。现在 App 随包带一个空的 dpkg 虚拟包：
+  `Provides: libqt5qml-graphicaleffects` + `Depends: qml-module-qtgraphicaleffects`，
+  容器启动时用 `apt-get install` 装进 rootfs（离线失败不致命，下次启动重试）。
+  不改星火仓库、也不改第三方 `.deb` 本身。真机 RMX3357：装上垫片后
+  `apt-get install youdao-dict_6.0.0-0~deepin_arm64.deb` 依赖全部解析、安装成功
+  （`dpkg` 状态 `install ok installed`）。
+
+### 已知限制
+
+- **星火商店的 APM（Amber Package Manager）安装方式不可用**：APM 依赖 `bwrap` +
+  `fuse-overlayfs` 的用户命名空间，而 Android app 域 seccomp 直接拒掉
+  `unshare(CLONE_NEWUSER)`（真机 `unshare -U` 返回 EINVAL，`bwrap` 报
+  `Can't read /proc/sys/kernel/overflowuid: Permission denied`），无 root 下无解；
+  商店的「商店 / 原本」安装方式不受影响。
+
 ## [0.0.60] - 2027-01-02
 
 这一版新增一枚按芯片限定的 GPU 默认值补丁、一个 rtnetlink 接口 flags 的修正，并与
@@ -2689,6 +2719,7 @@ GTK 应用都走同一套 Mali/PanVK 设备运行时”。
 [0.0.55]: https://github.com/xishanp/Husk/releases/tag/v0.0.55
 [0.0.57]: https://github.com/xishanp/Husk/releases/tag/v0.0.57
 [0.0.60]: https://github.com/xishanp/Husk/releases/tag/v0.0.60
+[0.0.61]: https://github.com/xishanp/Husk/releases/tag/v0.0.61
 [0.0.59]: https://github.com/xishanp/Husk/releases/tag/v0.0.59
 [0.0.58]: https://github.com/xishanp/Husk/releases/tag/v0.0.58
 [0.0.56]: https://github.com/xishanp/Husk/releases/tag/v0.0.56
